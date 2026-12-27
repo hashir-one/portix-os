@@ -11,7 +11,7 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 - Battery charged above **60%** and inspected (no swelling or physical damage).
 - Good **micro-USB data cable** and a Windows/Linux PC.
 - **Downloads:**
-  - Latest `portix-os-v1.0.1-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
+  - Latest `portix-os-v1.0.2-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
   - **TWRP** for `on5xelte` (`.tar` for Odin)
   - **Odin3** (Windows) or **Heimdall** (Linux/macOS)
   - **ADB / Fastboot** (`platform-tools`)
@@ -52,13 +52,13 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 ### Option A — TWRP On-Screen Install (Recommended)
 1. Verify `SHA256SUMS.txt` on your PC:
    ```powershell
-   Get-FileHash .\portix-os-v1.0.1-on5xelte-twrp.zip -Algorithm SHA256
+   Get-FileHash .\portix-os-v1.0.2-on5xelte-twrp.zip -Algorithm SHA256
    ```
 2. Copy the ZIP to the phone (or push via ADB in TWRP):
    ```bash
-   adb push portix-os-v1.0.1-on5xelte-twrp.zip /tmp/
+   adb push portix-os-v1.0.2-on5xelte-twrp.zip /tmp/
    ```
-3. In TWRP: **Install** → select `portix-os-v1.0.1-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
+3. In TWRP: **Install** → select `portix-os-v1.0.2-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
    - What the installer automatically does:
      1. Verifies device is `on5xelte` / `SM-G570F`.
      2. Checks `/data` is mountable ext4 with `>= 1 GB` free *(if `/data` is encrypted and won't mount, run **Wipe → Format Data → yes** first, then reboot recovery)*.
@@ -71,7 +71,7 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 ### Option B — Headless ADB Install (If Your Display/Touch Is Broken)
 While connected in TWRP recovery:
 ```bash
-adb push portix-os-v1.0.1-on5xelte-twrp.zip /tmp/portixos.zip
+adb push portix-os-v1.0.2-on5xelte-twrp.zip /tmp/portixos.zip
 adb shell "twrp install /tmp/portixos.zip"
 adb reboot
 ```

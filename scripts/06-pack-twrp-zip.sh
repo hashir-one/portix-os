@@ -72,8 +72,10 @@ abort() {
 }
 
 ui_print "============================================"
-ui_print "  PortixOS Installer (SM-G570F / on5xelte)  "
-ui_print "  Alpine Linux aarch64 Server OS            "
+ui_print "  PortixOS ${VERSION} by Muhammed Hashir M  "
+ui_print "  Cloud, AI & Systems Engineer • hashir.one "
+ui_print "  Target: Samsung J5 Prime (SM-G570F)       "
+ui_print "  github.com/hashir-one/portix-os           "
 ui_print "============================================"
 
 # 1. Basic device guard (bypass with /tmp/portix-skip-check if TWRP reports custom name)
@@ -200,6 +202,7 @@ rm -f /tmp/portix-boot.img
 sync
 ui_print "============================================"
 ui_print "  PortixOS ${VERSION} installed OK!         "
+ui_print "  Built by Muhammed Hashir M • hashir.one   "
 ui_print "  Reboot -> System.                         "
 ui_print "  Default SSH: root / portixos              "
 ui_print "  Rescue USB:  172.16.42.1:8443 / :22       "
@@ -212,6 +215,9 @@ chmod 0755 "$STAGE/META-INF/com/google/android/update-binary"
 
 cat > "$STAGE/README.txt" <<EOF
 PortixOS ${VERSION} — Complete TWRP Flashable Package (Samsung SM-G570F / on5xelte)
+Built by Muhammed Hashir M (Hashir) — Cloud, AI & Systems Engineer
+Website: https://hashir.one  |  Email: hi@hashir.one
+GitHub:  https://github.com/hashir-one/portix-os
 ===================================================================================
 Includes full stack out of the box: Portix Panel, PortixOS HUD, Nginx, PHP 8.3
 (+ Composer & Laravel extensions), MariaDB, phpMyAdmin, Docker, fail2ban, crond,

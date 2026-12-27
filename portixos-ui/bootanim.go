@@ -474,8 +474,9 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	wmPaths := buildWordmarkPaths(wmX, wmY, wmScale)
 	wmDelays := []float64{2.05, 2.24, 2.43, 2.72, 2.66, 2.86, 2.94, 3.12, 3.26}
 	wmBaked := make([]bool, len(wmPaths))
-	// Pre-bake version footer onto staticCanvas once.
-	DrawTextCenter(staticCanvas, int(cx), h-36, "PORTIX OS 1.0", 16, false, bootVer)
+	// Pre-bake version & author footer onto staticCanvas once.
+	DrawTextCenter(staticCanvas, int(cx), h-56, "PORTIX OS 1.0  •  by Muhammed Hashir M", 15, false, bootVer)
+	DrawTextCenter(staticCanvas, int(cx), h-32, "hashir.one  •  github.com/hashir-one/portix-os", 14, false, bootTag)
 
 	type streamDef struct{ cosA, sinA, delay float64 }
 	streams := make([]streamDef, 12)
@@ -828,6 +829,7 @@ func RunExitAnim(fb *Framebuffer, mode string) {
 	drawSegAA(staticLayer, cx+10*s, cy+21*s, cx+30*s, cy+21*s, 4.4, color.RGBA{241, 245, 249, 255})
 	DrawTextCenter(staticLayer, int(cx), int(cy+118*s), title, 28, true, bootWord)
 	DrawTextCenter(staticLayer, int(cx), int(cy+152*s), "P  O  C  K  E  T     S  E  R  V  E  R", 16, false, bootTag)
+	DrawTextCenter(staticLayer, int(cx), h-36, "by Muhammed Hashir M  •  hashir.one", 14, false, bootVer)
 
 	haloGlow := makeGlowSprite(int(120*s), accent)
 	chipGlow := makeGlowSprite(22, accent)

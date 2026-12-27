@@ -798,6 +798,8 @@ func (a *App) drawWelcome() {
 
 	startBtn := Rect{X: 48, Y: 900, W: a.fb.Width - 96, H: 84}
 	DrawButton(c, startBtn, "Get Started  →", 26, true, false)
+	DrawTextCenter(c, cx, 1086, "Built by Muhammed Hashir M  •  hashir.one", 16, false, ColMuted)
+	DrawTextCenter(c, cx, 1114, "Cloud, AI & Systems Engineer  •  Kerala, India", 14, false, ColDim)
 	a.addHit(startBtn, func() {
 		a.mu.Lock()
 		a.wizardMode = true

@@ -387,9 +387,30 @@ ln -sf /etc/init.d/mount-ro "$WORK/rootfs/etc/runlevels/shutdown/mount-ro"
 ln -sf /etc/init.d/portix "$WORK/rootfs/etc/runlevels/default/portix"
 
 # Helpful status CLI
+cat > "$WORK/rootfs/etc/motd" <<'EOF'
+  ____            _   _       ___  ____
+ |  _ \ ___  _ __| |_(_)_  __/ _ \/ ___|
+ | |_) / _ \| '__| __| \ \/ / | | \___ \
+ |  __/ (_) | |  | |_| |>  <| |_| |___) |
+ |_|   \___/|_|   \__|_/_/\_\\___/|____/
+
+ PortixOS • Samsung Galaxy J5 Prime (SM-G570F / on5xelte)
+ Built by Muhammed Hashir M — Cloud, AI & Systems Engineer
+ Web: https://hashir.one  |  GitHub: https://github.com/hashir-one/portix-os
+
+EOF
+cat > "$WORK/rootfs/etc/portixos-release" <<'EOF'
+NAME="PortixOS"
+VARIANT="mobile-on5xelte"
+AUTHOR="Muhammed Hashir M (Hashir)"
+ROLE="Cloud, AI & Systems Engineer"
+WEBSITE="https://hashir.one"
+EMAIL="hi@hashir.one"
+REPO="https://github.com/hashir-one/portix-os"
+EOF
 cat > "$WORK/rootfs/usr/local/bin/portixos-status" <<'EOF'
 #!/bin/sh
-echo "=== PortixOS (SM-G570F / on5xelte) ==="
+echo "=== PortixOS (SM-G570F / on5xelte) — by Muhammed Hashir M (hashir.one) ==="
 echo "Kernel : $(uname -r) ($(uname -m))"
 echo "Uptime : $(uptime)"
 echo "Memory :"

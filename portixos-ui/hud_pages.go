@@ -983,7 +983,8 @@ func (a *App) drawSystemPage() {
 		a.kickRender()
 	})
 
-	DrawTextCenter(c, a.fb.Width/2, 1122, "Kernel "+a.info.Kernel+"  •  SM-G570F  •  PortixOS 1.0", 16, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1106, "Kernel "+a.info.Kernel+"  •  SM-G570F  •  PortixOS 1.0", 15, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1130, "by Muhammed Hashir M  •  hashir.one", 14, false, ColMuted)
 }
 
 func fmtDurShort(secs int) string {

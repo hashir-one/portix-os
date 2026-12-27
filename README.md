@@ -106,10 +106,22 @@ bash scripts/06-pack-twrp-zip.sh
 ```
 
 Release outputs land in `out/release/`:
-- `portix-os-v1.0.1-on5xelte-twrp.zip` — Complete self-contained TWRP flashable package (PHP 8.3, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, iptables-legacy, zero personal MACs/keys/DBs)
+- `portix-os-v1.0.2-on5xelte-twrp.zip` — Complete self-contained TWRP flashable package (branded for Muhammed Hashir M / `hashir.one`; PHP 8.3, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, iptables-legacy, zero personal MACs/keys/DBs)
 - `portix-os-boot-oc1690.img` — Boot image with `lpcharge` touch bypass + `1690 MHz` DVFS unlocked
 - `portix-os-boot-stock1586.img` — Stock `1586 MHz` fallback boot image
 - `SHA256SUMS.txt` — Verification checksums
+
+---
+
+## Author & Credits
+
+Built by **Muhammed Hashir M (Hashir)** — *Cloud, AI & Systems Engineer, Kerala, India*
+
+- Website: **[hashir.one](https://hashir.one)**
+- Email: **[hi@hashir.one](mailto:hi@hashir.one)**
+- GitHub: **[@hashir-one](https://github.com/hashir-one)**
+- LinkedIn: **[in/hashir-one](https://www.linkedin.com/in/hashir-one)**
+- Instagram: **[@hashir.one](https://instagram.com/hashir.one)**
 
 ---
 
