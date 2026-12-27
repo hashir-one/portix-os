@@ -8,12 +8,14 @@ import (
 )
 
 var (
-	siteNameRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
-	domainRe        = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`)
-	usernameRe      = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
-	phpVersionRe    = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
-	containerNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
-	fileNameRe      = regexp.MustCompile(`^[^/\\\x00]+$`)
+	siteNameRe       = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}$`)
+	domainRe         = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$`)
+	subdomainLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	usernameRe       = regexp.MustCompile(`^[a-zA-Z0-9_]{3,32}$`)
+	phpVersionRe     = regexp.MustCompile(`^[0-9]+\.[0-9]+$`)
+	containerNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	fileNameRe       = regexp.MustCompile(`^[^/\\\x00]+$`)
+	sshKeyPrefixRe   = regexp.MustCompile(`^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521)\s+[A-Za-z0-9+/=]{16,}(\s+[^\r\n]*)?$`)
 )
 
 func SiteName(name string) error {
@@ -44,6 +46,85 @@ func Domain(domain string) error {
 		if strings.Contains(domain, ch) {
 			return fmt.Errorf("domain contains invalid character")
 		}
+	}
+	return nil
+}
+
+// SubdomainLabel validates a single or dot-separated subdomain prefix (e.g. "blog" or "api.v2").
+func SubdomainLabel(sub string) error {
+	sub = strings.ToLower(strings.TrimSpace(sub))
+	if sub == "" {
+		return fmt.Errorf("subdomain is required")
+	}
+	if len(sub) > 190 {
+		return fmt.Errorf("subdomain is too long")
+	}
+	if strings.Contains(sub, "..") || strings.HasPrefix(sub, ".") || strings.HasSuffix(sub, ".") {
+		return fmt.Errorf("invalid subdomain dots")
+	}
+	for _, part := range strings.Split(sub, ".") {
+		if !subdomainLabelRe.MatchString(part) {
+			return fmt.Errorf("invalid label %q (use lowercase letters, digits, hyphens; 1-63 chars)", part)
+		}
+		if part == "localhost" {
+			return fmt.Errorf("label 'localhost' is reserved")
+		}
+	}
+	return nil
+}
+
+// NormalizeAndCheckZone accepts either a bare subdomain prefix ("blog"), "@" (when allowApex),
+// or a full hostname inside zoneName ("blog.example.com"), returning the normalized FQDN.
+func NormalizeAndCheckZone(input, zoneName string, allowApex bool) (string, error) {
+	raw := strings.ToLower(strings.TrimSpace(input))
+	zone := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(zoneName), "."))
+	raw = strings.TrimSuffix(raw, ".")
+	if raw == "" {
+		return "", fmt.Errorf("domain or subdomain is required")
+	}
+	if zone == "" {
+		if err := Domain(raw); err != nil {
+			return "", err
+		}
+		return raw, nil
+	}
+	if raw == "@" || raw == zone {
+		if !allowApex {
+			return "", fmt.Errorf("please enter a subdomain prefix before .%s (apex domain is not allowed here)", zone)
+		}
+		return zone, nil
+	}
+	suffix := "." + zone
+	if strings.HasSuffix(raw, suffix) {
+		prefix := strings.TrimSuffix(raw, suffix)
+		if err := SubdomainLabel(prefix); err != nil {
+			return "", err
+		}
+		return prefix + suffix, nil
+	}
+	if strings.Contains(raw, ".") {
+		return "", fmt.Errorf("domain %q is outside your connected Cloudflare zone (%s)", raw, zone)
+	}
+	if err := SubdomainLabel(raw); err != nil {
+		return "", err
+	}
+	return raw + suffix, nil
+}
+
+// SSHPublicKey validates a single-line OpenSSH public key (no command/option/newline injection).
+func SSHPublicKey(key string) error {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return fmt.Errorf("public key is required")
+	}
+	if strings.ContainsAny(k, "\r\n") {
+		return fmt.Errorf("public key must be a single line")
+	}
+	if len(k) > 4096 {
+		return fmt.Errorf("public key is too long")
+	}
+	if !sshKeyPrefixRe.MatchString(k) {
+		return fmt.Errorf("unsupported or malformed SSH public key (expected ssh-ed25519, ssh-rsa, or ecdsa-sha2-*)")
 	}
 	return nil
 }

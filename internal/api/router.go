@@ -184,6 +184,30 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 			c.HTML(http.StatusOK, "terminal.html", pageData("Terminal — Portix", "terminal", username))
 		})
 
+		protected.GET("/logs", func(c *gin.Context) {
+			username, _ := c.Get("username")
+			c.HTML(http.StatusOK, "logs.html", pageData("Logs — Portix", "logs", username))
+		})
+
+		if !isAndroid {
+			protected.GET("/firewall", func(c *gin.Context) {
+				username, _ := c.Get("username")
+				c.HTML(http.StatusOK, "firewall.html", pageData("Firewall — Portix", "firewall", username))
+			})
+			protected.GET("/supervisor", func(c *gin.Context) {
+				username, _ := c.Get("username")
+				c.HTML(http.StatusOK, "supervisor.html", pageData("Supervisor — Portix", "supervisor", username))
+			})
+			protected.GET("/cron", func(c *gin.Context) {
+				username, _ := c.Get("username")
+				c.HTML(http.StatusOK, "cron.html", pageData("Cron Jobs — Portix", "cron", username))
+			})
+			protected.GET("/backups", func(c *gin.Context) {
+				username, _ := c.Get("username")
+				c.HTML(http.StatusOK, "backups.html", pageData("Backups — Portix", "backups", username))
+			})
+		}
+
 		if isAndroid {
 			protected.GET("/android", func(c *gin.Context) {
 				username, _ := c.Get("username")
@@ -217,6 +241,7 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 
 		// Tunnels
 		protectedAPI.GET("/tunnels/status", tunnelHandler.GetStatus)
+		protectedAPI.GET("/tunnels/logs/:which", tunnelHandler.GetTunnelLogs)
 		protectedAPI.GET("/tunnels/ingress", tunnelHandler.GetIngressRules)
 		protectedAPI.POST("/tunnels/ingress", tunnelHandler.AddIngressRule)
 		protectedAPI.DELETE("/tunnels/ingress/:domain", tunnelHandler.RemoveIngressRule)
@@ -226,6 +251,66 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/tunnels/setup", tunnelHandler.SetupTunnels)
 		protectedAPI.GET("/tunnels/health", tunnelHandler.GetHealth)
 		protectedAPI.POST("/tunnels/repair/:tunnel", tunnelHandler.Repair)
+
+		// Domain zone info & live subdomain availability
+		domainHandler := handlers.NewDomainHandler()
+		protectedAPI.GET("/domains/zone", domainHandler.GetZoneInfo)
+		protectedAPI.GET("/domains/check", domainHandler.CheckDomain)
+
+		// SSH Tunnel & Access (Linux/PortixOS only — returns 400 in Android mode)
+		sshHandler := handlers.NewSSHHandler(tunnelMgr)
+		protectedAPI.GET("/ssh/status", sshHandler.GetStatus)
+		protectedAPI.PUT("/ssh/tunnel", sshHandler.UpdateTunnel)
+		protectedAPI.GET("/ssh/keys", sshHandler.ListKeys)
+		protectedAPI.POST("/ssh/keys", sshHandler.AddKey)
+		protectedAPI.DELETE("/ssh/keys/:index", sshHandler.DeleteKey)
+		protectedAPI.PUT("/ssh/auth", sshHandler.UpdateAuth)
+		protectedAPI.POST("/ssh/fail2ban/unban", sshHandler.UnbanIP)
+
+		// Junk Cleaner & Disk Reclamation
+		cleanupHandler := handlers.NewCleanupHandler()
+		protectedAPI.GET("/cleanup/scan", cleanupHandler.Scan)
+		protectedAPI.POST("/cleanup/run", cleanupHandler.Run)
+
+		// Web Logs Center
+		logsHandler := handlers.NewLogsHandler()
+		protectedAPI.GET("/logs/sources", logsHandler.Sources)
+		protectedAPI.GET("/logs/:source", logsHandler.Read)
+		protectedAPI.POST("/logs/:source/clear", logsHandler.Clear)
+
+		// Cron Jobs (Linux/PortixOS)
+		cronHandler := handlers.NewCronHandler()
+		protectedAPI.GET("/cron", cronHandler.List)
+		protectedAPI.POST("/cron", cronHandler.Create)
+		protectedAPI.PUT("/cron/:id", cronHandler.Update)
+		protectedAPI.DELETE("/cron/:id", cronHandler.Delete)
+		protectedAPI.POST("/cron/:id/run", cronHandler.RunNow)
+		protectedAPI.GET("/cron/:id/logs", cronHandler.Logs)
+
+		// Backups & Restore (Linux/PortixOS)
+		backupsHandler := handlers.NewBackupsHandler()
+		protectedAPI.GET("/backups", backupsHandler.List)
+		protectedAPI.POST("/backups/create", backupsHandler.Create)
+		protectedAPI.GET("/backups/:name/download", backupsHandler.Download)
+		protectedAPI.POST("/backups/:name/restore", backupsHandler.Restore)
+		protectedAPI.DELETE("/backups/:name", backupsHandler.Delete)
+
+		// Firewall & fail2ban (Linux/PortixOS)
+		fwHandler := handlers.NewFirewallHandler()
+		protectedAPI.GET("/firewall/status", fwHandler.Status)
+		protectedAPI.POST("/firewall/rules", fwHandler.AddRule)
+		protectedAPI.DELETE("/firewall/rules/:id", fwHandler.DeleteRule)
+		protectedAPI.POST("/firewall/fail2ban/ban", fwHandler.BanIP)
+		protectedAPI.POST("/firewall/fail2ban/unban", fwHandler.UnbanIP)
+
+		// OpenRC Process Supervisor (Linux/PortixOS)
+		supHandler := handlers.NewSupervisorHandler()
+		protectedAPI.GET("/supervisor", supHandler.List)
+		protectedAPI.POST("/supervisor", supHandler.Create)
+		protectedAPI.PUT("/supervisor/:name", supHandler.Update)
+		protectedAPI.POST("/supervisor/:name/:action", supHandler.Action)
+		protectedAPI.GET("/supervisor/:name/logs", supHandler.Logs)
+		protectedAPI.DELETE("/supervisor/:name", supHandler.Delete)
 
 		// File Manager
 		protectedAPI.GET("/files/browse", fileHandler.Browse)
@@ -237,6 +322,8 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/files/copy", fileHandler.CopyFiles)
 		protectedAPI.POST("/files/delete", fileHandler.Delete)
 		protectedAPI.POST("/files/chmod", fileHandler.Chmod)
+		protectedAPI.POST("/files/zip", fileHandler.Zip)
+		protectedAPI.POST("/files/unzip", fileHandler.Unzip)
 		protectedAPI.GET("/files/search", fileHandler.Search)
 		protectedAPI.POST("/files/upload", fileHandler.Upload)
 		protectedAPI.GET("/files/download", fileHandler.Download)
@@ -248,6 +335,9 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/sites", sitesHandler.Create)
 		protectedAPI.DELETE("/sites/:id", sitesHandler.Delete)
 		protectedAPI.PUT("/sites/:id/php", sitesHandler.UpdatePHP)
+		protectedAPI.GET("/sites/:id/nginx", sitesHandler.GetNginxConfig)
+		protectedAPI.PUT("/sites/:id/nginx", sitesHandler.UpdateNginxConfig)
+		protectedAPI.PUT("/sites/:id/preset", sitesHandler.ApplyPreset)
 
 		// Port Management
 		portHandler := handlers.NewPortHandler()
@@ -287,6 +377,8 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/databases", dbHandler.CreateDatabase)
 		protectedAPI.DELETE("/databases/:name", dbHandler.DropDatabase)
 		protectedAPI.GET("/databases/:name/tables", dbHandler.GetTables)
+		protectedAPI.GET("/databases/:name/export", dbHandler.ExportDatabase)
+		protectedAPI.POST("/databases/:name/import", dbHandler.ImportDatabase)
 		protectedAPI.POST("/databases/:name/query", dbHandler.RunSQLiteQuery)
 		protectedAPI.DELETE("/databases/users/:user", dbHandler.DropUser)
 

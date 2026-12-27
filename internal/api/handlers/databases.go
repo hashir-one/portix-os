@@ -1,14 +1,22 @@
 package handlers
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"os/exec"
+	"strings"
 
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/database"
 	"github.com/Muhammedhashirm009/portix/internal/dbmanager"
 	"github.com/Muhammedhashirm009/portix/internal/tunnel"
+	"github.com/Muhammedhashirm009/portix/internal/validate"
 	"github.com/gin-gonic/gin"
 )
 
@@ -274,9 +282,25 @@ func (h *DatabaseHandler) SetupPhpMyAdminTunnel(c *gin.Context) {
 		Domain string `json:"domain"` // e.g. pma.hxdev.in
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Domain == "" {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "domain is required (e.g. pma.yourdomain.com)"})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "subdomain is required"})
 		return
 	}
+
+	var currentDomain string
+	_ = database.DB().QueryRow(
+		"SELECT domain FROM tunnel_ingress_rules WHERE app_type = 'custom' AND (domain LIKE '%pma%' OR domain LIKE '%phpmyadmin%') LIMIT 1",
+	).Scan(&currentDomain)
+	fqdn, err := EnforceDomainAvailability(nil, req.Domain, currentDomain, false)
+	if err != nil {
+		var dce *DomainCheckError
+		if errors.As(err, &dce) {
+			c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	req.Domain = fqdn
 
 	log.Printf("[pma-tunnel] Step 1: EnsurePhpMyAdminServed (domain=%s)", req.Domain)
 	result, err := dbmanager.EnsurePhpMyAdminServed()
@@ -318,5 +342,122 @@ func (h *DatabaseHandler) SetupPhpMyAdminTunnel(c *gin.Context) {
 		},
 	})
 }
+
+func resolveMariaDBBinary(primary, fallback string) string {
+	if p, err := exec.LookPath(primary); err == nil {
+		return p
+	}
+	return fallback
+}
+
+// ExportDatabase streams a gzipped SQL dump of a MariaDB/MySQL database (GET /api/databases/:name/export).
+func (h *DatabaseHandler) ExportDatabase(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "SQL export is only available in MariaDB/MySQL mode"})
+		return
+	}
+	name := c.Param("name")
+	if err := validate.DBName(name); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	dbs, err := h.mgr.ListDatabases()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	found := false
+	for _, db := range dbs {
+		if db.Name == name {
+			found = true
+			break
+		}
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"success": false, "error": "Database not found"})
+		return
+	}
+
+	dumpBin := resolveMariaDBBinary("mariadb-dump", "mysqldump")
+	cmd := exec.Command(dumpBin, "--user=root", "--single-transaction", "--routines", "--triggers", "--quick", name)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Failed to start dump: " + err.Error()})
+		return
+	}
+
+	br := bufio.NewReader(stdout)
+	if _, err := br.Peek(1); err != nil && err != io.EOF {
+		_ = cmd.Wait()
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": "Dump failed: " + strings.TrimSpace(stderr.String())})
+		return
+	}
+
+	c.Header("Content-Type", "application/gzip")
+	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.sql.gz"`, name))
+	gz := gzip.NewWriter(c.Writer)
+	_, copyErr := io.Copy(gz, br)
+	_ = gz.Close()
+	waitErr := cmd.Wait()
+	if copyErr != nil || waitErr != nil {
+		log.Printf("[db-export] %s error: copy=%v wait=%v stderr=%s", name, copyErr, waitErr, strings.TrimSpace(stderr.String()))
+	}
+}
+
+// ImportDatabase imports an uploaded .sql or .sql.gz file into a MariaDB/MySQL database (POST /api/databases/:name/import).
+func (h *DatabaseHandler) ImportDatabase(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "SQL import is only available in MariaDB/MySQL mode"})
+		return
+	}
+	name := c.Param("name")
+	if err := validate.DBName(name); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 100*1024*1024)
+	file, header, err := c.Request.FormFile("file")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "SQL file is required: " + err.Error()})
+		return
+	}
+	defer file.Close()
+
+	br := bufio.NewReader(file)
+	magic, _ := br.Peek(2)
+	var in io.Reader = br
+	isGzip := (len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b) || strings.HasSuffix(strings.ToLower(header.Filename), ".gz")
+	if isGzip {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid gzip archive: " + err.Error()})
+			return
+		}
+		defer gz.Close()
+		in = gz
+	}
+
+	dbBin := resolveMariaDBBinary("mariadb", "mysql")
+	cmd := exec.Command(dbBin, "--user=root", name)
+	cmd.Stdin = io.LimitReader(in, 250*1024*1024)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "SQL import failed: " + msg})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Imported " + header.Filename + " into " + name})
+}
+
 
 

@@ -174,7 +174,7 @@
                                 <div class="form-group"><label>Build Context</label><input class="form-control" id="sContext"></div>
                                 <div class="form-group"><label>Host Port</label><input type="number" class="form-control" id="sHostPort"></div>
                                 <div class="form-group"><label>Internal Port</label><input type="number" class="form-control" id="sInternalPort"></div>
-                                <div class="form-group"><label>Tunnel Domain</label><input class="form-control" id="sDomain"></div>
+                                <div class="form-group"><label>Tunnel Domain (optional)</label><div id="sDomainPicker"></div></div>
                                 <div class="form-group"><label>Healthcheck Path</label><input class="form-control" id="sHealth"></div>
                             </div>
                             <div class="form-group">
@@ -207,10 +207,12 @@
 
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/domain-picker.js?v=glass3"></script>
     <script>
         const appName = {{.AppName}};
         let appData = null;
+        let sDomainPicker = null;
         let isManaged = false;
         let envVars = [];
         let showSecrets = false;
@@ -295,7 +297,10 @@
             document.getElementById('sContext').value = appData.build_context || '.';
             document.getElementById('sHostPort').value = appData.host_port || '';
             document.getElementById('sInternalPort').value = appData.internal_port || '';
-            document.getElementById('sDomain').value = appData.tunnel_domain || '';
+            if (sDomainPicker) {
+                sDomainPicker.setExcludeDomain(appData.tunnel_domain || '');
+                sDomainPicker.setValue(appData.tunnel_domain || '', true);
+            }
             document.getElementById('sHealth').value = appData.health_path || '/';
             document.getElementById('sRestart').value = appData.restart_policy || 'unless-stopped';
             if (!isManaged) {
@@ -361,6 +366,11 @@
 
         async function saveAppSettings(andRedeploy) {
             if (!isManaged) return;
+            const domVal = sDomainPicker ? sDomainPicker.getFQDN() : '';
+            if (domVal && sDomainPicker && !sDomainPicker.isValid()) {
+                showToast('Please fix the tunnel domain conflict or leave it blank', 'error');
+                return;
+            }
             const res = await API.put('/docker/apps/' + encodeURIComponent(appName), {
                 repo_url: document.getElementById('sRepo').value.trim(),
                 branch: document.getElementById('sBranch').value.trim(),
@@ -368,7 +378,7 @@
                 build_context: document.getElementById('sContext').value.trim(),
                 host_port: parseInt(document.getElementById('sHostPort').value, 10) || 0,
                 internal_port: parseInt(document.getElementById('sInternalPort').value, 10) || 0,
-                tunnel_domain: document.getElementById('sDomain').value.trim(),
+                tunnel_domain: domVal,
                 health_path: document.getElementById('sHealth').value.trim(),
                 restart_policy: document.getElementById('sRestart').value,
                 env_vars: envVars.filter(v => v.key.trim()),
@@ -441,6 +451,10 @@
             else showToast(res.error || 'Delete failed', 'error');
         }
 
+        sDomainPicker = PortixDomainPicker.mount('#sDomainPicker', {
+            placeholder: 'app',
+            optional: true,
+        });
         const qs = new URLSearchParams(location.search);
         loadApp().then(() => {
             if (qs.get('tab')) switchTab(qs.get('tab'));

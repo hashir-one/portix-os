@@ -287,3 +287,39 @@ func (h *FileManagerHandler) Download(c *gin.Context) {
 	c.Header("Content-Length", fmt.Sprintf("%d", size))
 	c.File(path)
 }
+
+// Zip handles POST /api/files/zip
+func (h *FileManagerHandler) Zip(c *gin.Context) {
+	var req struct {
+		Paths []string `json:"paths"`
+		Dest  string   `json:"dest"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || len(req.Paths) == 0 || strings.TrimSpace(req.Dest) == "" {
+		httputil.Error(c, http.StatusBadRequest, "paths and dest are required")
+		return
+	}
+	outPath, size, err := filemanager.CreateZip(req.Paths, strings.TrimSpace(req.Dest))
+	if err != nil {
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	httputil.Success(c, gin.H{"path": outPath, "size": size, "message": "Archive created"})
+}
+
+// Unzip handles POST /api/files/unzip
+func (h *FileManagerHandler) Unzip(c *gin.Context) {
+	var req struct {
+		Path string `json:"path"`
+		Dest string `json:"dest"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Path) == "" {
+		httputil.Error(c, http.StatusBadRequest, "path is required")
+		return
+	}
+	files, total, err := filemanager.ExtractZip(strings.TrimSpace(req.Path), strings.TrimSpace(req.Dest))
+	if err != nil {
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	httputil.Success(c, gin.H{"files": files, "bytes": total, "message": fmt.Sprintf("Extracted %d files", files)})
+}

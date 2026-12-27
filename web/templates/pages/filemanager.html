@@ -189,12 +189,15 @@
                                     Folder</button>
                                 <button class="btn btn-ghost btn-sm" onclick="showUploadModal()"><i data-lucide="upload"
                                         style="width:14px;height:14px;"></i> Upload</button>
+                                <button class="btn btn-ghost btn-sm" id="zipSelectedBtn" onclick="zipSelected()" style="display:none;"><i data-lucide="file-archive"
+                                        style="width:14px;height:14px;"></i> Zip Selected</button>
                                 <div class="fm-info" id="dirInfo" style="margin-left:auto;"></div>
                             </div>
                             <div class="table-container">
                                 <table class="fm-table">
                                     <thead>
                                         <tr>
+                                            <th style="width:30px;"><input type="checkbox" id="fmSelectAll" aria-label="Select all" onchange="toggleSelectAll(this)"></th>
                                             <th>Name</th>
                                             <th>Size</th>
                                             <th>Permissions</th>
@@ -297,6 +300,27 @@
         </div>
     </div>
 
+    <!-- Unzip Modal -->
+    <div class="modal-overlay" id="unzipModal">
+        <div class="modal" style="max-width:460px;">
+            <div class="modal-header">
+                <h3>Extract Zip Archive</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('unzipModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="unzipPath">
+                <div class="form-group">
+                    <label>Destination Directory</label>
+                    <input type="text" class="form-control mono" id="unzipDest">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('unzipModal')">Cancel</button>
+                <button class="btn btn-primary" onclick="confirmUnzip()">Extract</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast-container" id="toastContainer"></div>
 
     <script src="/static/js/api.js"></script>
@@ -352,9 +376,12 @@
             // File list
             const body = document.getElementById('fileList');
             if (r.items.length === 0) {
-                body.innerHTML = '<tr><td colspan="5"><div class="empty-state"><p>Empty directory</p></div></td></tr>';
+                body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>Empty directory</p></div></td></tr>';
                 return;
             }
+            const selAll = document.getElementById('fmSelectAll');
+            if (selAll) selAll.checked = false;
+            updateZipBtn();
 
             body.innerHTML = r.items.map(f => {
                 const icon = getFileIcon(f.extension, f.is_dir);
@@ -363,14 +390,18 @@
                 const pSafe = escHtml(f.path);
                 const nSafe = escHtml(f.name);
                 const openAct = f.is_dir ? 'dir' : 'edit';
+                const isZip = !f.is_dir && (f.extension || '').toLowerCase() === 'zip';
 
                 return `<tr>
+                    <td><input type="checkbox" class="fm-chk" value="${pSafe}" aria-label="Select ${nSafe}" onchange="updateZipBtn()"></td>
                     <td><button type="button" class="name fm-open-btn" data-act="${openAct}" data-path="${pSafe}" style="background:none;border:none;padding:0;font:inherit;text-align:left;">${icon}${nSafe}${f.is_symlink ? ' →' : ''}</button></td>
                     <td style="color:var(--text-muted);">${size}</td>
                     <td class="mono" style="font-size:0.8rem; color:var(--text-muted);">${escHtml(f.mode)}</td>
                     <td style="color:var(--text-muted); font-size:0.8rem;">${escHtml(mod)}</td>
                     <td>
                         <div class="fm-actions">
+                            ${isZip ? `<button type="button" class="fm-act-btn" data-act="unzip" data-path="${pSafe}" title="Extract" aria-label="Extract ${nSafe}"><i data-lucide="package-open" style="width:14px;height:14px;" aria-hidden="true"></i></button>` : ''}
+                            <button type="button" class="fm-act-btn" data-act="zip" data-path="${pSafe}" data-name="${nSafe}" title="Zip" aria-label="Zip ${nSafe}"><i data-lucide="file-archive" style="width:14px;height:14px;" aria-hidden="true"></i></button>
                             <button type="button" class="fm-act-btn" data-act="rename" data-path="${pSafe}" data-name="${nSafe}" title="Rename" aria-label="Rename ${nSafe}"><i data-lucide="pencil" style="width:14px;height:14px;" aria-hidden="true"></i></button>
                             <button type="button" class="fm-act-btn" data-act="download" data-path="${pSafe}" title="Download" aria-label="Download ${nSafe}"><i data-lucide="download" style="width:14px;height:14px;" aria-hidden="true"></i></button>
                             <button type="button" class="fm-act-btn" data-act="delete" data-path="${pSafe}" data-name="${nSafe}" title="Delete" aria-label="Delete ${nSafe}"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i></button>
@@ -379,6 +410,47 @@
                 </tr>`;
             }).join('');
             lucide.createIcons();
+        }
+
+        function toggleSelectAll(master) {
+            document.querySelectorAll('.fm-chk').forEach(c => { c.checked = master.checked; });
+            updateZipBtn();
+        }
+        function updateZipBtn() {
+            const count = document.querySelectorAll('.fm-chk:checked').length;
+            const btn = document.getElementById('zipSelectedBtn');
+            if (btn) btn.style.display = count > 0 ? 'inline-flex' : 'none';
+        }
+        async function zipSelected() {
+            const paths = Array.from(document.querySelectorAll('.fm-chk:checked')).map(c => c.value);
+            if (!paths.length) return;
+            const name = prompt('Archive filename:', 'archive.zip');
+            if (!name) return;
+            const dest = currentPath + (currentPath.endsWith('/') ? '' : '/') + name;
+            const res = await API.post('/files/zip', { paths, dest });
+            res.success ? (showToast('Created ' + res.data.path, 'success'), refreshDir()) : showToast(res.error || 'Zip failed', 'error');
+        }
+        async function zipSingle(path, name) {
+            const dest = currentPath + (currentPath.endsWith('/') ? '' : '/') + name + '.zip';
+            const res = await API.post('/files/zip', { paths: [path], dest });
+            res.success ? (showToast('Created ' + name + '.zip', 'success'), refreshDir()) : showToast(res.error || 'Zip failed', 'error');
+        }
+        function showUnzipModal(path) {
+            document.getElementById('unzipPath').value = path;
+            document.getElementById('unzipDest').value = currentPath;
+            document.getElementById('unzipModal').classList.add('active');
+        }
+        async function confirmUnzip() {
+            const path = document.getElementById('unzipPath').value;
+            const dest = document.getElementById('unzipDest').value.trim();
+            const res = await API.post('/files/unzip', { path, dest });
+            if (res.success) {
+                closeModal('unzipModal');
+                showToast(res.data.message || 'Extracted', 'success');
+                refreshDir();
+            } else {
+                showToast(res.error || 'Extract failed', 'error');
+            }
         }
 
         document.addEventListener('click', (e) => {
@@ -393,6 +465,8 @@
             if (!actBtn) return;
             const act = actBtn.dataset.act;
             if (act === 'rename') showRenameModal(actBtn.dataset.path, actBtn.dataset.name);
+            else if (act === 'zip') zipSingle(actBtn.dataset.path, actBtn.dataset.name);
+            else if (act === 'unzip') showUnzipModal(actBtn.dataset.path);
             else if (act === 'download') downloadItem(actBtn.dataset.path);
             else if (act === 'delete') deleteItem(actBtn.dataset.path, actBtn.dataset.name);
         });
@@ -501,10 +575,11 @@
 
             const body = document.getElementById('fileList');
             if (!data.data || data.data.length === 0) {
-                body.innerHTML = '<tr><td colspan="5"><div class="empty-state"><p>No results for "' + escHtml(query) + '"</p></div></td></tr>';
+                body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>No results for "' + escHtml(query) + '"</p></div></td></tr>';
                 return;
             }
             body.innerHTML = data.data.map(f => `<tr>
+                <td><input type="checkbox" class="fm-chk" value="${escHtml(f.path)}" aria-label="Select ${escHtml(f.name)}" onchange="updateZipBtn()"></td>
                 <td><button type="button" class="name fm-open-btn" data-act="${f.is_dir ? 'dir' : 'edit'}" data-path="${escHtml(f.path)}" style="background:none;border:none;padding:0;font:inherit;text-align:left;">${getFileIcon(f.extension, f.is_dir)}${escHtml(f.name)}</button></td>
                 <td style="color:var(--text-muted);">${f.is_dir ? '—' : formatBytes(f.size)}</td>
                 <td></td>

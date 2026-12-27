@@ -1,0 +1,226 @@
+{{define "supervisor.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h1>Process Supervisor</h1>
+                    <p>Run Laravel queue workers, Node, Python, or Go daemons via native OpenRC <code>supervise-daemon</code> (zero Python RAM bloat)</p>
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="loadWorkers()"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Refresh</button>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="openWorkerModal()"><i data-lucide="plus" style="width:14px;height:14px;" aria-hidden="true"></i> Add Worker</button>
+                </div>
+            </div>
+            <div class="page-body">
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="layers" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i> Managed Background Workers</h3>
+                    </div>
+                    <div class="card-body" id="workerList"><p style="color:var(--text-muted);">Loading...</p></div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Add/Edit Worker Modal -->
+    <div class="modal-overlay" id="workerModal">
+        <div class="modal" style="max-width:540px;" role="dialog" aria-modal="true" aria-labelledby="workerModalTitle">
+            <div class="modal-header">
+                <h3 id="workerModalTitle">Add Background Worker</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('workerModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="wEditing">
+                <div class="grid-2" style="gap:10px;">
+                    <div class="form-group">
+                        <label for="wName">Worker Slug</label>
+                        <input type="text" class="form-control mono" id="wName" placeholder="laravel-queue">
+                    </div>
+                    <div class="form-group">
+                        <label for="wPreset">Preset</label>
+                        <select class="form-control" id="wPreset" onchange="applyWorkerPreset()">
+                            <option value="custom">Custom Command</option>
+                            <option value="laravel_queue">Laravel Queue Worker</option>
+                            <option value="laravel_schedule">Laravel Scheduler Loop</option>
+                            <option value="node">Node.js App</option>
+                            <option value="python">Python Worker</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="wCmd">Command</label>
+                    <input type="text" class="form-control mono" id="wCmd" placeholder="php83 artisan queue:work --sleep=3 --tries=3">
+                </div>
+                <div class="grid-2" style="gap:10px;">
+                    <div class="form-group">
+                        <label for="wDir">Working Directory</label>
+                        <input type="text" class="form-control mono" id="wDir" value="/var/www">
+                    </div>
+                    <div class="form-group">
+                        <label for="wUser">Run As User</label>
+                        <select class="form-control" id="wUser">
+                            <option value="www-data">www-data</option>
+                            <option value="root">root</option>
+                            <option value="nginx">nginx</option>
+                            <option value="nobody">nobody</option>
+                        </select>
+                    </div>
+                </div>
+                <div style="display:flex; gap:18px; font-size:0.84rem;">
+                    <label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" id="wAuto" checked> Auto-start on boot</label>
+                    <label style="display:flex;align-items:center;gap:6px;" id="wStartNowWrap"><input type="checkbox" id="wStartNow" checked> Start immediately</label>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeModal('workerModal')">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="saveWorker()">Save Worker</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Worker Logs Modal -->
+    <div class="modal-overlay" id="workerLogModal">
+        <div class="modal" style="max-width:740px;" role="dialog" aria-modal="true" aria-labelledby="workerLogTitle">
+            <div class="modal-header">
+                <h3 id="workerLogTitle">Worker Logs</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('workerLogModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <pre id="workerLogPre" class="mono" style="margin:0;background:rgba(3,5,10,0.92);padding:14px;border-radius:10px;max-height:60vh;overflow:auto;font-size:0.78rem;white-space:pre-wrap;color:#cbd5e1;"></pre>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script>
+        let workers = [];
+        const presets = {
+            laravel_queue: 'php83 artisan queue:work --sleep=3 --tries=3 --max-time=3600',
+            laravel_schedule: 'php83 artisan schedule:work',
+            node: 'node server.js',
+            python: 'python3 app.py',
+        };
+        function applyWorkerPreset() {
+            const p = document.getElementById('wPreset').value;
+            if (presets[p]) document.getElementById('wCmd').value = presets[p];
+        }
+        function openWorkerModal(w) {
+            document.getElementById('wEditing').value = w ? w.name : '';
+            document.getElementById('workerModalTitle').textContent = w ? 'Edit Worker — ' + w.name : 'Add Background Worker';
+            document.getElementById('wName').value = w ? w.name : '';
+            document.getElementById('wName').disabled = !!w;
+            document.getElementById('wPreset').value = w ? w.preset : 'custom';
+            document.getElementById('wCmd').value = w ? w.command : '';
+            document.getElementById('wDir').value = w ? w.work_dir : '/var/www';
+            document.getElementById('wUser').value = w ? w.run_user : 'www-data';
+            document.getElementById('wAuto').checked = w ? !!w.autostart : true;
+            document.getElementById('wStartNowWrap').style.display = w ? 'none' : 'flex';
+            openModal('workerModal');
+        }
+        async function loadWorkers() {
+            const res = await API.get('/supervisor');
+            const el = document.getElementById('workerList');
+            if (!res.success || !res.data) {
+                el.innerHTML = '<p style="color:var(--accent-red);">Failed to load workers.</p>';
+                return;
+            }
+            workers = res.data.apps || [];
+            if (!workers.length) {
+                el.innerHTML = '<p style="color:var(--text-muted);font-size:0.88rem;">No background workers configured yet. Add a Laravel queue worker, scheduler loop, Node, or Python daemon.</p>';
+                return;
+            }
+            el.innerHTML = workers.map(w => {
+                const badge = w.status === 'started' ? 'badge-success' : (w.status === 'crashed' ? 'badge-danger' : 'badge-warning');
+                return `<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--border-color);border-radius:12px;margin-bottom:10px;flex-wrap:wrap;">
+                    <div style="min-width:220px;flex:1;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                            <strong>${escHtml(w.name)}</strong>
+                            <span class="badge ${badge}">${escHtml(w.status)}</span>
+                            <span class="badge badge-info">${escHtml(w.run_user)}</span>
+                            ${w.autostart ? '<span class="badge badge-success">autostart</span>' : ''}
+                        </div>
+                        <div class="mono" style="font-size:0.78rem;color:var(--text-muted);margin-top:4px;">${escHtml(w.command)} · ${escHtml(w.work_dir)}</div>
+                    </div>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                        ${w.status === 'started'
+                            ? `<button type="button" class="btn btn-ghost btn-sm" data-act="restart" data-name="${escHtml(w.name)}">Restart</button>
+                               <button type="button" class="btn btn-ghost btn-sm" data-act="stop" data-name="${escHtml(w.name)}">Stop</button>`
+                            : `<button type="button" class="btn btn-primary btn-sm" data-act="start" data-name="${escHtml(w.name)}">Start</button>`}
+                        <button type="button" class="btn btn-ghost btn-sm" data-act="logs" data-name="${escHtml(w.name)}">Logs</button>
+                        <button type="button" class="btn btn-ghost btn-sm" data-act="edit" data-name="${escHtml(w.name)}">Edit</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-act="delete" data-name="${escHtml(w.name)}" aria-label="Delete worker"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button>
+                    </div>
+                </div>`;
+            }).join('');
+            if (window.lucide) lucide.createIcons();
+        }
+        async function saveWorker() {
+            const editing = document.getElementById('wEditing').value;
+            const payload = {
+                name: document.getElementById('wName').value.trim(),
+                preset: document.getElementById('wPreset').value,
+                command: document.getElementById('wCmd').value.trim(),
+                work_dir: document.getElementById('wDir').value.trim(),
+                run_user: document.getElementById('wUser').value,
+                autostart: document.getElementById('wAuto').checked,
+                start_now: document.getElementById('wStartNow').checked,
+            };
+            const res = editing ? await API.put('/supervisor/' + encodeURIComponent(editing), payload) : await API.post('/supervisor', payload);
+            if (res.success) {
+                closeModal('workerModal');
+                showToast(res.data && res.data.warning ? res.data.warning : 'Worker saved', res.data && res.data.warning ? 'warning' : 'success');
+                loadWorkers();
+            } else {
+                showToast(res.error || 'Failed to save worker', 'error');
+            }
+        }
+        document.getElementById('workerList').addEventListener('click', async (ev) => {
+            const btn = ev.target.closest('button[data-act]');
+            if (!btn) return;
+            const name = btn.dataset.name;
+            const act = btn.dataset.act;
+            const w = workers.find(x => x.name === name);
+            if (act === 'edit') { openWorkerModal(w); return; }
+            if (act === 'logs') {
+                document.getElementById('workerLogTitle').textContent = 'Logs — ' + name;
+                document.getElementById('workerLogPre').textContent = 'Loading...';
+                openModal('workerLogModal');
+                const res = await API.get('/supervisor/' + encodeURIComponent(name) + '/logs');
+                document.getElementById('workerLogPre').textContent = (res.success && res.data && res.data.content) ? res.data.content : '(log empty)';
+                return;
+            }
+            if (act === 'delete') {
+                if (!confirm('Stop and remove worker "' + name + '"?')) return;
+                const res = await API.delete('/supervisor/' + encodeURIComponent(name));
+                res.success ? (showToast('Worker removed', 'success'), loadWorkers()) : showToast(res.error || 'Failed', 'error');
+                return;
+            }
+            btn.disabled = true;
+            const res = await API.post('/supervisor/' + encodeURIComponent(name) + '/' + act, {});
+            btn.disabled = false;
+            res.success ? (showToast('Worker ' + act + ': ' + res.data.status, 'success'), loadWorkers()) : showToast(res.error || 'Action failed', 'error');
+        });
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide) lucide.createIcons();
+            loadWorkers();
+        });
+    </script>
+</body>
+
+</html>
+{{end}}

@@ -45,7 +45,7 @@ func EnsurePhpMyAdminServed() (*PhpMyAdminSetupResult, error) {
 
 	// Allocate a port via the shared port manager (same as Sites)
 	pm := portmanager.Get()
-	port, err := pm.Allocate("custom", 0, "phpmyadmin")
+	port, err := pm.Allocate("system", 0, "phpmyadmin")
 	if err != nil {
 		return nil, fmt.Errorf("port manager could not allocate a port for phpMyAdmin: %w", err)
 	}

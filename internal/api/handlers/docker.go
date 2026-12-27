@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -431,6 +432,20 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 		hostPorts = append(hostPorts, p)
 	}
 
+	if req.TunnelDomain != "" {
+		fqdn, derr := EnforceDomainAvailability(nil, req.TunnelDomain, "", false)
+		if derr != nil {
+			var dce *DomainCheckError
+			if errors.As(derr, &dce) {
+				c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": derr.Error()})
+			return
+		}
+		req.TunnelDomain = fqdn
+	}
+
 	log.Printf("[docker] Creating container: %s (image: %s)", req.Name, req.Image)
 
 	createReq := docker.CreateContainerRequest{
@@ -696,10 +711,21 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 	}
 
 	if req.TunnelDomain != "" {
-		if err := validate.Domain(req.TunnelDomain); err != nil {
-			httputil.Error(c, http.StatusBadRequest, "Invalid tunnel domain: "+err.Error())
+		var existingDomain string
+		if prevApp, perr := getDeployApp(req.Name); perr == nil {
+			existingDomain = prevApp.TunnelDomain
+		}
+		fqdn, derr := EnforceDomainAvailability(nil, req.TunnelDomain, existingDomain, false)
+		if derr != nil {
+			var dce *DomainCheckError
+			if errors.As(derr, &dce) {
+				c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+				return
+			}
+			httputil.Error(c, http.StatusBadRequest, "Invalid tunnel domain: "+derr.Error())
 			return
 		}
+		req.TunnelDomain = fqdn
 	}
 
 	if req.Port > 0 {

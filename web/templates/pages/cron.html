@@ -1,0 +1,272 @@
+{{define "cron.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h1>Cron Jobs</h1>
+                    <p>Schedule backups, webhooks, log trims, cache drops, and shell tasks via BusyBox <code>crond</code></p>
+                </div>
+                <button type="button" class="btn btn-primary" onclick="openCronModal()">
+                    <i data-lucide="plus" style="width:15px;height:15px;" aria-hidden="true"></i> Add Cron Job
+                </button>
+            </div>
+            <div class="page-body">
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="clock" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i>Scheduled Tasks</h3>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="loadJobs()"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Refresh</button>
+                    </div>
+                    <div class="card-body" id="cronList">
+                        <p style="color:var(--text-muted); font-size:0.86rem;">Loading scheduled tasks...</p>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Add/Edit Cron Modal -->
+    <div class="modal-overlay" id="cronModal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cronModalTitle">
+            <div class="modal-header">
+                <h3 id="cronModalTitle">Add Cron Job</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('cronModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="cronId">
+                <div class="form-group">
+                    <label for="cronName">Task Name</label>
+                    <input type="text" class="form-control" id="cronName" placeholder="Nightly DB backup">
+                </div>
+                <div class="grid-2" style="gap:12px;">
+                    <div class="form-group">
+                        <label for="cronType">Task Type</label>
+                        <select class="form-control" id="cronType" onchange="onCronTypeChange()">
+                            <option value="shell">Shell Script / Command</option>
+                            <option value="http_get">HTTP GET Webhook</option>
+                            <option value="backup_db">Backup DB + Configs</option>
+                            <option value="backup_full">Full Backup (+ /var/www)</option>
+                            <option value="log_trim">Trim Large Logs (&gt;2 MB)</option>
+                            <option value="drop_caches">Drop RAM Page Cache</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label for="cronPreset">Quick Schedule</label>
+                        <select class="form-control" id="cronPreset" onchange="applyCronPreset()">
+                            <option value="">Custom expression</option>
+                            <option value="*/15 * * * *">Every 15 minutes</option>
+                            <option value="0 * * * *">Every hour</option>
+                            <option value="0 3 * * *">Daily at 03:00 IST</option>
+                            <option value="0 4 * * 0">Weekly (Sun 04:00)</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="cronSchedule">Cron Expression (5 fields: min hour dom mon dow)</label>
+                    <input type="text" class="form-control mono" id="cronSchedule" value="0 3 * * *" placeholder="0 3 * * *">
+                </div>
+                <div class="form-group" id="cronCmdGroup">
+                    <label for="cronCommand" id="cronCmdLabel">Command</label>
+                    <input type="text" class="form-control mono" id="cronCommand" placeholder="echo hello">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeModal('cronModal')">Cancel</button>
+                <button type="button" class="btn btn-primary" id="saveCronBtn" onclick="saveCronJob()">Save Task</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Execution Logs Modal -->
+    <div class="modal-overlay" id="cronLogsModal">
+        <div class="modal" style="max-width:720px;" role="dialog" aria-modal="true" aria-labelledby="cronLogsTitle">
+            <div class="modal-header">
+                <h3 id="cronLogsTitle">Task Execution Logs</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('cronLogsModal')">&times;</button>
+            </div>
+            <div class="modal-body" id="cronLogsBody" style="max-height:60vh; overflow-y:auto;"></div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script>
+        let cronJobs = [];
+        const typeLabels = {
+            shell: 'Shell', http_get: 'HTTP GET', backup_db: 'DB Backup',
+            backup_full: 'Full Backup', log_trim: 'Log Trim', drop_caches: 'Drop Cache'
+        };
+
+        function onCronTypeChange() {
+            const t = document.getElementById('cronType').value;
+            const grp = document.getElementById('cronCmdGroup');
+            const lbl = document.getElementById('cronCmdLabel');
+            const inp = document.getElementById('cronCommand');
+            if (t === 'shell') {
+                grp.style.display = '';
+                lbl.textContent = 'Shell Command';
+                inp.placeholder = 'php83 /var/www/site/cron.php';
+            } else if (t === 'http_get') {
+                grp.style.display = '';
+                lbl.textContent = 'URL';
+                inp.placeholder = 'https://example.com/cron';
+            } else {
+                grp.style.display = 'none';
+            }
+        }
+
+        function applyCronPreset() {
+            const v = document.getElementById('cronPreset').value;
+            if (v) document.getElementById('cronSchedule').value = v;
+        }
+
+        function openCronModal(job) {
+            document.getElementById('cronId').value = job ? job.id : '';
+            document.getElementById('cronModalTitle').textContent = job ? 'Edit Cron Job' : 'Add Cron Job';
+            document.getElementById('cronName').value = job ? job.name : '';
+            document.getElementById('cronType').value = job ? job.job_type : 'shell';
+            document.getElementById('cronSchedule').value = job ? job.schedule : '0 3 * * *';
+            document.getElementById('cronCommand').value = job ? job.command : '';
+            document.getElementById('cronPreset').value = '';
+            onCronTypeChange();
+            openModal('cronModal');
+        }
+
+        async function loadJobs() {
+            const res = await API.get('/cron');
+            const el = document.getElementById('cronList');
+            if (!res.success || !res.data) {
+                el.innerHTML = '<p style="color:var(--accent-red);">Failed to load cron jobs.</p>';
+                return;
+            }
+            cronJobs = res.data.jobs || [];
+            if (!cronJobs.length) {
+                el.innerHTML = '<p style="color:var(--text-muted); font-size:0.88rem;">No custom cron jobs yet. System periodic tasks (<code>/etc/periodic/*</code>) continue running untouched.</p>';
+                return;
+            }
+            el.innerHTML = cronJobs.map(j => {
+                const stBadge = j.last_status === 'ok'
+                    ? '<span class="badge badge-success">ok</span>'
+                    : (j.last_status === 'failed' ? '<span class="badge badge-danger">failed</span>' : '<span class="badge badge-info">never</span>');
+                return `
+                    <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 14px; border:1px solid var(--border-color); border-radius:12px; margin-bottom:10px; flex-wrap:wrap;">
+                        <div style="min-width:220px; flex:1;">
+                            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                                <strong>${escHtml(j.name)}</strong>
+                                <span class="badge badge-info">${escHtml(typeLabels[j.job_type] || j.job_type)}</span>
+                                ${j.enabled ? '<span class="badge badge-success">enabled</span>' : '<span class="badge badge-warning">paused</span>'}
+                                ${stBadge}
+                            </div>
+                            <div class="mono" style="font-size:0.78rem; color:var(--text-muted); margin-top:4px;">
+                                <code>${escHtml(j.schedule)}</code>${j.command ? ' · ' + escHtml(j.command) : ''}${j.last_run ? ' · Last: ' + escHtml(j.last_run) : ''}
+                            </div>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button type="button" class="btn btn-primary btn-sm" data-action="run" data-id="${j.id}">Run Now</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="toggle" data-id="${j.id}">${j.enabled ? 'Pause' : 'Enable'}</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="logs" data-id="${j.id}">Logs</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-action="edit" data-id="${j.id}">Edit</button>
+                            <button type="button" class="btn btn-danger btn-sm" data-action="delete" data-id="${j.id}" aria-label="Delete cron job"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+            if (window.lucide) lucide.createIcons();
+        }
+
+        document.getElementById('cronList').addEventListener('click', async (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const id = Number(btn.dataset.id);
+            const job = cronJobs.find(x => x.id === id);
+            if (!job) return;
+            const act = btn.dataset.action;
+            if (act === 'edit') {
+                openCronModal(job);
+            } else if (act === 'toggle') {
+                const res = await API.put('/cron/' + id, { enabled: !job.enabled });
+                res.success ? (showToast(job.enabled ? 'Task paused' : 'Task enabled', 'success'), loadJobs()) : showToast(res.error || 'Failed', 'error');
+            } else if (act === 'run') {
+                btn.disabled = true; btn.textContent = 'Running...';
+                const res = await API.post('/cron/' + id + '/run', {});
+                btn.disabled = false; btn.textContent = 'Run Now';
+                if (res.success && res.data) {
+                    showToast('Run ' + res.data.status + ' (' + res.data.duration_ms + 'ms)', res.data.status === 'ok' ? 'success' : 'error');
+                    loadJobs();
+                    viewCronLogs(id, job.name);
+                } else {
+                    showToast(res.error || 'Run failed', 'error');
+                }
+            } else if (act === 'logs') {
+                viewCronLogs(id, job.name);
+            } else if (act === 'delete') {
+                if (!confirm('Delete cron job "' + job.name + '"?')) return;
+                const res = await API.delete('/cron/' + id);
+                res.success ? (showToast('Task deleted', 'success'), loadJobs()) : showToast(res.error || 'Failed', 'error');
+            }
+        });
+
+        async function viewCronLogs(id, name) {
+            document.getElementById('cronLogsTitle').textContent = 'Logs — ' + name;
+            document.getElementById('cronLogsBody').innerHTML = '<p style="color:var(--text-muted);">Loading...</p>';
+            openModal('cronLogsModal');
+            const res = await API.get('/cron/' + id + '/logs');
+            const hist = (res.success && res.data && res.data.history) ? res.data.history : [];
+            if (!hist.length) {
+                document.getElementById('cronLogsBody').innerHTML = '<p style="color:var(--text-muted);">No manual executions recorded yet. Scheduled runs also append to Logs → Cron Jobs.</p>';
+                return;
+            }
+            document.getElementById('cronLogsBody').innerHTML = hist.map(h => `
+                <div style="border:1px solid var(--border-color); border-radius:10px; padding:10px 12px; margin-bottom:10px;">
+                    <div style="display:flex; justify-content:space-between; font-size:0.78rem; margin-bottom:6px;">
+                        <span class="badge ${h.status === 'ok' ? 'badge-success' : 'badge-danger'}">${escHtml(h.status)}</span>
+                        <span class="mono" style="color:var(--text-muted);">${escHtml(h.ran_at)} · ${h.duration_ms}ms</span>
+                    </div>
+                    <pre class="mono" style="margin:0; font-size:0.75rem; white-space:pre-wrap; color:var(--text-secondary);">${escHtml(h.output || '(no output)')}</pre>
+                </div>
+            `).join('');
+        }
+
+        async function saveCronJob() {
+            const id = document.getElementById('cronId').value;
+            const payload = {
+                name: document.getElementById('cronName').value.trim(),
+                job_type: document.getElementById('cronType').value,
+                schedule: document.getElementById('cronSchedule').value.trim(),
+                command: document.getElementById('cronCommand').value.trim()
+            };
+            const btn = document.getElementById('saveCronBtn');
+            btn.disabled = true;
+            const res = id ? await API.put('/cron/' + id, payload) : await API.post('/cron', payload);
+            btn.disabled = false;
+            if (res.success) {
+                closeModal('cronModal');
+                showToast('Cron job saved', 'success');
+                loadJobs();
+            } else {
+                showToast(res.error || 'Failed to save cron job', 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide) lucide.createIcons();
+            loadJobs();
+        });
+    </script>
+</body>
+
+</html>
+{{end}}

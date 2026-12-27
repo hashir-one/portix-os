@@ -17,14 +17,14 @@
             <div class="page-header">
                 <div>
                     <h1>Settings</h1>
-                    <p>Panel configuration and Android runtime guardrails</p>
+                    <p>{{if .IsAndroid}}Panel configuration, storage cleanup, and Android runtime guardrails{{else}}Panel configuration, storage cleanup, and PortixOS server guardrails{{end}}</p>
                 </div>
             </div>
             <div class="page-body">
-                <div class="card" style="margin-bottom:20px; max-width:740px;">
+                <div class="card" style="margin-bottom:20px; max-width:860px;">
                     <div class="card-header">
                         <h3><i data-lucide="settings" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i>Panel Settings</h3>
-                        <span class="badge badge-info" id="settingsModeBadge">android</span>
+                        <span class="badge badge-info" id="settingsModeBadge">{{if .IsAndroid}}android{{else}}linux{{end}}</span>
                     </div>
                     <div class="card-body">
                         <div class="grid-3" style="gap:14px;">
@@ -49,16 +49,47 @@
                     </div>
                 </div>
 
-                <div class="card" style="border-color: rgba(248, 113, 113, 0.28); max-width:740px;">
+                <!-- Storage & Junk Cleaner -->
+                <div class="card" style="margin-bottom:20px; max-width:860px;">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h3 style="margin:0;"><i data-lucide="hard-drive" style="width:16px;height:16px;color:var(--accent-primary);vertical-align:middle;margin-right:6px;" aria-hidden="true"></i>Storage &amp; Junk Cleaner</h3>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin-top:2px;">Inspect and reclaim orphaned Docker layers, rotated logs, package cache, stale temp files, and old backups.</p>
+                        </div>
+                        <div style="display:flex; gap:8px;">
+                            <button type="button" class="btn btn-ghost btn-sm" id="scanCleanupBtn" onclick="scanCleanup()"><i data-lucide="search" style="width:14px;height:14px;"></i> Scan Disk</button>
+                            <button type="button" class="btn btn-primary btn-sm" id="runCleanupBtn" disabled onclick="runCleanup()"><i data-lucide="trash-2" style="width:14px;height:14px;"></i> Clean Selected</button>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="diskOverview" style="margin-bottom:14px;">
+                            <div style="display:flex; justify-content:space-between; font-size:0.83rem; margin-bottom:6px; gap:8px; flex-wrap:wrap;">
+                                <span id="diskUsageText" style="color:var(--text-secondary);">Click <strong>Scan Disk</strong> to calculate reclaimable space.</span>
+                                <span id="diskDriverBadge"></span>
+                            </div>
+                            <div class="stat-bar" style="height:8px;">
+                                <div class="stat-bar-fill disk" id="cleanupDiskBar" style="width:0%"></div>
+                            </div>
+                        </div>
+                        <div id="cleanupCategories" style="display:grid; gap:10px;"></div>
+                        <div id="cleanupResult" style="display:none; margin-top:14px; padding:12px 14px; border-radius:10px; border:1px solid rgba(52,211,153,0.35); background:rgba(52,211,153,0.08); font-size:0.84rem; color:#a7f3d0;"></div>
+                    </div>
+                </div>
+
+                <div class="card" style="border-color: rgba(248, 113, 113, 0.28); max-width:860px;">
                     <div class="card-header">
                         <h3 style="color:var(--accent-red);"><i data-lucide="alert-triangle" style="width:16px;height:16px;" aria-hidden="true"></i>Recovery &amp; Thermal Guard</h3>
                     </div>
                     <div class="card-body">
+                        {{if .IsAndroid}}
                         <p style="color:var(--text-secondary); margin-bottom:12px; font-size:0.86rem;">Thermal Guard automatically pauses the Docker VM at <strong>45°C</strong> and pauses the main server at <strong>46°C</strong> to protect battery health.</p>
+                        {{else}}
+                        <p style="color:var(--text-secondary); margin-bottom:12px; font-size:0.86rem;">PortixOS Thermal Guard warns at <strong>43°C</strong>, pauses Docker at <strong>46°C</strong>, and auto-resumes when battery cools to <strong>≤ 39°C</strong>.</p>
+                        {{end}}
                         <div class="mono" style="display:grid; gap:8px; font-size:0.83rem; color:var(--text-muted);">
                             <div><code>portix password reset</code> — Reset admin password</div>
-                            <div><code>portix restart</code> — Restart panel</div>
-                            <div><code>portix tunnel restart</code> — Restart tunnels</div>
+                            <div><code>{{if .IsAndroid}}portix restart{{else}}rc-service portix restart{{end}}</code> — Restart panel</div>
+                            <div><code>{{if .IsAndroid}}portix tunnel restart{{else}}rc-service portix-panel-tunnel restart{{end}}</code> — Restart panel tunnel</div>
                         </div>
                     </div>
                 </div>
@@ -67,18 +98,31 @@
     </div>
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
     <script>
+        const isAndroid = {{if .IsAndroid}}true{{else}}false{{end}};
+        let cleanupScanData = null;
+
+        function fmtBytes(b) {
+            const n = Number(b || 0);
+            if (!n || n < 1024) return n + ' B';
+            const units = ['KB', 'MB', 'GB', 'TB'];
+            let v = n / 1024, i = 0;
+            while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+            return v.toFixed(v >= 10 ? 1 : 2) + ' ' + units[i];
+        }
+
         async function loadSettings() {
             const res = await API.get('/settings');
             if (!res.success || !res.data) return;
             const d = res.data;
-            document.getElementById('settingsModeBadge').textContent = d.mode || 'android';
+            document.getElementById('settingsModeBadge').textContent = d.mode || (isAndroid ? 'android' : 'linux');
             document.getElementById('settingsPort').value = d.port || 8443;
             document.getElementById('settingsDirectAccess').value = d.allow_direct_access ? 'true' : 'false';
             document.getElementById('settingsExpiry').value = d.session_expiry || 24;
-            document.getElementById('runtimeLimits').textContent =
-                `Docker VM: ${d.docker_vm_ram_mb || 1024} MB / ${d.docker_vm_cpus || 2} vCPUs • Thermal Guard: VM ${d.thermal_docker_c || 45}°C / Server ${d.thermal_server_c || 46}°C`;
+            document.getElementById('runtimeLimits').textContent = isAndroid
+                ? `Docker VM: ${d.docker_vm_ram_mb || 1024} MB / ${d.docker_vm_cpus || 2} vCPUs • Thermal Guard: VM ${d.thermal_docker_c || 45}°C / Server ${d.thermal_server_c || 46}°C`
+                : `Host Mode: Linux / PortixOS • Thermal Guard: warn 43°C / pause Docker 46°C / resume ≤ 39°C`;
         }
 
         async function saveSettings() {
@@ -97,6 +141,91 @@
             btn.disabled = false;
             if (res.success) showToast('Settings saved', 'success');
             else showToast(res.error || 'Failed to save settings', 'error');
+        }
+
+        function updateCleanButton() {
+            const checked = Array.from(document.querySelectorAll('.cln-chk:checked'));
+            const total = checked.reduce((acc, el) => acc + Number(el.dataset.bytes || 0), 0);
+            const btn = document.getElementById('runCleanupBtn');
+            btn.disabled = checked.length === 0;
+            btn.innerHTML = checked.length
+                ? `<i data-lucide="trash-2" style="width:14px;height:14px;"></i> Clean Selected (${fmtBytes(total)})`
+                : `<i data-lucide="trash-2" style="width:14px;height:14px;"></i> Clean Selected`;
+            lucide.createIcons();
+        }
+
+        async function scanCleanup() {
+            const btn = document.getElementById('scanCleanupBtn');
+            btn.disabled = true;
+            btn.textContent = 'Scanning…';
+            document.getElementById('cleanupResult').style.display = 'none';
+            const res = await API.get('/cleanup/scan');
+            btn.disabled = false;
+            btn.innerHTML = '<i data-lucide="search" style="width:14px;height:14px;"></i> Scan Disk';
+            if (!res.success || !res.data) {
+                showToast(res.error || 'Scan failed', 'error');
+                lucide.createIcons();
+                return;
+            }
+            cleanupScanData = res.data;
+            const d = res.data;
+            const pct = d.disk_total > 0 ? Math.min(100, Math.round((d.disk_used / d.disk_total) * 100)) : 0;
+            document.getElementById('cleanupDiskBar').style.width = pct + '%';
+            document.getElementById('diskUsageText').textContent = d.disk_total > 0
+                ? `${fmtBytes(d.disk_used)} used / ${fmtBytes(d.disk_total)} (${fmtBytes(d.disk_free)} free) • ${fmtBytes(d.total_reclaimable)} reclaimable`
+                : `${fmtBytes(d.total_reclaimable)} reclaimable`;
+            document.getElementById('diskDriverBadge').innerHTML = d.docker_driver
+                ? `<span class="badge ${d.docker_driver === 'vfs' ? 'badge-warning' : 'badge-info'}">Docker: ${escHtml(d.docker_driver)}${d.docker_vfs_bytes ? ' (' + fmtBytes(d.docker_vfs_bytes) + ')' : ''}</span>`
+                : '';
+
+            const box = document.getElementById('cleanupCategories');
+            box.innerHTML = (d.categories || []).map(cat => {
+                const itemsHtml = (cat.items && cat.items.length)
+                    ? `<details style="margin-top:6px; font-size:0.76rem; color:var(--text-muted);"><summary style="cursor:pointer;">Inspect ${cat.item_count} item(s)</summary><div class="mono" style="margin-top:4px; display:grid; gap:2px; word-break:break-all;">${cat.items.map(it => `<div>${escHtml(it)}</div>`).join('')}</div></details>`
+                    : '';
+                const warnHtml = cat.warning
+                    ? `<div style="margin-top:6px; font-size:0.76rem; color:#fbbf24;">⚠ ${escHtml(cat.warning)}</div>`
+                    : '';
+                return `<label style="display:flex; gap:12px; align-items:flex-start; padding:12px 14px; border:1px solid var(--border-color); border-radius:10px; background:var(--glass-subcard); cursor:pointer;">
+                    <input type="checkbox" class="cln-chk" value="${escHtml(cat.id)}" data-bytes="${Number(cat.bytes || 0)}" onchange="updateCleanButton()" style="margin-top:3px;">
+                    <div style="flex:1; min-width:0;">
+                        <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <strong style="font-size:0.88rem;">${escHtml(cat.label)}</strong>
+                            <span class="badge ${cat.bytes > 0 ? 'badge-info' : ''}">${fmtBytes(cat.bytes)} • ${cat.item_count}</span>
+                        </div>
+                        <div style="font-size:0.79rem; color:var(--text-secondary); margin-top:3px;">${escHtml(cat.description)}</div>
+                        ${warnHtml}
+                        ${itemsHtml}
+                    </div>
+                </label>`;
+            }).join('');
+            updateCleanButton();
+            lucide.createIcons();
+        }
+
+        async function runCleanup() {
+            const checked = Array.from(document.querySelectorAll('.cln-chk:checked'));
+            if (!checked.length) return;
+            const categories = checked.map(el => el.value);
+            const total = checked.reduce((acc, el) => acc + Number(el.dataset.bytes || 0), 0);
+            if (!confirm(`Clean ${categories.length} selected category(ies) (estimated ~${fmtBytes(total)})?\n\nActive containers, volumes, databases, and latest 2 backups are always preserved.`)) return;
+
+            const btn = document.getElementById('runCleanupBtn');
+            btn.disabled = true;
+            btn.textContent = 'Cleaning…';
+            const res = await API.post('/cleanup/run', { categories });
+            if (!res.success || !res.data) {
+                showToast(res.error || 'Cleanup failed', 'error');
+                updateCleanButton();
+                return;
+            }
+            const d = res.data;
+            const box = document.getElementById('cleanupResult');
+            box.style.display = 'block';
+            box.innerHTML = `<div style="font-weight:600; margin-bottom:6px;">✓ Reclaimed ${fmtBytes(d.freed_bytes)} — Free disk now ${fmtBytes(d.disk_free)}</div>` +
+                (d.results || []).map(r => `<div style="font-size:0.79rem; color:${r.error ? '#fca5a5' : '#cbd5e1'};">• <strong>${escHtml(r.category)}</strong>: ${escHtml(r.message || '')} (${fmtBytes(r.freed_bytes)})${r.error ? ' — ' + escHtml(r.error) : ''}</div>`).join('');
+            showToast(`Reclaimed ${fmtBytes(d.freed_bytes)}`, 'success');
+            await scanCleanup();
         }
 
         loadSettings();

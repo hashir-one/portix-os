@@ -1,0 +1,244 @@
+{{define "firewall.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h1>Firewall &amp; Security</h1>
+                    <p>Manage <code>PORTIX_INPUT</code> rules (<code>iptables-legacy</code>) safely without touching Docker chains, plus <code>fail2ban</code> jails</p>
+                </div>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="loadFirewall()"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Refresh</button>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="openRuleModal()"><i data-lucide="plus" style="width:14px;height:14px;" aria-hidden="true"></i> Add Rule</button>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px;">
+                    <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">Chain Status</div><div id="fwChainStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">—</div></div></div>
+                    <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">Custom Rules</div><div id="fwCustomStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">0</div></div></div>
+                    <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">fail2ban</div><div id="fwF2bStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">—</div></div></div>
+                    <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">Banned IPs</div><div id="fwBannedStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">0</div></div></div>
+                </div>
+
+                <!-- Custom Rules -->
+                <div class="card" style="margin-bottom:16px;">
+                    <div class="card-header">
+                        <h3><i data-lucide="shield-check" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i> Custom Rules (Persisted Across Reboots)</h3>
+                    </div>
+                    <div class="card-body" id="customRulesBody"><p style="color:var(--text-muted);">Loading...</p></div>
+                </div>
+
+                <!-- fail2ban Jails -->
+                <div class="card" style="margin-bottom:16px;">
+                    <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+                        <h3><i data-lucide="ban" style="width:16px;height:16px;color:var(--accent-red);" aria-hidden="true"></i> fail2ban Jails</h3>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+                            <select class="form-control" id="banJail" style="width:130px; height:32px; font-size:0.8rem;"><option value="sshd">sshd</option></select>
+                            <input type="text" class="form-control mono" id="banIP" placeholder="203.0.113.10" style="width:155px; height:32px; font-size:0.8rem;">
+                            <button type="button" class="btn btn-danger btn-sm" onclick="banIP()">Ban IP</button>
+                        </div>
+                    </div>
+                    <div class="card-body" id="f2bBody"><p style="color:var(--text-muted);">Loading...</p></div>
+                </div>
+
+                <!-- Live PORTIX_INPUT -->
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="list" style="width:16px;height:16px;color:var(--text-accent);" aria-hidden="true"></i> Live <code>PORTIX_INPUT</code> Chain</h3>
+                    </div>
+                    <div class="card-body" id="chainBody" style="padding:0;"></div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Add Rule Modal -->
+    <div class="modal-overlay" id="ruleModal">
+        <div class="modal" style="max-width:480px;" role="dialog" aria-modal="true" aria-labelledby="ruleModalTitle">
+            <div class="modal-header">
+                <h3 id="ruleModalTitle">Add Firewall Rule</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('ruleModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px;">
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="applyFwPreset('ACCEPT','tcp',80,'wlan0','HTTP LAN')">HTTP 80</button>
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="applyFwPreset('ACCEPT','tcp',443,'wlan0','HTTPS LAN')">HTTPS 443</button>
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="applyFwPreset('ACCEPT','tcp',3306,'wlan0','MariaDB LAN')">MySQL 3306</button>
+                </div>
+                <div class="grid-2" style="gap:10px;">
+                    <div class="form-group">
+                        <label for="fwAction">Action</label>
+                        <select class="form-control" id="fwAction"><option value="ACCEPT">ACCEPT</option><option value="DROP">DROP</option></select>
+                    </div>
+                    <div class="form-group">
+                        <label for="fwProto">Protocol</label>
+                        <select class="form-control" id="fwProto"><option value="tcp">TCP</option><option value="udp">UDP</option></select>
+                    </div>
+                </div>
+                <div class="grid-2" style="gap:10px;">
+                    <div class="form-group">
+                        <label for="fwPort">Port</label>
+                        <input type="number" class="form-control mono" id="fwPort" min="1" max="65535" placeholder="8088">
+                    </div>
+                    <div class="form-group">
+                        <label for="fwIface">Interface (optional)</label>
+                        <select class="form-control" id="fwIface">
+                            <option value="wlan0">wlan0 (Wi-Fi)</option>
+                            <option value="">Any interface</option>
+                            <option value="rndis0">rndis0 (USB)</option>
+                            <option value="usb0">usb0</option>
+                        </select>
+                    </div>
+                </div>
+                <div class="form-group">
+                    <label for="fwSource">Source IP / CIDR (optional, e.g. <code>192.168.1.0/24</code>)</label>
+                    <input type="text" class="form-control mono" id="fwSource" placeholder="leave blank for any">
+                </div>
+                <div class="form-group">
+                    <label for="fwComment">Note</label>
+                    <input type="text" class="form-control" id="fwComment" maxlength="80" placeholder="LAN metrics port">
+                </div>
+                <p style="font-size:0.78rem;color:var(--text-muted);margin:0;">Rules are inserted right before the final <code>-j DROP</code> rule. Docker <code>FORWARD</code>/<code>NAT</code> chains and baseline rescue rules are never altered.</p>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeModal('ruleModal')">Cancel</button>
+                <button type="button" class="btn btn-primary" onclick="saveRule()">Add Rule</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script>
+        function openRuleModal() {
+            document.getElementById('fwPort').value = '';
+            document.getElementById('fwSource').value = '';
+            document.getElementById('fwComment').value = '';
+            openModal('ruleModal');
+        }
+        function applyFwPreset(act, proto, port, iface, note) {
+            document.getElementById('fwAction').value = act;
+            document.getElementById('fwProto').value = proto;
+            document.getElementById('fwPort').value = port;
+            document.getElementById('fwIface').value = iface;
+            document.getElementById('fwComment').value = note;
+        }
+        async function loadFirewall() {
+            const res = await API.get('/firewall/status');
+            if (!res.success || !res.data) {
+                showToast(res.error || 'Failed to load firewall status', 'error');
+                return;
+            }
+            const d = res.data;
+            document.getElementById('fwChainStat').innerHTML = d.chain_ready
+                ? '<span style="color:var(--accent-green);">Active</span>'
+                : '<span style="color:var(--accent-red);">Missing</span>';
+            document.getElementById('fwCustomStat').textContent = (d.custom_rules || []).length;
+            document.getElementById('fwF2bStat').innerHTML = d.fail2ban_active
+                ? '<span style="color:var(--accent-green);">Running</span>'
+                : '<span style="color:var(--accent-amber);">Stopped</span>';
+            document.getElementById('fwBannedStat').textContent = d.total_banned || 0;
+
+            const custom = d.custom_rules || [];
+            const crEl = document.getElementById('customRulesBody');
+            if (!custom.length) {
+                crEl.innerHTML = '<p style="color:var(--text-muted);font-size:0.86rem;">No custom rules yet. Only SSH (22) and Panel (8443) from RFC1918 LAN plus USB rescue are permitted.</p>';
+            } else {
+                crEl.innerHTML = `<div class="table-container"><table><thead><tr><th>Action</th><th>Proto / Port</th><th>Source</th><th>Interface</th><th>Note</th><th></th></tr></thead><tbody>` +
+                    custom.map(r => `<tr>
+                        <td><span class="badge ${r.action === 'ACCEPT' ? 'badge-success' : 'badge-danger'}">${escHtml(r.action)}</span></td>
+                        <td class="mono">${escHtml(r.protocol.toUpperCase())} ${escHtml(r.port)}</td>
+                        <td class="mono">${escHtml(r.source || 'any')}</td>
+                        <td class="mono">${escHtml(r.iface || 'any')}</td>
+                        <td>${escHtml(r.comment || '—')}</td>
+                        <td><button type="button" class="btn btn-danger btn-sm fw-del-btn" data-id="${r.id}" aria-label="Delete rule"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button></td>
+                    </tr>`).join('') + `</tbody></table></div>`;
+            }
+
+            const jails = d.fail2ban_jails || [];
+            const jailSel = document.getElementById('banJail');
+            if (jails.length) {
+                jailSel.innerHTML = jails.map(j => `<option value="${escHtml(j.name)}">${escHtml(j.name)}</option>`).join('');
+            }
+            const f2bEl = document.getElementById('f2bBody');
+            if (!jails.length) {
+                f2bEl.innerHTML = '<p style="color:var(--text-muted);font-size:0.86rem;">No active fail2ban jails detected.</p>';
+            } else {
+                f2bEl.innerHTML = jails.map(j => {
+                    const ips = (j.banned || []).length
+                        ? j.banned.map(ip => `<span class="badge badge-danger" style="margin-right:6px;margin-top:4px;gap:6px;display:inline-flex;align-items:center;">${escHtml(ip)} <button type="button" class="fw-unban-btn" data-jail="${escHtml(j.name)}" data-ip="${escHtml(ip)}" style="background:none;border:none;color:inherit;cursor:pointer;padding:0;font-weight:700;" aria-label="Unban ${escHtml(ip)}">&times;</button></span>`).join('')
+                        : '<span style="color:var(--text-muted);font-size:0.82rem;">No banned IPs</span>';
+                    return `<div style="padding:10px 12px;border:1px solid var(--border-color);border-radius:10px;margin-bottom:8px;">
+                        <div style="display:flex;justify-content:space-between;align-items:center;"><strong>${escHtml(j.name)}</strong><span class="badge badge-info">${j.total} banned</span></div>
+                        <div style="margin-top:6px;">${ips}</div>
+                    </div>`;
+                }).join('');
+            }
+
+            const chain = d.chain_rules || [];
+            document.getElementById('chainBody').innerHTML = `<div class="table-container"><table><thead><tr><th>#</th><th>Rule Specification</th><th>Type</th></tr></thead><tbody>` +
+                chain.map(r => `<tr>
+                    <td class="mono" style="width:48px;color:var(--text-muted);">${r.line_num}</td>
+                    <td class="mono" style="font-size:0.78rem;">${escHtml(r.spec)}</td>
+                    <td>${r.protected ? '<span class="badge badge-warning">baseline</span>' : '<span class="badge badge-info">custom/lan</span>'}</td>
+                </tr>`).join('') + `</tbody></table></div>`;
+            if (window.lucide) lucide.createIcons();
+        }
+        async function saveRule() {
+            const payload = {
+                action: document.getElementById('fwAction').value,
+                protocol: document.getElementById('fwProto').value,
+                port: Number(document.getElementById('fwPort').value),
+                iface: document.getElementById('fwIface').value,
+                source: document.getElementById('fwSource').value.trim(),
+                comment: document.getElementById('fwComment').value.trim(),
+            };
+            const res = await API.post('/firewall/rules', payload);
+            if (res.success) { closeModal('ruleModal'); showToast('Firewall rule added', 'success'); loadFirewall(); }
+            else showToast(res.error || 'Failed to add rule', 'error');
+        }
+        async function banIP() {
+            const jail = document.getElementById('banJail').value;
+            const ip = document.getElementById('banIP').value.trim();
+            if (!ip) { showToast('Enter an IP address', 'error'); return; }
+            const res = await API.post('/firewall/fail2ban/ban', { jail, ip });
+            if (res.success) { document.getElementById('banIP').value = ''; showToast('Banned ' + ip, 'success'); loadFirewall(); }
+            else showToast(res.error || 'Ban failed', 'error');
+        }
+        document.addEventListener('click', async (ev) => {
+            const del = ev.target.closest('.fw-del-btn');
+            if (del) {
+                if (!confirm('Delete firewall rule #' + del.dataset.id + '?')) return;
+                const res = await API.delete('/firewall/rules/' + del.dataset.id);
+                res.success ? (showToast('Rule deleted', 'success'), loadFirewall()) : showToast(res.error || 'Delete failed', 'error');
+                return;
+            }
+            const unban = ev.target.closest('.fw-unban-btn');
+            if (unban) {
+                const res = await API.post('/firewall/fail2ban/unban', { jail: unban.dataset.jail, ip: unban.dataset.ip });
+                res.success ? (showToast('Unbanned ' + unban.dataset.ip, 'success'), loadFirewall()) : showToast(res.error || 'Unban failed', 'error');
+            }
+        });
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide) lucide.createIcons();
+            loadFirewall();
+        });
+    </script>
+</body>
+
+</html>
+{{end}}

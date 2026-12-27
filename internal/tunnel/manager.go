@@ -118,35 +118,42 @@ func (m *Manager) AddIngressRule(domain string, port int, appType string, appID 
 	if reason, bad := nonHTTPPorts[port]; bad {
 		return fmt.Errorf("port %d is not HTTP-compatible (%s). Cloudflare tunnels only forward HTTP/HTTPS traffic", port, reason)
 	}
+	return m.addIngressRuleTarget(domain, fmt.Sprintf("http://localhost:%d", port), appType, appID)
+}
 
+// AddRawIngressRule registers a non-HTTP ingress rule (used exclusively by the SSH Tunnel manager).
+func (m *Manager) AddRawIngressRule(domain, serviceURL, appType string, appID int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !strings.HasPrefix(serviceURL, "ssh://") && !strings.HasPrefix(serviceURL, "http://") && !strings.HasPrefix(serviceURL, "https://") {
+		return fmt.Errorf("unsupported ingress target scheme: %s", serviceURL)
+	}
+	return m.addIngressRuleTarget(domain, serviceURL, appType, appID)
+}
+
+// addIngressRuleTarget assumes caller holds m.mu.
+func (m *Manager) addIngressRuleTarget(domain, target, appType string, appID int) error {
 	// Load CF config from DB if not already set
 	m.ensureConfigured()
 
 	log.Printf("[tunnel] ── Adding ingress rule ──")
 	log.Printf("[tunnel]   Domain:  %s", domain)
-	log.Printf("[tunnel]   Target:  localhost:%d", port)
+	log.Printf("[tunnel]   Target:  %s", target)
 	log.Printf("[tunnel]   Type:    %s (ID: %d)", appType, appID)
 
-	// Check if this domain already has an ingress rule
-	var existingID int
-	database.DB().QueryRow("SELECT id FROM tunnel_ingress_rules WHERE domain = ?", domain).Scan(&existingID)
-	if existingID > 0 {
-		log.Printf("[tunnel]   ⚠ Ingress rule already exists for %s (id=%d) — updating target to localhost:%d", domain, existingID, port)
-	}
-
-	// 1. Create or update DNS CNAME record
+	// 1. Create or update DNS CNAME record (fail clearly when Cloudflare IS configured)
 	var dnsRecordID string
 	if m.cf != nil && m.tunnelID != "" {
 		log.Printf("[tunnel]   Step 1: Upserting DNS CNAME → %s.cfargotunnel.com", m.tunnelID)
 		record, err := m.cf.CreateDNSRecord(domain, m.tunnelID)
 		if err != nil {
-			log.Printf("[tunnel]   ⚠ DNS upsert failed: %v (continuing without DNS)", err)
-		} else {
-			dnsRecordID = record.ID
-			log.Printf("[tunnel]   ✓ DNS CNAME upserted (record ID: %s)", dnsRecordID)
-			if appType == "site" && appID > 0 {
-				database.DB().Exec("UPDATE sites SET dns_record_id = ? WHERE id = ?", dnsRecordID, appID)
-			}
+			log.Printf("[tunnel]   ✗ DNS upsert failed: %v", err)
+			return fmt.Errorf("Cloudflare DNS failed for %s: %w", domain, err)
+		}
+		dnsRecordID = record.ID
+		log.Printf("[tunnel]   ✓ DNS CNAME upserted (record ID: %s)", dnsRecordID)
+		if appType == "site" && appID > 0 {
+			database.DB().Exec("UPDATE sites SET dns_record_id = ? WHERE id = ?", dnsRecordID, appID)
 		}
 	} else {
 		log.Printf("[tunnel]   ⚠ Cloudflare not configured — skipping DNS")
@@ -156,8 +163,8 @@ func (m *Manager) AddIngressRule(domain string, port int, appType string, appID 
 	log.Printf("[tunnel]   Step 2: Upserting ingress rule in database")
 	_, err := database.DB().Exec(
 		"INSERT INTO tunnel_ingress_rules (domain, target, app_type, app_id) VALUES (?, ?, ?, ?) "+
-			"ON CONFLICT(domain) DO UPDATE SET target=excluded.target, app_type=excluded.app_type, app_id=excluded.app_id",
-		domain, fmt.Sprintf("http://localhost:%d", port), appType, appID,
+			"ON CONFLICT(domain) DO UPDATE SET target=excluded.target, app_type=excluded.app_type, app_id=excluded.app_id, enabled=1",
+		domain, target, appType, appID,
 	)
 	if err != nil {
 		if dnsRecordID != "" && m.cf != nil {
@@ -182,7 +189,7 @@ func (m *Manager) AddIngressRule(domain string, port int, appType string, appID 
 		log.Printf("[tunnel]   ✓ Tunnel service reloaded")
 	}
 
-	log.Printf("[tunnel] ── Ingress complete: %s → localhost:%d ──", domain, port)
+	log.Printf("[tunnel] ── Ingress complete: %s → %s ──", domain, target)
 	return nil
 }
 
@@ -215,10 +222,12 @@ func (m *Manager) RemoveIngressRule(domain string) error {
 		}
 	}
 
-	// Remove from DB
+	// Remove from DB and clear stale dns_record_id references
 	if _, err := database.DB().Exec("DELETE FROM tunnel_ingress_rules WHERE domain = ?", domain); err != nil {
 		log.Printf("[tunnel] Warning: failed to delete ingress rule from DB: %v", err)
 	}
+	_, _ = database.DB().Exec("UPDATE sites SET dns_record_id = '' WHERE domain = ?", domain)
+	_, _ = database.DB().Exec("UPDATE docker_apps SET dns_record_id = '' WHERE domain = ?", domain)
 
 	// Regenerate and reload
 	if err := m.regenerateConfig(); err != nil {
@@ -832,7 +841,7 @@ func (m *Manager) RepairTunnel(which string) error {
 		var panelDomain string
 		database.DB().QueryRow("SELECT COALESCE(panel_domain,'') FROM cloudflare_config WHERE id=1").Scan(&panelDomain)
 		if panelDomain == "" {
-			panelDomain = "panel.example.com"
+			return fmt.Errorf("panel_domain is not configured — set it in Tunnels → Cloudflare Configuration first")
 		}
 		panelConfig := TunnelConfig{
 			Tunnel:          tun.ID,
@@ -853,10 +862,8 @@ func (m *Manager) RepairTunnel(which string) error {
 		database.DB().Exec("UPDATE cloudflare_config SET tunnel_panel_id = ? WHERE id = 1", tun.ID)
 
 		// Update DNS
-		if panelDomain != "panel.example.com" {
-			if _, dnsErr := m.cf.CreateDNSRecord(panelDomain, tun.ID); dnsErr != nil {
-				log.Printf("[tunnel] RepairTunnel: DNS update for panel failed: %v", dnsErr)
-			}
+		if _, dnsErr := m.cf.CreateDNSRecord(panelDomain, tun.ID); dnsErr != nil {
+			log.Printf("[tunnel] RepairTunnel: DNS update for panel failed: %v", dnsErr)
 		}
 	} else {
 		m.tunnelID = tun.ID

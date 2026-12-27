@@ -37,12 +37,24 @@
             <span class="icon" aria-hidden="true"><i data-lucide="database"></i></span>
             <span>Databases</span>
         </a>
+        {{if not .IsAndroid}}
+        <a href="/supervisor" class="sidebar-link {{if eq .Active "supervisor"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="layers"></i></span>
+            <span>Supervisor</span>
+        </a>
+        {{end}}
 
         <div class="sidebar-section-title">Network</div>
         <a href="/tunnels" class="sidebar-link {{if eq .Active "tunnels"}}active{{end}}">
             <span class="icon" aria-hidden="true"><i data-lucide="cable"></i></span>
             <span>Tunnels</span>
         </a>
+        {{if not .IsAndroid}}
+        <a href="/firewall" class="sidebar-link {{if eq .Active "firewall"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="shield"></i></span>
+            <span>Firewall</span>
+        </a>
+        {{end}}
 
         <div class="sidebar-section-title">Tools</div>
         <a href="/files" class="sidebar-link {{if eq .Active "files"}}active{{end}}">
@@ -53,6 +65,20 @@
             <span class="icon" aria-hidden="true"><i data-lucide="terminal"></i></span>
             <span>Terminal</span>
         </a>
+        <a href="/logs" class="sidebar-link {{if eq .Active "logs"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="scroll-text"></i></span>
+            <span>Logs</span>
+        </a>
+        {{if not .IsAndroid}}
+        <a href="/cron" class="sidebar-link {{if eq .Active "cron"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="clock"></i></span>
+            <span>Cron Jobs</span>
+        </a>
+        <a href="/backups" class="sidebar-link {{if eq .Active "backups"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="archive"></i></span>
+            <span>Backups</span>
+        </a>
+        {{end}}
 
         {{if .IsAndroid}}
         <a href="/android" class="sidebar-link {{if eq .Active "android"}}active{{end}}">

@@ -1,0 +1,149 @@
+{{define "logs.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h1>Logs Center</h1>
+                    <p>Unified bounded log tail viewer across panel, tunnels, Nginx, PHP-FPM, power, boot, and backups</p>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <label style="display:flex; align-items:center; gap:6px; font-size:0.82rem; color:var(--text-secondary);">
+                        <input type="checkbox" id="autoRefreshChk" onchange="toggleAutoRefresh()"> Auto (5s)
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-sm" onclick="loadLog()"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Refresh</button>
+                    <button type="button" class="btn btn-danger btn-sm" onclick="clearCurrentLog()"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i> Clear</button>
+                </div>
+            </div>
+            <div class="page-body">
+                <div class="card" style="margin-bottom:14px;">
+                    <div class="card-body" style="padding:14px;">
+                        <div id="logTabs" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;"></div>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                            <input type="search" class="form-control" id="logSearch" placeholder="Search log lines..." style="max-width:300px;" oninput="debounceLoad()">
+                            <select class="form-control" id="logLevel" style="max-width:160px;" onchange="loadLog()">
+                                <option value="all">All levels</option>
+                                <option value="error">Errors only</option>
+                                <option value="warn">Warnings only</option>
+                                <option value="ok">Healthy / OK</option>
+                            </select>
+                            <span id="logCounts" style="font-size:0.8rem; color:var(--text-muted);"></span>
+                        </div>
+                    </div>
+                </div>
+                <div class="card">
+                    <div class="card-body" style="padding:0;">
+                        <div id="logViewer" class="mono" style="background:rgba(3,5,10,0.92); padding:14px 16px; border-radius:14px; max-height:66vh; overflow:auto; font-size:0.78rem; line-height:1.6;">
+                            <span style="color:var(--text-muted);">Loading logs...</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script>
+        let logSources = [];
+        let activeSource = 'panel';
+        let autoTimer = null;
+        let searchTimer = null;
+
+        function debounceLoad() {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(loadLog, 220);
+        }
+
+        function toggleAutoRefresh() {
+            if (autoTimer) { clearInterval(autoTimer); autoTimer = null; }
+            if (document.getElementById('autoRefreshChk').checked) {
+                autoTimer = setInterval(loadLog, 5000);
+            }
+        }
+
+        async function loadSources() {
+            const res = await API.get('/logs/sources');
+            if (!res.success || !res.data) return;
+            logSources = res.data.sources || [];
+            if (logSources.length && !logSources.some(s => s.id === activeSource)) {
+                activeSource = logSources[0].id;
+            }
+            renderTabs();
+            loadLog();
+        }
+
+        function renderTabs() {
+            const el = document.getElementById('logTabs');
+            el.innerHTML = logSources.map(s => `
+                <button type="button" class="btn btn-sm ${s.id === activeSource ? 'btn-primary' : 'btn-ghost'}" data-src="${escHtml(s.id)}">${escHtml(s.label)}</button>
+            `).join('');
+        }
+
+        document.getElementById('logTabs').addEventListener('click', (ev) => {
+            const btn = ev.target.closest('button[data-src]');
+            if (!btn) return;
+            activeSource = btn.dataset.src;
+            renderTabs();
+            loadLog();
+        });
+
+        async function loadLog() {
+            const q = encodeURIComponent(document.getElementById('logSearch').value.trim());
+            const lvl = encodeURIComponent(document.getElementById('logLevel').value);
+            const res = await API.get('/logs/' + encodeURIComponent(activeSource) + '?lines=250&level=' + lvl + '&q=' + q);
+            const viewer = document.getElementById('logViewer');
+            if (!res.success || !res.data) {
+                viewer.innerHTML = '<span style="color:var(--accent-red);">Failed to load log.</span>';
+                return;
+            }
+            const c = res.data.counts || {};
+            document.getElementById('logCounts').innerHTML =
+                `<span class="badge ${c.error ? 'badge-danger' : 'badge-success'}">${c.error || 0} err</span> ` +
+                `<span class="badge ${c.warn ? 'badge-warning' : 'badge-info'}">${c.warn || 0} warn</span>`;
+            const lines = res.data.lines || [];
+            if (!lines.length) {
+                viewer.innerHTML = '<span style="color:var(--text-muted);">(no matching log lines)</span>';
+                return;
+            }
+            const colors = { error: '#fda4af', warn: '#fcd34d', ok: '#6ee7b7', info: '#94a3b8' };
+            viewer.innerHTML = lines.map(ln =>
+                `<div style="color:${colors[ln.level] || '#94a3b8'}; border-bottom:1px solid rgba(255,255,255,0.04); padding:2px 0; white-space:pre-wrap; word-break:break-word;">${escHtml(ln.text)}</div>`
+            ).join('');
+            viewer.scrollTop = viewer.scrollHeight;
+        }
+
+        async function clearCurrentLog() {
+            if (!confirm('Truncate log "' + activeSource + '"?')) return;
+            const res = await API.post('/logs/' + encodeURIComponent(activeSource) + '/clear', {});
+            if (res.success) {
+                showToast('Log cleared', 'success');
+                loadLog();
+            } else {
+                showToast(res.error || 'Cannot clear log', 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide) lucide.createIcons();
+            const qsSrc = new URLSearchParams(window.location.search).get('source');
+            if (qsSrc) activeSource = qsSrc;
+            loadSources();
+        });
+    </script>
+</body>
+
+</html>
+{{end}}

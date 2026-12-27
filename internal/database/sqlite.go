@@ -112,7 +112,7 @@ func migrate() error {
 
 	CREATE TABLE IF NOT EXISTS ports (
 		port INTEGER PRIMARY KEY,
-		app_type TEXT NOT NULL CHECK(app_type IN ('site','docker','system')),
+		app_type TEXT NOT NULL CHECK(app_type IN ('site','docker','system','custom')),
 		app_id INTEGER NOT NULL,
 		allocated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
@@ -215,8 +215,69 @@ func migrate() error {
 	);
 
 	CREATE INDEX IF NOT EXISTS idx_deploy_history_app ON deploy_history(app_name, started_at DESC);
+
+	CREATE TABLE IF NOT EXISTS cron_jobs (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT NOT NULL,
+		job_type TEXT NOT NULL DEFAULT 'shell' CHECK(job_type IN ('shell','http_get','backup_db','backup_full','log_trim','drop_caches')),
+		schedule TEXT NOT NULL,
+		command TEXT DEFAULT '',
+		enabled INTEGER DEFAULT 1,
+		last_run DATETIME,
+		last_status TEXT DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS cron_history (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		job_id INTEGER NOT NULL,
+		status TEXT NOT NULL,
+		output TEXT DEFAULT '',
+		duration_ms INTEGER DEFAULT 0,
+		ran_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		FOREIGN KEY (job_id) REFERENCES cron_jobs(id) ON DELETE CASCADE
+	);
+
+	CREATE INDEX IF NOT EXISTS idx_cron_history_job ON cron_history(job_id, ran_at DESC);
+
+	CREATE TABLE IF NOT EXISTS firewall_rules (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		action TEXT NOT NULL DEFAULT 'ACCEPT' CHECK(action IN ('ACCEPT','DROP')),
+		protocol TEXT NOT NULL DEFAULT 'tcp' CHECK(protocol IN ('tcp','udp')),
+		port INTEGER NOT NULL,
+		source TEXT DEFAULT '',
+		iface TEXT DEFAULT '',
+		comment TEXT DEFAULT '',
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+
+	CREATE TABLE IF NOT EXISTS supervisor_apps (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		name TEXT UNIQUE NOT NULL,
+		preset TEXT DEFAULT 'custom',
+		command TEXT NOT NULL,
+		work_dir TEXT DEFAULT '/var/www',
+		run_user TEXT DEFAULT 'root',
+		autostart INTEGER DEFAULT 1,
+		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
 	`
 
-	_, err := db.Exec(schema)
-	return err
+	if _, err := db.Exec(schema); err != nil {
+		return err
+	}
+
+	// Idempotent column migrations for enhanced site controls (Phase 2).
+	siteCols := []string{
+		"ALTER TABLE sites ADD COLUMN preset TEXT DEFAULT 'default'",
+		"ALTER TABLE sites ADD COLUMN proxy_port INTEGER DEFAULT 0",
+		"ALTER TABLE sites ADD COLUMN redirect_url TEXT DEFAULT ''",
+		"ALTER TABLE sites ADD COLUMN redirect_code INTEGER DEFAULT 301",
+	}
+	for _, stmt := range siteCols {
+		_, _ = db.Exec(stmt)
+	}
+	return nil
 }

@@ -85,12 +85,13 @@ func (m *Manager) GetServiceStatus() *ServiceStatus {
 func FindPhpMyAdminPath() string {
 	candidates := []string{
 		"/usr/share/phpmyadmin",
+		"/usr/share/webapps/phpmyadmin",
 		"/var/www/html/phpmyadmin",
 		"/var/www/phpmyadmin",
 		"/opt/phpmyadmin",
 	}
 	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
+		if info, err := os.Stat(p + "/index.php"); err == nil && !info.IsDir() {
 			return p
 		}
 	}

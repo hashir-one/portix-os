@@ -1,6 +1,7 @@
 package dbmanager
 
 import (
+	"bytes"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -32,26 +33,37 @@ type DBUser struct {
 	Host string `json:"host"`
 }
 
-// mysqlExec runs a mysql command as root (socket auth)
+// mysqlExec runs a mariadb/mysql command as root (socket auth), keeping stderr separate from stdout.
 func (m *Manager) mysqlExec(query string) (string, error) {
-	cmd := exec.Command("mysql",
+	bin := "mariadb"
+	if _, err := exec.LookPath("mariadb"); err != nil {
+		bin = "mysql"
+	}
+	args := []string{
 		"--user=root",
-		"--execute="+query,
+		"--execute=" + query,
 		"--batch",
 		"--skip-column-names",
-	)
-	out, err := cmd.CombinedOutput()
+	}
+	var stderr bytes.Buffer
+	cmd := exec.Command(bin, args...)
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
 	if err != nil {
 		// Try with sudo if direct root fails
-		cmd2 := exec.Command("sudo", "mysql",
-			"--user=root",
-			"--execute="+query,
-			"--batch",
-			"--skip-column-names",
-		)
-		out2, err2 := cmd2.CombinedOutput()
+		var stderr2 bytes.Buffer
+		cmd2 := exec.Command("sudo", append([]string{bin}, args...)...)
+		cmd2.Stderr = &stderr2
+		out2, err2 := cmd2.Output()
 		if err2 != nil {
-			return string(out2), fmt.Errorf("mysql error: %s", strings.TrimSpace(string(out2)))
+			msg := strings.TrimSpace(stderr2.String())
+			if msg == "" {
+				msg = strings.TrimSpace(stderr.String())
+			}
+			if msg == "" {
+				msg = err2.Error()
+			}
+			return string(out2), fmt.Errorf("mysql error: %s", msg)
 		}
 		return strings.TrimSpace(string(out2)), nil
 	}

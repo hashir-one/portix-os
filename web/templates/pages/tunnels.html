@@ -123,8 +123,9 @@
                         <div class="grid-2" style="gap:12px;">
                             <div class="form-group">
                                 <label>API Token</label>
-                                <input type="text" class="form-control" id="cfEditToken"
-                                    placeholder="Cloudflare API Token">
+                                <input type="password" class="form-control" id="cfEditToken"
+                                    placeholder="Leave blank to keep existing token" autocomplete="off">
+                                <small id="cfTokenHint" style="color:var(--text-muted);">Stored securely — leave blank unless rotating your token.</small>
                             </div>
                             <div class="form-group">
                                 <label>Account ID</label>
@@ -136,12 +137,14 @@
                             </div>
                             <div class="form-group">
                                 <label>Zone Name</label>
-                                <input type="text" class="form-control" id="cfEditZoneName" placeholder="example.com">
+                                <input type="text" class="form-control" id="cfEditZoneName" placeholder="example.com" oninput="syncPanelZoneSuffix()">
                             </div>
                             <div class="form-group">
-                                <label>Panel Domain</label>
-                                <input type="text" class="form-control" id="cfEditPanelDomain"
-                                    placeholder="panel.example.com">
+                                <label>Panel Subdomain</label>
+                                <div style="display:flex; align-items:stretch; border:1px solid var(--border-color); border-radius:8px; background:rgba(15,23,42,0.55); overflow:hidden;">
+                                    <input type="text" class="form-control" id="cfEditPanelDomain" placeholder="panel" style="border:0; background:transparent; box-shadow:none; font-family:var(--font-mono);">
+                                    <span id="cfEditPanelSuffix" style="display:none; align-items:center; padding:0 12px; font-family:var(--font-mono); font-size:0.84rem; color:var(--text-accent); background:rgba(56,189,248,0.08); border-left:1px solid var(--border-color);"></span>
+                                </div>
                             </div>
                         </div>
                         <div style="display:flex; gap:8px; margin-top:12px;">
@@ -150,6 +153,87 @@
                         </div>
                     </div>
                 </div>
+
+                {{if not .IsAndroid}}
+                <!-- SSH over Cloudflare Tunnel & Access -->
+                <div class="card" style="margin-bottom:24px;" id="sshAccessCard">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h3 style="margin:0;"><i data-lucide="terminal"
+                                    style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                                SSH over Cloudflare Tunnel &amp; Access</h3>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin-top:2px;">Configure remote SSH access domain, authorized public keys, password login guard, and fail2ban.</p>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <span class="badge" id="sshTunnelBadge">SSH Tunnel</span>
+                            <span class="badge" id="sshdBadge">sshd</span>
+                            <span class="badge" id="f2bBadge">fail2ban</span>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div class="grid-2" style="gap:18px; align-items:start;">
+                            <div>
+                                <div class="form-group" style="margin-bottom:10px;">
+                                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:600;">
+                                        <input type="checkbox" id="sshEnabledToggle"> Enable SSH over Cloudflare Tunnel
+                                    </label>
+                                </div>
+                                <div class="form-group">
+                                    <label>SSH Subdomain (routes to <code>ssh://127.0.0.1:22</code>)</label>
+                                    <div id="sshDomainPicker"></div>
+                                </div>
+                                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                    <button type="button" class="btn btn-primary btn-sm" id="saveSshTunnelBtn" onclick="saveSSHTunnel()">Save &amp; Apply SSH Tunnel</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" onclick="loadSSHStatus()"><i data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Refresh</button>
+                                </div>
+                            </div>
+                            <div id="sshSnippetsBox" style="display:none; background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:10px; padding:12px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                                    <span style="font-size:0.76rem; color:var(--text-muted); text-transform:uppercase; font-weight:600;">Client Connection Snippets</span>
+                                    <div style="display:flex; gap:6px;">
+                                        <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('cfg')">Copy ~/.ssh/config</button>
+                                        <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('cmd')">Copy ssh</button>
+                                        <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('win')">Win cmd</button>
+                                    </div>
+                                </div>
+                                <pre class="mono" id="sshConfigPreview" style="margin:0; font-size:0.76rem; color:#cbd5e1; white-space:pre-wrap; word-break:break-all; line-height:1.55;"></pre>
+                            </div>
+                        </div>
+
+                        <hr style="border:0; border-top:1px solid var(--border-color); margin:18px 0;">
+
+                        <div class="grid-2" style="gap:18px; align-items:start;">
+                            <div>
+                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                                    <strong style="font-size:0.88rem;">Authorized Public Keys (<span id="sshKeyCount">0</span>)</strong>
+                                </div>
+                                <div id="sshKeysList" style="display:grid; gap:6px; margin-bottom:10px;"></div>
+                                <div style="display:flex; gap:8px;">
+                                    <input type="text" class="form-control mono" id="newSshKeyInput" placeholder="ssh-ed25519 AAAA... user@laptop" style="font-size:0.78rem;">
+                                    <button type="button" class="btn btn-primary btn-sm" style="white-space:nowrap;" onclick="addSSHKey()">Add Key</button>
+                                </div>
+                            </div>
+                            <div style="display:grid; gap:12px;">
+                                <div style="background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:10px; padding:12px; display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+                                    <div>
+                                        <div style="font-weight:600; font-size:0.86rem;">Password Login</div>
+                                        <div id="sshPassStatusText" style="font-size:0.77rem; color:var(--text-muted);">Checking sshd_config…</div>
+                                    </div>
+                                    <button type="button" class="btn btn-ghost btn-sm" id="toggleSshPassBtn" onclick="toggleSSHPasswordAuth()">Toggle</button>
+                                </div>
+                                <div style="background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:10px; padding:12px;">
+                                    <div style="font-weight:600; font-size:0.86rem; margin-bottom:6px;">fail2ban Banned IPs</div>
+                                    <div id="sshBannedList" style="font-size:0.79rem; color:var(--text-muted);">None</div>
+                                </div>
+                                <details style="background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:10px; padding:10px 12px;">
+                                    <summary style="cursor:pointer; font-size:0.82rem; font-weight:600;">Recent SSH Auth Logs</summary>
+                                    <pre class="mono" id="sshAuthLogs" style="margin:8px 0 0; max-height:180px; overflow-y:auto; font-size:0.72rem; color:var(--text-secondary); white-space:pre-wrap; word-break:break-all;">(none)</pre>
+                                </details>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                {{end}}
 
                 <!-- Ingress Rules Table -->
                 <div class="card">
@@ -196,8 +280,8 @@
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label for="ingressDomain">Domain</label>
-                    <input type="text" class="form-control" id="ingressDomain" placeholder="app.yourdomain.com">
+                    <label>Domain</label>
+                    <div id="ingressDomainPicker"></div>
                 </div>
                 <div class="form-group">
                     <label for="ingressPort">Local Port</label>
@@ -214,7 +298,25 @@
             </div>
             <div class="modal-footer">
                 <button class="btn btn-ghost" onclick="closeModal('addIngressModal')">Cancel</button>
-                <button class="btn btn-primary" onclick="addIngressRule()">Add Rule</button>
+                <button class="btn btn-primary" id="addIngressSubmitBtn" disabled onclick="addIngressRule()">Add Rule</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Tunnel Logs Modal -->
+    <div class="modal-overlay" id="tunnelLogsModal">
+        <div class="modal" style="width:760px; max-width:95vw;">
+            <div class="modal-header">
+                <h3 id="tunnelLogsTitle">Tunnel Logs</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('tunnelLogsModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <pre class="mono" id="tunnelLogsContent" style="background:var(--bg-canvas); border:1px solid var(--border-color); border-radius:8px; padding:12px; max-height:420px; overflow-y:auto; font-size:0.75rem; color:var(--text-secondary); white-space:pre-wrap; word-break:break-all; line-height:1.55;">Loading…</pre>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost btn-sm" onclick="copyTextSafe(document.getElementById('tunnelLogsContent').textContent)">Copy Logs</button>
+                <button class="btn btn-ghost btn-sm" onclick="refreshCurrentTunnelLogs()">Refresh</button>
+                <button class="btn btn-primary btn-sm" onclick="closeModal('tunnelLogsModal')">Close</button>
             </div>
         </div>
     </div>
@@ -222,8 +324,30 @@
     <div class="toast-container" id="toastContainer"></div>
 
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/domain-picker.js?v=glass3"></script>
     <script>
+        let ingressDomainPicker = null;
+        let sshDomainPicker = null;
+        let sshStatusCache = null;
+        let currentTunnelLogType = 'panel';
+        const isAndroid = {{if .IsAndroid}}true{{else}}false{{end}};
+
+        function copyTextSafe(txt) {
+            navigator.clipboard.writeText(txt || '').then(() => showToast('Copied to clipboard', 'success'));
+        }
+
+        function syncPanelZoneSuffix() {
+            const zone = (document.getElementById('cfEditZoneName').value || '').trim().toLowerCase().replace(/\.$/, '');
+            const suf = document.getElementById('cfEditPanelSuffix');
+            if (!suf) return;
+            if (zone) {
+                suf.textContent = '.' + zone;
+                suf.style.display = 'inline-flex';
+            } else {
+                suf.style.display = 'none';
+            }
+        }
         // Load tunnel status
         async function loadTunnelStatus() {
             const data = await API.get('/tunnels/status');
@@ -329,18 +453,22 @@
 
         // Add ingress rule
         async function addIngressRule() {
-            const domain = document.getElementById('ingressDomain').value;
-            const port = parseInt(document.getElementById('ingressPort').value);
+            const domain = ingressDomainPicker ? ingressDomainPicker.getFQDN() : '';
+            const port = parseInt(document.getElementById('ingressPort').value, 10);
             const appType = document.getElementById('ingressType').value;
 
             if (!domain || !port) {
-                showToast('Domain and port are required', 'error');
+                showToast('Valid available subdomain and local port are required', 'error');
+                return;
+            }
+            if (ingressDomainPicker && !ingressDomainPicker.isValid()) {
+                showToast('Choose an available subdomain under your connected zone', 'error');
                 return;
             }
 
             const data = await API.post('/tunnels/ingress', { domain, port, app_type: appType, app_id: 0 });
             if (data.success) {
-                showToast('Ingress rule added: ' + domain, 'success');
+                showToast('Ingress rule added: ' + (data.data?.domain || domain), 'success');
                 closeModal('addIngressModal');
                 loadIngressRules();
             } else {
@@ -351,10 +479,11 @@
         // Remove ingress rule
         async function removeIngress(domain) {
             if (!confirm('Remove ingress rule for ' + domain + '?')) return;
-            const data = await API.delete('/tunnels/ingress/' + domain);
+            const data = await API.delete('/tunnels/ingress/' + encodeURIComponent(domain));
             if (data.success) {
                 showToast('Removed: ' + domain, 'success');
                 loadIngressRules();
+                if (!isAndroid) loadSSHStatus();
             } else {
                 showToast(data.error || 'Failed', 'error');
             }
@@ -372,6 +501,9 @@
         }
 
         function showAddIngressModal() {
+            if (ingressDomainPicker) ingressDomainPicker.setValue('');
+            document.getElementById('ingressPort').value = '';
+            document.getElementById('addIngressSubmitBtn').disabled = true;
             document.getElementById('addIngressModal').classList.add('active');
         }
 
@@ -384,35 +516,46 @@
             document.getElementById('cfEditBtn').textContent = cfEditing ? 'Cancel' : 'Edit';
 
             if (cfEditing) {
-                // Pre-fill form with current values
                 const data = await API.get('/tunnels/cloudflare');
                 if (data.success && data.data) {
-                    document.getElementById('cfEditToken').value = data.data.api_token || '';
+                    const zone = (data.data.zone_name || '').toLowerCase();
+                    let panel = (data.data.panel_domain || '').toLowerCase();
+                    if (zone && panel.endsWith('.' + zone)) panel = panel.slice(0, -(zone.length + 1));
+                    // Fix L9: NEVER pre-fill masked token into the input box.
+                    document.getElementById('cfEditToken').value = '';
+                    document.getElementById('cfTokenHint').textContent = data.data.configured
+                        ? `Current token (${data.data.api_token}) is kept automatically when left blank.`
+                        : 'Enter your Cloudflare API token.';
                     document.getElementById('cfEditAccountId').value = data.data.account_id || '';
                     document.getElementById('cfEditZoneId').value = data.data.zone_id || '';
-                    document.getElementById('cfEditZoneName').value = data.data.zone_name || '';
-                    document.getElementById('cfEditPanelDomain').value = data.data.panel_domain || '';
+                    document.getElementById('cfEditZoneName').value = zone;
+                    document.getElementById('cfEditPanelDomain').value = panel;
+                    syncPanelZoneSuffix();
                 }
             }
         }
 
         // Save Cloudflare config
         async function saveCFConfig() {
+            const zone = (document.getElementById('cfEditZoneName').value || '').trim().toLowerCase().replace(/\.$/, '');
+            let panel = (document.getElementById('cfEditPanelDomain').value || '').trim().toLowerCase().replace(/\.$/, '');
+            if (zone && panel && !panel.includes('.')) panel = panel + '.' + zone;
             const payload = {
-                api_token: document.getElementById('cfEditToken').value,
-                account_id: document.getElementById('cfEditAccountId').value,
-                zone_id: document.getElementById('cfEditZoneId').value,
-                zone_name: document.getElementById('cfEditZoneName').value,
-                panel_domain: document.getElementById('cfEditPanelDomain').value,
+                api_token: document.getElementById('cfEditToken').value.trim(),
+                account_id: document.getElementById('cfEditAccountId').value.trim(),
+                zone_id: document.getElementById('cfEditZoneId').value.trim(),
+                zone_name: zone,
+                panel_domain: panel,
             };
 
             const data = await API.put('/tunnels/cloudflare', payload);
             if (data.success) {
-                showToast('Cloudflare configuration saved', 'success');
+                showToast(data.data?.token_preserved ? 'Saved (existing API token preserved)' : 'Cloudflare configuration saved', 'success');
                 cfEditing = false;
                 document.getElementById('cfConfigDisplay').style.display = 'block';
                 document.getElementById('cfConfigEdit').style.display = 'none';
                 document.getElementById('cfEditBtn').textContent = 'Edit';
+                PortixDomainPicker.invalidateZone();
                 loadCFConfig();
             } else {
                 showToast(data.error || 'Failed to save', 'error');
@@ -437,13 +580,175 @@
             }
         }
 
-        // View tunnel logs
-        function viewLogs(type) {
-            showToast('Opening logs for ' + type + ' tunnel...', 'info');
-            window.open('/terminal', '_blank');
+        // Fix L10: open real tunnel logs in-page instead of navigating to /terminal
+        async function viewLogs(type) {
+            currentTunnelLogType = type;
+            document.getElementById('tunnelLogsTitle').textContent = type === 'panel' ? 'Panel Tunnel Logs (#1)' : 'App Tunnel Logs (#2)';
+            document.getElementById('tunnelLogsContent').textContent = 'Loading logs…';
+            document.getElementById('tunnelLogsModal').classList.add('active');
+            await refreshCurrentTunnelLogs();
+        }
+
+        async function refreshCurrentTunnelLogs() {
+            const res = await API.get('/tunnels/logs/' + currentTunnelLogType);
+            const el = document.getElementById('tunnelLogsContent');
+            if (res.success && res.data) {
+                el.textContent = res.data.logs || '(no logs yet)';
+                el.scrollTop = el.scrollHeight;
+            } else {
+                el.textContent = 'Failed to fetch logs: ' + (res.error || 'unknown error');
+            }
+        }
+
+        // --- SSH over Cloudflare Tunnel Manager (Linux / PortixOS only) ---
+        async function loadSSHStatus() {
+            if (isAndroid) return;
+            const res = await API.get('/ssh/status');
+            if (!res.success || !res.data) return;
+            const d = res.data;
+            sshStatusCache = d;
+
+            const tBadge = document.getElementById('sshTunnelBadge');
+            tBadge.className = 'badge ' + (d.enabled && d.tunnel_active ? 'badge-success' : (d.enabled ? 'badge-warning' : ''));
+            tBadge.textContent = d.enabled ? (d.tunnel_active ? 'Tunnel Active' : 'Enabled (offline)') : 'Disabled';
+
+            const sBadge = document.getElementById('sshdBadge');
+            sBadge.className = 'badge ' + (d.sshd_active ? 'badge-success' : 'badge-danger');
+            sBadge.textContent = d.sshd_active ? 'sshd: running' : 'sshd: stopped';
+
+            const fBadge = document.getElementById('f2bBadge');
+            fBadge.className = 'badge ' + (d.fail2ban_active ? 'badge-success' : 'badge-warning');
+            fBadge.textContent = d.fail2ban_active ? `fail2ban: ${(d.fail2ban_banned || []).length} banned` : 'fail2ban: off';
+
+            document.getElementById('sshEnabledToggle').checked = !!d.enabled;
+            if (sshDomainPicker) {
+                sshDomainPicker.setExcludeDomain(d.domain || '');
+                if (d.domain) sshDomainPicker.setValue(d.domain, true);
+            }
+
+            const snipBox = document.getElementById('sshSnippetsBox');
+            if (d.domain) {
+                snipBox.style.display = 'block';
+                document.getElementById('sshConfigPreview').textContent = d.ssh_config_snippet || '';
+            } else {
+                snipBox.style.display = 'none';
+            }
+
+            const keys = d.keys || [];
+            document.getElementById('sshKeyCount').textContent = String(keys.length);
+            document.getElementById('sshKeysList').innerHTML = keys.length
+                ? keys.map(k => `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; padding:8px 10px; border:1px solid var(--border-color); border-radius:8px; background:rgba(255,255,255,0.02); font-size:0.78rem;">
+                    <div style="min-width:0;">
+                        <div><strong>${escHtml(k.comment || k.key_type)}</strong> <span class="badge badge-info" style="font-size:0.68rem;">${escHtml(k.key_type)}</span></div>
+                        <div class="mono" style="color:var(--text-muted); font-size:0.72rem; word-break:break-all;">${escHtml(k.fingerprint)}</div>
+                    </div>
+                    <button type="button" class="btn btn-ghost btn-sm" style="color:var(--accent-red);" onclick="deleteSSHKey(${k.index})">Remove</button>
+                </div>`).join('')
+                : '<div style="font-size:0.8rem; color:#fbbf24;">No SSH keys authorized yet — add one before disabling password login.</div>';
+
+            document.getElementById('sshPassStatusText').textContent = d.password_auth
+                ? 'Enabled — consider disabling once your SSH key works.'
+                : 'Disabled — key-only SSH login enforced.';
+            const pBtn = document.getElementById('toggleSshPassBtn');
+            pBtn.textContent = d.password_auth ? 'Disable Passwords' : 'Enable Passwords';
+
+            const banned = d.fail2ban_banned || [];
+            document.getElementById('sshBannedList').innerHTML = banned.length
+                ? banned.map(ip => `<span class="badge badge-danger" style="margin:0 6px 6px 0; display:inline-flex; align-items:center; gap:6px;">${escHtml(ip)} <button type="button" style="background:none;border:0;color:#fecaca;cursor:pointer;font-weight:700;" onclick="unbanSSHIP('${escHtml(ip)}')">Unban</button></span>`).join('')
+                : 'No banned IPs';
+
+            document.getElementById('sshAuthLogs').textContent = (d.recent_auth_logs || []).join('\n') || '(no recent sshd logs)';
+            lucide.createIcons();
+        }
+
+        function copySSHSnippet(kind) {
+            if (!sshStatusCache) return;
+            const txt = kind === 'cfg' ? sshStatusCache.ssh_config_snippet : (kind === 'win' ? sshStatusCache.ssh_cmd_windows : sshStatusCache.ssh_cmd);
+            copyTextSafe(txt);
+        }
+
+        async function saveSSHTunnel() {
+            const enabled = document.getElementById('sshEnabledToggle').checked;
+            const subdomain = sshDomainPicker ? sshDomainPicker.getFQDN() : '';
+            if (enabled && !subdomain) {
+                showToast('Enter an SSH subdomain first', 'error');
+                return;
+            }
+            const btn = document.getElementById('saveSshTunnelBtn');
+            btn.disabled = true;
+            btn.textContent = 'Applying…';
+            const res = await API.put('/ssh/tunnel', { enabled, subdomain });
+            btn.disabled = false;
+            btn.textContent = 'Save & Apply SSH Tunnel';
+            if (res.success) {
+                showToast(res.data?.message || 'SSH tunnel updated', 'success');
+                await loadSSHStatus();
+                await loadIngressRules();
+            } else {
+                showToast(res.error || 'Failed to update SSH tunnel', 'error');
+            }
+        }
+
+        async function addSSHKey() {
+            const input = document.getElementById('newSshKeyInput');
+            const public_key = input.value.trim();
+            if (!public_key) { showToast('Paste an OpenSSH public key first', 'error'); return; }
+            const res = await API.post('/ssh/keys', { public_key });
+            if (res.success) {
+                input.value = '';
+                showToast('SSH key added', 'success');
+                loadSSHStatus();
+            } else {
+                showToast(res.error || 'Failed to add key', 'error');
+            }
+        }
+
+        async function deleteSSHKey(idx) {
+            if (!confirm('Remove this authorized SSH public key?')) return;
+            const res = await API.delete('/ssh/keys/' + idx);
+            if (res.success) {
+                showToast('SSH key removed', 'success');
+                loadSSHStatus();
+            } else {
+                showToast(res.error || 'Failed to remove key', 'error');
+            }
+        }
+
+        async function toggleSSHPasswordAuth() {
+            if (!sshStatusCache) return;
+            const next = !sshStatusCache.password_auth;
+            const msg = next
+                ? 'Enable SSH password authentication?'
+                : 'Disable SSH password login and require public keys only?\n(USB rescue 172.16.42.1 remains accessible with your key.)';
+            if (!confirm(msg)) return;
+            const res = await API.put('/ssh/auth', { password_auth: next });
+            if (res.success) {
+                showToast(res.data?.message || 'Updated', 'success');
+                loadSSHStatus();
+            } else {
+                showToast(res.error || 'Update failed', 'error');
+            }
+        }
+
+        async function unbanSSHIP(ip) {
+            const res = await API.post('/ssh/fail2ban/unban', { ip });
+            if (res.success) { showToast('Unbanned ' + ip, 'success'); loadSSHStatus(); }
+            else showToast(res.error || 'Unban failed', 'error');
         }
 
         // Init
+        ingressDomainPicker = PortixDomainPicker.mount('#ingressDomainPicker', {
+            placeholder: 'app',
+            onChange: () => {
+                document.getElementById('addIngressSubmitBtn').disabled = !(ingressDomainPicker && ingressDomainPicker.isValid());
+            }
+        });
+        if (!isAndroid && document.getElementById('sshDomainPicker')) {
+            sshDomainPicker = PortixDomainPicker.mount('#sshDomainPicker', {
+                placeholder: 'ssh',
+            });
+            sshDomainPicker.ready.then(() => loadSSHStatus());
+        }
         loadTunnelStatus();
         loadCFConfig();
         loadIngressRules();

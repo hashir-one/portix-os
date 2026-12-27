@@ -282,9 +282,30 @@
         </div>
     </div>
 
+    <!-- Import SQL Modal -->
+    <div class="modal-overlay" id="importDbModal">
+        <div class="modal" style="max-width:460px;">
+            <div class="modal-header">
+                <h3>Import SQL into <code id="importDbName"></code></h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('importDbModal')"><i data-lucide="x" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label class="form-label">Select <code>.sql</code> or <code>.sql.gz</code> file (max 100 MB)</label>
+                    <input type="file" id="importSqlFile" class="form-control" accept=".sql,.gz,application/gzip,text/plain">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('importDbModal')">Cancel</button>
+                <button class="btn btn-primary" id="importSqlBtn" onclick="submitImportSQL()">Import SQL</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/domain-picker.js?v=glass3"></script>
     <script>
         let allDatabases = [];
 
@@ -331,7 +352,7 @@
                     document.getElementById('dbStatusBadge').innerHTML = `<span class="db-status-badge available"><i data-lucide="check-circle" style="width:12px;height:12px"></i>${label}</span>`;
                 } else {
                     document.getElementById('dbStatusBadge').innerHTML = '<span class="db-status-badge unavailable"><i data-lucide="x-circle" style="width:12px;height:12px"></i>Unavailable</span>';
-                    document.getElementById('dbTableWrap').innerHTML = `<div class="empty-hint"><i data-lucide="server-off" style="width:36px;height:36px"></i><p>${escHtml(res.error)}</p><p style="font-size:0.8rem;margin-top:0.5rem">Android mode uses built-in SQLite in <code>files/portix/dbs/</code>.</p></div>`;
+                    document.getElementById('dbTableWrap').innerHTML = `<div class="empty-hint"><i data-lucide="server-off" style="width:36px;height:36px"></i><p>${escHtml(res.error)}</p><p style="font-size:0.8rem;margin-top:0.5rem">{{if .IsAndroid}}Android mode uses built-in SQLite in <code>files/portix/dbs/</code>.{{else}}Ensure MariaDB is running (<code>rc-service mariadb status</code>).{{end}}</p></div>`;
                 }
             } catch (e) {
                 document.getElementById('dbTableWrap').innerHTML = `<div class="empty-hint"><i data-lucide="wifi-off" style="width:36px;height:36px"></i><p>Failed to load databases</p></div>`;
@@ -354,7 +375,7 @@
                     <td>
                         <div class="action-buttons">
                             <button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="tables" data-name="${escHtml(db.name)}" title="View tables" aria-label="View tables for ${escHtml(db.name)}"><i data-lucide="table-2" style="width:14px;height:14px" aria-hidden="true"></i></button>
-                            ${isSQLite ? `<button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="sql" data-name="${escHtml(db.name)}" title="Run SQL" aria-label="Run SQL on ${escHtml(db.name)}"><i data-lucide="terminal" style="width:14px;height:14px" aria-hidden="true"></i></button>` : ''}
+                            ${isSQLite ? `<button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="sql" data-name="${escHtml(db.name)}" title="Run SQL" aria-label="Run SQL on ${escHtml(db.name)}"><i data-lucide="terminal" style="width:14px;height:14px" aria-hidden="true"></i></button>` : `<button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="export" data-name="${escHtml(db.name)}" title="Export .sql.gz" aria-label="Export ${escHtml(db.name)}"><i data-lucide="download" style="width:14px;height:14px" aria-hidden="true"></i></button><button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="import" data-name="${escHtml(db.name)}" title="Import .sql / .sql.gz" aria-label="Import into ${escHtml(db.name)}"><i data-lucide="upload" style="width:14px;height:14px" aria-hidden="true"></i></button>`}
                             <button type="button" class="btn btn-sm btn-danger db-act-btn" data-act="drop" data-name="${escHtml(db.name)}" title="Drop database" aria-label="Drop database ${escHtml(db.name)}"><i data-lucide="trash-2" style="width:14px;height:14px" aria-hidden="true"></i></button>
                         </div>
                     </td>
@@ -399,8 +420,8 @@
                     } else {
                         let rows = users.map(u => `
                             <tr>
-                                <td><span class="table-name-mono">${u.user}</span></td>
-                                <td><code style="font-size:0.8rem;color:var(--text-muted)">${u.host}</code></td>
+                                <td><span class="table-name-mono">${escHtml(u.user)}</span></td>
+                                <td><code style="font-size:0.8rem;color:var(--text-muted)">${escHtml(u.host)}</code></td>
                                 <td>
                                     <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}" title="Drop user"><i data-lucide="trash-2" style="width:14px;height:14px" aria-hidden="true"></i> Drop</button>
                                 </td>
@@ -608,10 +629,23 @@
         }
 
         function openPmaTunnelModal() {
+            if (!pmaDomainPicker) {
+                pmaDomainPicker = PortixDomainPicker.mount('#pmaDomainPicker', {
+                    placeholder: 'phpmyadmin',
+                    onChange: () => {
+                        document.getElementById('pmaTunnelBtn').disabled = !(pmaDomainPicker && pmaDomainPicker.isValid());
+                    }
+                });
+            } else {
+                pmaDomainPicker.setValue('');
+            }
+            document.getElementById('pmaStatusBox').style.display = 'none';
+            document.getElementById('pmaTunnelBtn').disabled = true;
             document.getElementById('pmaTunnelModal').classList.add('active');
             lucide.createIcons();
         }
 
+        let pmaDomainPicker = null;
         let _pmaSetupInProgress = false;
         function pmaStatus(msg, type) {
             const box = document.getElementById('pmaStatusBox');
@@ -624,8 +658,11 @@
         }
         async function setupPmaTunnel() {
             if (_pmaSetupInProgress) return;
-            const domain = document.getElementById('pmaDomain').value.trim();
-            if (!domain) { pmaStatus('Domain is required (e.g. pma.yourdomain.com)', 'error'); return; }
+            const domain = pmaDomainPicker ? pmaDomainPicker.getFQDN() : '';
+            if (!domain || (pmaDomainPicker && !pmaDomainPicker.isValid())) {
+                pmaStatus('Choose a valid available subdomain under your connected zone', 'error');
+                return;
+            }
             const btn = document.getElementById('pmaTunnelBtn');
             _pmaSetupInProgress = true;
             btn.disabled = true;
@@ -662,8 +699,43 @@
             const name = btn.dataset.name;
             if (act === 'tables') viewTables(name);
             else if (act === 'sql') promptSQLiteQuery(name);
+            else if (act === 'export') window.location.href = '/api/databases/' + encodeURIComponent(name) + '/export';
+            else if (act === 'import') openImportModal(name);
             else if (act === 'drop') confirmDropDb(name);
         });
+
+        let pendingImportDb = '';
+        function openImportModal(name) {
+            pendingImportDb = name;
+            document.getElementById('importDbName').textContent = name;
+            document.getElementById('importSqlFile').value = '';
+            openModal('importDbModal');
+        }
+        async function submitImportSQL() {
+            const inp = document.getElementById('importSqlFile');
+            if (!inp.files.length) { showToast('Select a .sql or .sql.gz file', 'error'); return; }
+            const btn = document.getElementById('importSqlBtn');
+            btn.disabled = true; btn.textContent = 'Importing…';
+            const fd = new FormData();
+            fd.append('file', inp.files[0]);
+            try {
+                const resp = await fetch('/api/databases/' + encodeURIComponent(pendingImportDb) + '/import', {
+                    method: 'POST', body: fd, credentials: 'same-origin'
+                });
+                const res = await resp.json();
+                if (res.success) {
+                    closeModal('importDbModal');
+                    showToast(res.message || 'SQL imported', 'success');
+                    loadDatabases();
+                } else {
+                    showToast(res.error || 'Import failed', 'error');
+                }
+            } catch (e) {
+                showToast('Import failed: ' + e.message, 'error');
+            } finally {
+                btn.disabled = false; btn.textContent = 'Import SQL';
+            }
+        }
         lucide.createIcons();
         loadDatabases();
         loadStatus();
@@ -684,8 +756,7 @@
             </p>
             <div class="form-group">
                 <label class="form-label">Subdomain</label>
-                <input type="text" id="pmaDomain" class="form-control" placeholder="pma.yourdomain.com">
-                <p class="form-hint">Must be under your Cloudflare zone (e.g. pma.example.com)</p>
+                <div id="pmaDomainPicker"></div>
             </div>
             <!-- Inline status — always visible inside the modal -->
             <div id="pmaStatusBox"

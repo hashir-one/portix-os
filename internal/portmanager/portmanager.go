@@ -3,6 +3,7 @@ package portmanager
 import (
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -104,8 +105,11 @@ func (pm *PortManager) Allocate(appType string, appID int, appName string) (int,
 			port, appType, appID,
 		)
 		if err != nil {
-			// Might be a race condition, try next port
-			continue
+			if strings.Contains(err.Error(), "UNIQUE constraint") {
+				// Race condition on this port, try next
+				continue
+			}
+			return 0, fmt.Errorf("failed to reserve port %d (app_type=%q): %w", port, appType, err)
 		}
 		return port, nil
 	}

@@ -3,6 +3,7 @@ package handlers
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -375,10 +376,17 @@ func (h *DockerHandler) UpdateApp(c *gin.Context) {
 	if req.TunnelDomain != nil {
 		dom := strings.TrimSpace(*req.TunnelDomain)
 		if dom != "" {
-			if err := validate.Domain(dom); err != nil {
-				httputil.Error(c, http.StatusBadRequest, "Invalid domain: "+err.Error())
+			fqdn, derr := EnforceDomainAvailability(nil, dom, app.TunnelDomain, false)
+			if derr != nil {
+				var dce *DomainCheckError
+				if errors.As(derr, &dce) {
+					c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+					return
+				}
+				httputil.Error(c, http.StatusBadRequest, "Invalid domain: "+derr.Error())
 				return
 			}
+			dom = fqdn
 		}
 		app.TunnelDomain = dom
 	}

@@ -171,7 +171,7 @@
                                 <div class="form-grid-2">
                                     <div class="form-group">
                                         <label>Public Domain (optional)</label>
-                                        <input type="text" class="form-control" id="tunnelDomain" placeholder="app.hashir.one" oninput="refreshSummary()">
+                                        <div id="tunnelDomainPicker"></div>
                                         <small style="color:var(--text-muted);">Auto-wired to Cloudflare Apps Tunnel</small>
                                     </div>
                                     <div class="form-group">
@@ -270,13 +270,15 @@
 
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/domain-picker.js?v=glass3"></script>
     <script>
         let sourceType = new URLSearchParams(location.search).get('source') === 'image' ? 'image' : 'git';
         let nameTouched = false;
         let showSecrets = false;
         let envVars = [];
         let buildArgs = [];
+        let deployDomainPicker = null;
 
         function escHtml(s) {
             return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
@@ -404,7 +406,7 @@
 
         function refreshSummary() {
             const name = document.getElementById('serviceName').value.trim();
-            const dom = document.getElementById('tunnelDomain').value.trim();
+            const dom = deployDomainPicker ? deployDomainPicker.getFQDN() : '';
             const hp = document.getElementById('hostPort').value.trim() || 'Auto';
             const ip = document.getElementById('internalPort').value.trim() || hp;
             document.getElementById('sumSource').textContent = sourceType === 'git' ? 'Git Repository' : 'Docker Image';
@@ -423,6 +425,12 @@
             errEl.style.display = 'none';
             const btn = document.getElementById('submitDeployBtn');
             const name = document.getElementById('serviceName').value.trim();
+            const domVal = deployDomainPicker ? deployDomainPicker.getFQDN() : '';
+            if (domVal && deployDomainPicker && !deployDomainPicker.isValid()) {
+                errEl.textContent = 'Please fix the tunnel domain conflict/syntax error or leave it blank.';
+                errEl.style.display = 'block';
+                return;
+            }
             const payload = {
                 source_type: sourceType,
                 name: name,
@@ -433,7 +441,7 @@
                 image: document.getElementById('imageTag').value.trim(),
                 port: parseInt(document.getElementById('hostPort').value, 10) || 0,
                 internal_port: parseInt(document.getElementById('internalPort').value, 10) || 0,
-                tunnel_domain: document.getElementById('tunnelDomain').value.trim(),
+                tunnel_domain: domVal,
                 health_path: document.getElementById('healthPath').value.trim() || '/',
                 restart_policy: document.getElementById('restartPolicy').value,
                 env_vars: envVars.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, secret: !!v.secret })),
@@ -453,6 +461,11 @@
             window.location.href = `/docker/apps/${encodeURIComponent(name)}?tab=deployments&deploy=${encodeURIComponent(res.data.deploy_id)}`;
         }
 
+        deployDomainPicker = PortixDomainPicker.mount('#tunnelDomainPicker', {
+            placeholder: 'app',
+            optional: true,
+            onChange: () => refreshSummary(),
+        });
         setSource(sourceType);
         renderEnvRows();
         renderBuildArgRows();

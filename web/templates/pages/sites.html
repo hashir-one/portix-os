@@ -110,7 +110,7 @@
         <main class="main-content">
             <div class="page-header">
                 <h1>Websites</h1>
-                <p>Manage static &amp; SPA websites with built-in Go HTTP servers and auto-tunneling</p>
+                <p>{{if .IsAndroid}}Manage static &amp; SPA websites with built-in Go HTTP servers and auto-tunneling{{else}}Manage Nginx + PHP-FPM websites with automatic Cloudflare tunneling{{end}}</p>
             </div>
 
             <div class="page-body">
@@ -185,22 +185,46 @@
                     <div class="form-group">
                         <label>Site Name</label>
                         <input type="text" class="form-control" id="siteName" placeholder="my-website">
-                        <small style="color:var(--text-muted);">Used as the folder name inside <code>files/portix/apps/sites/</code></small>
+                        <small style="color:var(--text-muted);">Used as the folder name inside <code>{{if .IsAndroid}}files/portix/apps/sites/{{else}}/var/www/{{end}}</code></small>
                     </div>
                     <div class="form-group">
                         <label>Domain</label>
-                        <input type="text" class="form-control" id="siteDomain" placeholder="blog.yourdomain.com">
-                        <small style="color:var(--text-muted);">DNS CNAME + tunnel ingress will be created
-                            automatically</small>
+                        <div id="siteDomainPicker"></div>
+                        <small style="color:var(--text-muted);">DNS CNAME + tunnel ingress will be created automatically</small>
                     </div>
                     <div class="form-group" {{if .IsAndroid}}style="display:none;"{{end}}>
+                        <label>App / Rewrite Preset</label>
+                        <select class="form-control" id="sitePreset" onchange="onCreatePresetChange()">
+                            <option value="default">Default PHP</option>
+                            <option value="laravel">Laravel (serves /public)</option>
+                            <option value="wordpress">WordPress</option>
+                            <option value="spa">Static / SPA</option>
+                            <option value="proxy">Reverse Proxy (localhost port)</option>
+                            <option value="redirect">HTTP Redirect (301 / 302)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" id="sitePhpGroup" {{if .IsAndroid}}style="display:none;"{{end}}>
                         <label>PHP Version</label>
                         <select class="form-control" id="sitePhpVersion">
-                            <option value="8.2">PHP 8.2</option>
-                            <option value="8.1">PHP 8.1</option>
-                            <option value="8.0">PHP 8.0</option>
-                            <option value="7.4">PHP 7.4</option>
+                            <option value="">Detecting installed PHP…</option>
                         </select>
+                    </div>
+                    <div class="form-group" id="siteProxyGroup" style="display:none;">
+                        <label>Target Localhost Port</label>
+                        <input type="number" class="form-control mono" id="siteProxyPort" min="1" max="65535" placeholder="3000">
+                    </div>
+                    <div id="siteRedirectGroup" style="display:none;">
+                        <div class="form-group">
+                            <label>Redirect URL</label>
+                            <input type="text" class="form-control mono" id="siteRedirectUrl" placeholder="https://example.com">
+                        </div>
+                        <div class="form-group">
+                            <label>Redirect Code</label>
+                            <select class="form-control" id="siteRedirectCode">
+                                <option value="301">301 (Permanent)</option>
+                                <option value="302">302 (Temporary)</option>
+                            </select>
+                        </div>
                     </div>
                 </div>
 
@@ -239,12 +263,86 @@
         </div>
     </div>
 
+    <!-- Delete Site Confirmation Modal -->
+    <div class="modal-overlay" id="deleteSiteModal">
+        <div class="modal" style="width:440px;">
+            <div class="modal-header">
+                <h3>Delete Site</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('deleteSiteModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size:0.9rem; color:var(--text-secondary); margin-bottom:14px;">
+                    Remove site <strong id="delSiteName"></strong>, its tunnel route, and web server config?
+                </p>
+                <label style="display:flex; align-items:flex-start; gap:8px; font-size:0.84rem; color:var(--text-secondary); cursor:pointer;">
+                    <input type="checkbox" id="delSiteFiles" style="margin-top:2px;">
+                    <span>Also delete website files in the document root (<strong style="color:var(--accent-red);">cannot be undone</strong>)</span>
+                </label>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('deleteSiteModal')">Cancel</button>
+                <button class="btn btn-primary" style="background:var(--accent-red); border-color:var(--accent-red);" onclick="confirmDeleteSite()">Delete Site</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Site Nginx Config & Preset Modal -->
+    <div class="modal-overlay" id="siteConfigModal">
+        <div class="modal" style="width:760px; max-width:95vw;" role="dialog" aria-modal="true" aria-labelledby="siteCfgTitle">
+            <div class="modal-header">
+                <h3 id="siteCfgTitle">Site Configuration</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('siteConfigModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="cfgSiteId">
+                <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
+                    <div class="form-group" style="margin:0; min-width:190px; flex:1;">
+                        <label>Switch Preset</label>
+                        <select class="form-control" id="cfgPreset" onchange="onCfgPresetChange()">
+                            <option value="default">Default PHP</option>
+                            <option value="laravel">Laravel (/public)</option>
+                            <option value="wordpress">WordPress</option>
+                            <option value="spa">Static / SPA</option>
+                            <option value="proxy">Reverse Proxy</option>
+                            <option value="redirect">Redirect (301/302)</option>
+                        </select>
+                    </div>
+                    <div class="form-group" id="cfgProxyWrap" style="margin:0; width:130px; display:none;">
+                        <label>Port</label>
+                        <input type="number" class="form-control mono" id="cfgProxyPort" placeholder="3000">
+                    </div>
+                    <div class="form-group" id="cfgRedirWrap" style="margin:0; flex:1; min-width:180px; display:none;">
+                        <label>Redirect URL</label>
+                        <input type="text" class="form-control mono" id="cfgRedirUrl" placeholder="https://target.com">
+                    </div>
+                    <div class="form-group" id="cfgRedirCodeWrap" style="margin:0; width:90px; display:none;">
+                        <label>Code</label>
+                        <select class="form-control" id="cfgRedirCode"><option value="301">301</option><option value="302">302</option></select>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" onclick="applySitePreset()">Apply Preset</button>
+                </div>
+                <div class="form-group" style="margin-bottom:0;">
+                    <label>Nginx Server Block (validated via <code>nginx -t</code> with automatic rollback on error)</label>
+                    <textarea id="cfgNginxText" class="form-control mono" spellcheck="false" style="min-height:300px; font-size:0.78rem; line-height:1.5; resize:vertical;"></textarea>
+                </div>
+                <div id="cfgErrorBox" style="display:none; margin-top:10px; padding:8px 12px; border-radius:8px; background:rgba(239,68,68,0.14); border:1px solid rgba(239,68,68,0.35); color:#fda4af; font-size:0.78rem;" class="mono"></div>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeModal('siteConfigModal')">Close</button>
+                <button type="button" class="btn btn-primary" onclick="saveNginxConfig()">Test &amp; Save Config</button>
+            </div>
+        </div>
+    </div>
+
     <div class="toast-container" id="toastContainer"></div>
 
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/domain-picker.js?v=glass3"></script>
     <script>
         let creatingInProgress = false;
+        let siteDomainPicker = null;
+        let pendingDeleteId = 0;
 
         function addCreationLog(msg, type = '') {
             const log = document.getElementById('creationLog');
@@ -259,7 +357,7 @@
             else if (type === 'pending') icon = '<span class="step-icon"><div class="log-spinner"></div></span>';
             else icon = '<span class="step-icon">→</span>';
 
-            line.innerHTML = icon + '<span>' + msg + '</span>';
+            line.innerHTML = icon + '<span>' + escHtml(msg) + '</span>';
             log.appendChild(line);
             log.scrollTop = log.scrollHeight;
             return line;
@@ -271,7 +369,7 @@
             if (last) {
                 last.className = 'log-step ' + type;
                 let icon = type === 'success' ? '✓' : type === 'error' ? '✗' : type === 'warning' ? '!' : '→';
-                last.innerHTML = '<span class="step-icon">' + icon + '</span><span>' + msg + '</span>';
+                last.innerHTML = '<span class="step-icon">' + icon + '</span><span>' + escHtml(msg) + '</span>';
             }
         }
 
@@ -288,15 +386,21 @@
                 const nSafe = escHtml(s.name);
                 const dSafe = escHtml(s.domain);
                 const docEnc = encodeURIComponent(s.document_root || '');
+                const logSrc = encodeURIComponent(s.log_source_id || 'nginx');
+                const presetBadge = (s.preset && s.preset !== 'default') ? ` <span class="badge badge-warning" style="font-size:0.65rem;">${escHtml(s.preset)}</span>` : '';
                 return `<tr>
-                <td><strong>${nSafe}</strong></td>
+                <td><strong>${nSafe}</strong>${presetBadge}</td>
                 <td><a href="https://${dSafe}" target="_blank" rel="noopener noreferrer" style="color:var(--text-accent);">${dSafe}</a></td>
-                <td><span class="badge badge-info">${s.php_version === 'static' ? 'Static / SPA' : 'PHP ' + escHtml(s.php_version)}</span></td>
+                <td><span class="badge badge-info">${s.php_version === 'static' ? 'Static / SPA' : (s.php_version === 'proxy' ? 'Proxy :' + escHtml(s.proxy_port || '') : (s.php_version === 'redirect' ? 'Redirect ' + escHtml(s.redirect_code || 301) : 'PHP ' + escHtml(s.php_version)))}</span></td>
                 <td class="mono" style="font-size:0.85rem;">${escHtml(s.port)}</td>
                 <td><span class="badge ${s.status === 'active' ? 'badge-success' : 'badge-danger'}">${escHtml(s.status)}</span></td>
                 <td>
-                    <div style="display:flex; gap:4px;">
+                    <div style="display:flex; gap:4px; flex-wrap:wrap;">
                         <a class="btn btn-ghost btn-sm" href="/files?path=${docEnc}"><i data-lucide="folder-open" style="width:14px;height:14px;" aria-hidden="true"></i> Files</a>
+                        {{if not .IsAndroid}}
+                        <button type="button" class="btn btn-ghost btn-sm site-cfg-btn" data-id="${escHtml(s.id)}"><i data-lucide="sliders-horizontal" style="width:14px;height:14px;" aria-hidden="true"></i> Config</button>
+                        <a class="btn btn-ghost btn-sm" href="/logs?source=${logSrc}"><i data-lucide="scroll-text" style="width:14px;height:14px;" aria-hidden="true"></i> Logs</a>
+                        {{end}}
                         <button type="button" class="btn btn-ghost btn-sm site-del-btn" data-id="${escHtml(s.id)}" data-name="${nSafe}" aria-label="Delete site ${nSafe}"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i></button>
                     </div>
                 </td>
@@ -306,116 +410,180 @@
         }
 
         document.addEventListener('click', (e) => {
+            const cfgBtn = e.target.closest('.site-cfg-btn');
+            if (cfgBtn) { openSiteConfig(Number(cfgBtn.dataset.id)); return; }
             const btn = e.target.closest('.site-del-btn');
             if (btn) deleteSite(Number(btn.dataset.id), btn.dataset.name);
         });
 
-        async function loadPHPVersions() {
-            const container = document.getElementById('phpVersions');
-            if (!container) return;
-            const data = await API.get('/sites/php-versions');
-            if (!data.success || !data.data) {
-                container.innerHTML = '<span style="color:var(--text-muted);">Unable to detect PHP versions</span>';
+        function onCreatePresetChange() {
+            const p = document.getElementById('sitePreset').value;
+            document.getElementById('sitePhpGroup').style.display = (p === 'spa' || p === 'proxy' || p === 'redirect') ? 'none' : '';
+            document.getElementById('siteProxyGroup').style.display = (p === 'proxy') ? '' : 'none';
+            document.getElementById('siteRedirectGroup').style.display = (p === 'redirect') ? '' : 'none';
+        }
+        function onCfgPresetChange() {
+            const p = document.getElementById('cfgPreset').value;
+            document.getElementById('cfgProxyWrap').style.display = (p === 'proxy') ? '' : 'none';
+            document.getElementById('cfgRedirWrap').style.display = (p === 'redirect') ? '' : 'none';
+            document.getElementById('cfgRedirCodeWrap').style.display = (p === 'redirect') ? '' : 'none';
+        }
+        async function openSiteConfig(id) {
+            document.getElementById('cfgErrorBox').style.display = 'none';
+            document.getElementById('cfgSiteId').value = id;
+            const res = await API.get('/sites/' + id + '/nginx');
+            if (!res.success || !res.data) { showToast(res.error || 'Failed to load config', 'error'); return; }
+            const s = res.data.site || {};
+            document.getElementById('siteCfgTitle').textContent = 'Config — ' + (s.domain || s.name);
+            document.getElementById('cfgPreset').value = s.preset || 'default';
+            document.getElementById('cfgProxyPort').value = s.proxy_port || '';
+            document.getElementById('cfgRedirUrl').value = s.redirect_url || '';
+            document.getElementById('cfgRedirCode').value = s.redirect_code || 301;
+            document.getElementById('cfgNginxText').value = res.data.config || '';
+            onCfgPresetChange();
+            document.getElementById('siteConfigModal').classList.add('active');
+        }
+        async function applySitePreset() {
+            const id = Number(document.getElementById('cfgSiteId').value);
+            const errBox = document.getElementById('cfgErrorBox');
+            errBox.style.display = 'none';
+            const res = await API.put('/sites/' + id + '/preset', {
+                preset: document.getElementById('cfgPreset').value,
+                proxy_port: Number(document.getElementById('cfgProxyPort').value) || 0,
+                redirect_url: document.getElementById('cfgRedirUrl').value.trim(),
+                redirect_code: Number(document.getElementById('cfgRedirCode').value) || 301,
+            });
+            if (!res.success) {
+                errBox.textContent = res.error || 'Preset failed';
+                errBox.style.display = 'block';
                 return;
             }
-            container.innerHTML = data.data.map(v => `
-                <div style="background:rgba(255,255,255,0.02); border:1px solid var(--border-color); border-radius:8px; padding:12px 16px; min-width:120px;">
-                    <div style="font-weight:600;">PHP ${v.version}</div>
-                    <div style="font-size:0.8rem; margin-top:4px;">
-                        <span class="badge ${v.active ? 'badge-success' : 'badge-danger'}" style="font-size:0.7rem;">${v.active ? 'Active' : 'Inactive'}</span>
+            showToast('Preset applied & reloaded', 'success');
+            loadSites();
+            openSiteConfig(id);
+        }
+        async function saveNginxConfig() {
+            const id = Number(document.getElementById('cfgSiteId').value);
+            const errBox = document.getElementById('cfgErrorBox');
+            errBox.style.display = 'none';
+            const res = await API.put('/sites/' + id + '/nginx', { config: document.getElementById('cfgNginxText').value });
+            if (!res.success) {
+                errBox.textContent = (res.error || 'nginx -t failed') + ' — rolled back automatically.';
+                errBox.style.display = 'block';
+                return;
+            }
+            showToast('Nginx config validated & reloaded', 'success');
+            closeModal('siteConfigModal');
+        }
+
+        async function loadPHPVersions() {
+            const container = document.getElementById('phpVersions');
+            const sel = document.getElementById('sitePhpVersion');
+            const data = await API.get('/sites/php-versions');
+            if (!data.success || !data.data || !data.data.length) {
+                if (container) container.innerHTML = '<span style="color:var(--text-muted);">Unable to detect PHP versions</span>';
+                if (sel) sel.innerHTML = '<option value="8.3">PHP 8.3</option>';
+                return;
+            }
+            if (container) {
+                container.innerHTML = data.data.map(v => `
+                    <div style="background:rgba(255,255,255,0.02); border:1px solid var(--border-color); border-radius:8px; padding:12px 16px; min-width:120px;">
+                        <div style="font-weight:600;">PHP ${escHtml(v.version)}</div>
+                        <div style="font-size:0.8rem; margin-top:4px;">
+                            <span class="badge ${v.active ? 'badge-success' : 'badge-danger'}" style="font-size:0.7rem;">${v.active ? 'Active' : 'Inactive'}</span>
+                        </div>
                     </div>
-                </div>
-            `).join('');
+                `).join('');
+            }
+            if (sel) {
+                const sorted = [...data.data].sort((a, b) => (b.active - a.active) || b.version.localeCompare(a.version, undefined, { numeric: true }));
+                sel.innerHTML = sorted.map(v => `<option value="${escHtml(v.version)}">PHP ${escHtml(v.version)}${v.active ? ' (active)' : ''}</option>`).join('');
+            }
+        }
+
+        function updateCreateBtnState() {
+            if (creatingInProgress) return;
+            const btn = document.getElementById('createBtn');
+            btn.disabled = !(siteDomainPicker && siteDomainPicker.isValid());
         }
 
         function showCreateSiteModal() {
-            // Reset form
             document.getElementById('siteName').value = '';
-            document.getElementById('siteDomain').value = '';
+            if (siteDomainPicker) siteDomainPicker.setValue('');
             document.getElementById('creationLog').innerHTML = '';
             document.getElementById('creationLog').classList.remove('active');
             document.getElementById('siteResult').classList.remove('active');
             document.getElementById('createFormFields').style.display = 'block';
-            document.getElementById('createBtn').disabled = false;
+            const btn = document.getElementById('createBtn');
+            btn.onclick = createSite;
+            btn.disabled = true;
             document.getElementById('createBtnText').textContent = 'Create Site';
             document.getElementById('createSpinner').style.display = 'none';
             document.getElementById('cancelBtn').textContent = 'Cancel';
+            document.getElementById('cancelBtn').style.display = 'inline-flex';
+            document.getElementById('createModalClose').style.display = 'block';
             creatingInProgress = false;
 
             document.getElementById('createSiteModal').classList.add('active');
         }
 
         function closeCreateModal() {
-            if (creatingInProgress) return; // can't close while creating
+            if (creatingInProgress) return;
             document.getElementById('createSiteModal').classList.remove('active');
         }
 
         async function createSite() {
             const name = document.getElementById('siteName').value.trim();
-            const domain = document.getElementById('siteDomain').value.trim();
+            const domain = siteDomainPicker ? siteDomainPicker.getFQDN() : '';
             const phpVersion = document.getElementById('sitePhpVersion').value;
+            const presetEl = document.getElementById('sitePreset');
+            const preset = presetEl ? presetEl.value : 'default';
+            const proxyPort = Number(document.getElementById('siteProxyPort').value) || 0;
+            const redirectUrl = document.getElementById('siteRedirectUrl').value.trim();
+            const redirectCode = Number(document.getElementById('siteRedirectCode').value) || 301;
 
             if (!name || !domain) {
-                showToast('Name and domain are required', 'error');
+                showToast('Name and a valid available subdomain are required', 'error');
+                return;
+            }
+            if (siteDomainPicker && !siteDomainPicker.isValid()) {
+                showToast('Please choose an available subdomain under your connected zone', 'error');
                 return;
             }
 
-            // Start creation
             creatingInProgress = true;
             document.getElementById('createBtn').disabled = true;
             document.getElementById('createSpinner').style.display = 'inline-block';
             document.getElementById('createBtnText').textContent = 'Creating...';
             document.getElementById('createModalClose').style.display = 'none';
             document.getElementById('cancelBtn').style.display = 'none';
+            document.getElementById('creationLog').innerHTML = '';
 
-            // Show creation log with simulated steps
-            addCreationLog('Allocating port from pool...', 'pending');
-            await sleep(300);
-            updateLastLog('Port allocation requested', 'success');
-
-            addCreationLog('Creating document root apps/sites/' + name + '/', 'pending');
-            await sleep(200);
-            updateLastLog('Document root prepared', 'success');
-
-            addCreationLog('Starting built-in Go HTTP server...', 'pending');
-            await sleep(200);
-            updateLastLog('Static server queued', 'success');
-
-            addCreationLog('Saving site to database...', 'pending');
-            await sleep(200);
-            updateLastLog('Database entry created', 'success');
-
-            addCreationLog('Wiring Cloudflare Apps Tunnel...', 'pending');
-            await sleep(300);
-
-            addCreationLog('Creating DNS CNAME record for ' + domain + '...', 'pending');
-            addCreationLog('Adding tunnel ingress rule...', 'pending');
-            addCreationLog('Regenerating apps tunnel config...', 'pending');
-            addCreationLog('Reloading tunnel service...', 'pending');
-
-            // Make the actual API call
-            addCreationLog('', '');
-            updateLastLog('Processing on server (this may take 5-10s)...', 'pending');
+            addCreationLog(`Submitting ${name} (${domain}) to server…`, 'pending');
 
             try {
-                const data = await API.post('/sites', { name, domain, php_version: phpVersion });
+                const data = await API.post('/sites', { name, domain, php_version: phpVersion, preset, proxy_port: proxyPort, redirect_url: redirectUrl, redirect_code: redirectCode });
 
                 if (data.success) {
-                    updateLastLog('Server processing complete!', 'success');
-                    addCreationLog('', '');
-                    addCreationLog('Site created successfully!', 'success');
+                    const site = data.data || {};
+                    const finalDomain = site.domain || domain;
+                    updateLastLog('Site provisioned on port ' + (site.port || '?'), 'success');
+                    addCreationLog('Cloudflare DNS CNAME & tunnel rule wired for ' + finalDomain, 'success');
 
-                    const site = data.data;
-                    if (site) {
-                        // Show result card
-                        document.getElementById('resultPort').textContent = site.port || '—';
-                        document.getElementById('resultDocRoot').textContent = site.document_root || ('apps/sites/' + name);
-                        document.getElementById('resultLocalUrl').textContent = 'http://localhost:' + (site.port || '?');
-                        document.getElementById('resultTunnelUrl').innerHTML = '<a href="https://' + domain + '" target="_blank" style="color:var(--text-accent);">https://' + domain + '</a>';
-                        document.getElementById('siteResult').classList.add('active');
-                    }
+                    document.getElementById('resultPort').textContent = site.port || '—';
+                    document.getElementById('resultDocRoot').textContent = site.document_root || '—';
+                    document.getElementById('resultLocalUrl').textContent = 'http://127.0.0.1:' + (site.port || '?');
+                    const tunnelEl = document.getElementById('resultTunnelUrl');
+                    tunnelEl.innerHTML = '';
+                    const link = document.createElement('a');
+                    link.href = 'https://' + finalDomain;
+                    link.target = '_blank';
+                    link.rel = 'noopener noreferrer';
+                    link.style.color = 'var(--text-accent)';
+                    link.textContent = 'https://' + finalDomain;
+                    tunnelEl.appendChild(link);
+                    document.getElementById('siteResult').classList.add('active');
 
-                    // Update button to "Done"
                     const btn = document.getElementById('createBtn');
                     document.getElementById('createBtnText').textContent = 'Done';
                     btn.onclick = closeCreateModal;
@@ -425,11 +593,9 @@
                     document.getElementById('cancelBtn').textContent = 'Close';
                     document.getElementById('createModalClose').style.display = 'block';
 
-                    loadSites(); // refresh table
+                    loadSites();
                 } else {
                     updateLastLog('Failed: ' + (data.error || 'Unknown error'), 'error');
-                    addCreationLog((data.error || 'Site creation failed'), 'error');
-
                     const btn = document.getElementById('createBtn');
                     btn.onclick = createSite;
                     btn.disabled = false;
@@ -450,18 +616,30 @@
             creatingInProgress = false;
         }
 
-        function sleep(ms) {
-            return new Promise(resolve => setTimeout(resolve, ms));
+        function deleteSite(id, name) {
+            pendingDeleteId = id;
+            document.getElementById('delSiteName').textContent = name;
+            document.getElementById('delSiteFiles').checked = false;
+            document.getElementById('deleteSiteModal').classList.add('active');
         }
 
-        async function deleteSite(id, name) {
-            if (!confirm('Delete site "' + name + '"? The document root will NOT be deleted.')) return;
-            const data = await API.delete('/sites/' + id);
-            if (data.success) { showToast('Site deleted', 'success'); loadSites(); }
-            else showToast(data.error, 'error');
+        async function confirmDeleteSite() {
+            const deleteFiles = document.getElementById('delSiteFiles').checked;
+            closeModal('deleteSiteModal');
+            const data = await API.delete('/sites/' + pendingDeleteId + (deleteFiles ? '?delete_files=true' : ''));
+            if (data.success) {
+                showToast(deleteFiles ? 'Site and files deleted' : 'Site removed (files preserved)', 'success');
+                loadSites();
+            } else {
+                showToast(data.error || 'Delete failed', 'error');
+            }
         }
 
         // Init
+        siteDomainPicker = PortixDomainPicker.mount('#siteDomainPicker', {
+            placeholder: 'blog',
+            onChange: updateCreateBtnState,
+        });
         loadSites();
         loadPHPVersions();
         lucide.createIcons();

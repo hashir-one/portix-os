@@ -1,15 +1,21 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 
-	"github.com/gin-gonic/gin"
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/database"
 	"github.com/Muhammedhashirm009/portix/internal/httputil"
+	"github.com/Muhammedhashirm009/portix/internal/svc"
 	"github.com/Muhammedhashirm009/portix/internal/tunnel"
+	"github.com/Muhammedhashirm009/portix/internal/validate"
+	"github.com/gin-gonic/gin"
 )
 
 // TunnelHandler handles tunnel management endpoints
@@ -88,12 +94,23 @@ func (h *TunnelHandler) AddIngressRule(c *gin.Context) {
 		return
 	}
 
-	if err := h.manager.AddIngressRule(req.Domain, req.Port, req.AppType, req.AppID); err != nil {
+	fqdn, err := EnforceDomainAvailability(nil, req.Domain, "", false)
+	if err != nil {
+		var dce *DomainCheckError
+		if errors.As(err, &dce) {
+			c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+			return
+		}
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if err := h.manager.AddIngressRule(fqdn, req.Port, req.AppType, req.AppID); err != nil {
 		httputil.Error(c, 500, "failed to add ingress rule: "+err.Error())
 		return
 	}
 
-	httputil.Created(c, gin.H{"message": "ingress rule added", "domain": req.Domain})
+	httputil.Created(c, gin.H{"message": "ingress rule added", "domain": fqdn})
 }
 
 // RemoveIngressRule handles DELETE /api/tunnels/ingress/:domain
@@ -109,12 +126,73 @@ func (h *TunnelHandler) RemoveIngressRule(c *gin.Context) {
 		return
 	}
 
+	if strings.EqualFold(getCurrentSSHDomain(), domain) {
+		_ = setSetting("ssh_enabled", "false")
+		_ = setSetting("ssh_domain", "")
+	}
+
 	httputil.Success(c, gin.H{"message": "ingress rule removed", "domain": domain})
 }
 
-// CloudflareConfigRequest holds Cloudflare settings
+// GetTunnelLogs handles GET /api/tunnels/logs/:which (panel | apps)
+func (h *TunnelHandler) GetTunnelLogs(c *gin.Context) {
+	which := c.Param("which")
+	var svcName string
+	switch which {
+	case "panel":
+		svcName = "portix-panel-tunnel"
+	case "apps":
+		svcName = "portix-apps-tunnel"
+	default:
+		httputil.Error(c, http.StatusBadRequest, "tunnel must be 'panel' or 'apps'")
+		return
+	}
+
+	if out, err := svc.Default().TailLogs(svcName, 120); err == nil && strings.TrimSpace(out) != "" {
+		httputil.Success(c, gin.H{"name": svcName, "logs": strings.TrimSpace(out)})
+		return
+	}
+
+	candidates := []string{
+		filepath.Join(h.cfg.LogDir, svcName+".log"),
+		filepath.Join("/var/log/portix", svcName+".log"),
+		filepath.Join("/var/log", svcName+".log"),
+	}
+	for _, p := range candidates {
+		if data, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(data)) != "" {
+			lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+			if len(lines) > 120 {
+				lines = lines[len(lines)-120:]
+			}
+			httputil.Success(c, gin.H{"name": svcName, "logs": strings.Join(lines, "\n")})
+			return
+		}
+	}
+
+	if data, err := os.ReadFile("/var/log/messages"); err == nil {
+		matched := []string{}
+		for _, ln := range strings.Split(string(data), "\n") {
+			low := strings.ToLower(ln)
+			if strings.Contains(low, strings.ToLower(svcName)) || strings.Contains(low, "cloudflared") {
+				matched = append(matched, ln)
+			}
+		}
+		if len(matched) > 120 {
+			matched = matched[len(matched)-120:]
+		}
+		if len(matched) > 0 {
+			httputil.Success(c, gin.H{"name": svcName, "logs": strings.Join(matched, "\n")})
+			return
+		}
+	}
+
+	httputil.Success(c, gin.H{"name": svcName, "logs": "(no logs captured yet)"})
+}
+
+// CloudflareConfigRequest holds Cloudflare settings.
+// APIToken may be left blank (or masked with "****") to keep the stored token intact.
 type CloudflareConfigRequest struct {
-	APIToken    string `json:"api_token" binding:"required"`
+	APIToken    string `json:"api_token"`
 	AccountID   string `json:"account_id" binding:"required"`
 	ZoneID      string `json:"zone_id"`
 	ZoneName    string `json:"zone_name"`
@@ -125,21 +203,51 @@ type CloudflareConfigRequest struct {
 func (h *TunnelHandler) UpdateCloudflareConfig(c *gin.Context) {
 	var req CloudflareConfigRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		httputil.Error(c, http.StatusBadRequest, "api_token and account_id are required")
+		httputil.Error(c, http.StatusBadRequest, "account_id is required")
 		return
 	}
 
-	// Verify token with Cloudflare
-	client := tunnel.NewCloudflareClient(req.APIToken, req.AccountID, req.ZoneID, req.ZoneName)
-	if err := client.VerifyToken(); err != nil {
-		httputil.Error(c, http.StatusBadRequest, "invalid Cloudflare API token: "+err.Error())
-		return
+	token := strings.TrimSpace(req.APIToken)
+	accountID := strings.TrimSpace(req.AccountID)
+	zoneID := strings.TrimSpace(req.ZoneID)
+	zoneName := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.ZoneName), "."))
+	panelDomain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(req.PanelDomain), "."))
+
+	// Fix L9: preserve stored token when incoming field is blank or masked ("abcd****wxyz").
+	tokenUnchanged := false
+	if token == "" || strings.Contains(token, "****") {
+		var existing string
+		_ = database.DB().QueryRow("SELECT COALESCE(api_token,'') FROM cloudflare_config WHERE id = 1").Scan(&existing)
+		if existing == "" {
+			httputil.Error(c, http.StatusBadRequest, "api_token is required")
+			return
+		}
+		token = existing
+		tokenUnchanged = true
+	}
+
+	if panelDomain != "" {
+		norm, err := validate.NormalizeAndCheckZone(panelDomain, zoneName, false)
+		if err != nil {
+			httputil.Error(c, http.StatusBadRequest, "invalid panel_domain: "+err.Error())
+			return
+		}
+		panelDomain = norm
+	}
+
+	// Verify token with Cloudflare when a new token is supplied (skip blocking offline saves if unchanged).
+	if !tokenUnchanged {
+		client := tunnel.NewCloudflareClient(token, accountID, zoneID, zoneName)
+		if err := client.VerifyToken(); err != nil {
+			httputil.Error(c, http.StatusBadRequest, "invalid Cloudflare API token: "+err.Error())
+			return
+		}
 	}
 
 	// Save to DB
 	_, err := database.DB().Exec(
 		`UPDATE cloudflare_config SET api_token = ?, account_id = ?, zone_id = ?, zone_name = ?, panel_domain = ?, updated_at = CURRENT_TIMESTAMP WHERE id = 1`,
-		req.APIToken, req.AccountID, req.ZoneID, req.ZoneName, req.PanelDomain,
+		token, accountID, zoneID, zoneName, panelDomain,
 	)
 	if err != nil {
 		httputil.Error(c, 500, "failed to save config: "+err.Error())
@@ -148,14 +256,14 @@ func (h *TunnelHandler) UpdateCloudflareConfig(c *gin.Context) {
 
 	// Update app config
 	h.cfg.Update(func(cfg *config.Config) {
-		cfg.CloudflareAPIToken = req.APIToken
-		cfg.CloudflareAccountID = req.AccountID
-		cfg.CloudflareZoneID = req.ZoneID
-		cfg.CloudflareZoneName = req.ZoneName
-		cfg.PanelDomain = req.PanelDomain
+		cfg.CloudflareAPIToken = token
+		cfg.CloudflareAccountID = accountID
+		cfg.CloudflareZoneID = zoneID
+		cfg.CloudflareZoneName = zoneName
+		cfg.PanelDomain = panelDomain
 	})
 
-	httputil.Success(c, gin.H{"message": "cloudflare config updated"})
+	httputil.Success(c, gin.H{"message": "cloudflare config updated", "token_preserved": tokenUnchanged})
 }
 
 // GetCloudflareConfig handles GET /api/tunnels/cloudflare

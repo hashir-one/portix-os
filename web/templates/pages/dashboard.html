@@ -31,11 +31,11 @@
                 <div class="stats-grid" id="statsGrid">
                     <div class="stat-card">
                         <div class="stat-card-top">
-                            <span class="stat-label" id="cpuLabel">CPU Scaling</span>
+                            <span class="stat-label" id="cpuLabel">{{if .IsAndroid}}CPU Scaling{{else}}CPU Usage{{end}}</span>
                             <div class="stat-icon cpu" aria-hidden="true"><i data-lucide="cpu" style="width:17px;height:17px;"></i></div>
                         </div>
                         <div class="stat-value" id="cpuValue">--</div>
-                        <div id="cpuSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">Avg clock governor</div>
+                        <div id="cpuSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">{{if .IsAndroid}}Avg clock governor{{else}}Live host processor load{{end}}</div>
                         <div class="stat-bar">
                             <div class="stat-bar-fill cpu" id="cpuBar" style="width: 0%"></div>
                         </div>
@@ -71,7 +71,7 @@
                             <div class="stat-icon network" aria-hidden="true"><i data-lucide="arrow-up-down" style="width:17px;height:17px;"></i></div>
                         </div>
                         <div class="stat-value" id="networkValue" style="font-size:1.12rem; padding-top:6px;">--</div>
-                        <div id="netSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:6px;">TrafficStats total</div>
+                        <div id="netSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:6px;">{{if .IsAndroid}}TrafficStats total{{else}}Network interface counters{{end}}</div>
                         <div class="stat-bar">
                             <div class="stat-bar-fill network" id="networkBar" style="width: 0%"></div>
                         </div>

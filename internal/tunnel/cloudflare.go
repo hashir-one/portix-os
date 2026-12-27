@@ -128,30 +128,42 @@ type DNSRecord struct {
 	Proxied bool   `json:"proxied"`
 }
 
-// CreateDNSRecord creates or updates a CNAME record pointing to the tunnel
+// CreateDNSRecord creates or updates a CNAME record pointing to the tunnel.
+// It refuses to silently overwrite non-CNAME records (A/AAAA/TXT/MX) or foreign CNAMEs.
 func (c *CloudflareClient) CreateDNSRecord(subdomain, tunnelID string) (*DNSRecord, error) {
 	tunnelTarget := fmt.Sprintf("%s.cfargotunnel.com", tunnelID)
 
-	// First check if a CNAME record already exists for this subdomain
-	existing, err := c.GetDNSRecordByName(subdomain)
-	if err == nil && existing != nil {
-		// Record exists — update it to point to the correct tunnel
-		update := DNSRecord{
-			Type:    "CNAME",
-			Name:    subdomain,
-			Content: tunnelTarget,
-			TTL:     1,
-			Proxied: true,
+	records, err := c.ListDNSRecordsByName(subdomain)
+	if err == nil && len(records) > 0 {
+		for _, rec := range records {
+			if rec.Type != "CNAME" {
+				return nil, fmt.Errorf("DNS conflict: %s already has a %s record (%s)", subdomain, rec.Type, rec.Content)
+			}
+			// If it already points to our tunnel target, return it directly
+			if strings.EqualFold(strings.TrimSuffix(rec.Content, "."), tunnelTarget) {
+				return &rec, nil
+			}
+			// If it points to a different cfargotunnel.com tunnel (Portix repair/migration), update it
+			if strings.HasSuffix(strings.ToLower(rec.Content), ".cfargotunnel.com") {
+				update := DNSRecord{
+					Type:    "CNAME",
+					Name:    subdomain,
+					Content: tunnelTarget,
+					TTL:     1,
+					Proxied: true,
+				}
+				resp, uerr := c.doRequest("PUT", fmt.Sprintf("/zones/%s/dns_records/%s", c.zoneID, rec.ID), update)
+				if uerr != nil {
+					return nil, fmt.Errorf("failed to update existing DNS record: %w", uerr)
+				}
+				var updated DNSRecord
+				if uerr := json.Unmarshal(resp.Result, &updated); uerr != nil {
+					return nil, uerr
+				}
+				return &updated, nil
+			}
+			return nil, fmt.Errorf("DNS conflict: %s already points to external target %s", subdomain, rec.Content)
 		}
-		resp, err := c.doRequest("PUT", fmt.Sprintf("/zones/%s/dns_records/%s", c.zoneID, existing.ID), update)
-		if err != nil {
-			return nil, fmt.Errorf("failed to update existing DNS record: %w", err)
-		}
-		var updated DNSRecord
-		if err := json.Unmarshal(resp.Result, &updated); err != nil {
-			return nil, err
-		}
-		return &updated, nil
 	}
 
 	// No existing record — create new one
@@ -181,7 +193,23 @@ func (c *CloudflareClient) DeleteDNSRecord(recordID string) error {
 	return err
 }
 
-// GetDNSRecordByName finds a DNS record by name
+// ListDNSRecordsByName finds all DNS records matching name across every record type (A, AAAA, CNAME, TXT, MX, etc.).
+func (c *CloudflareClient) ListDNSRecordsByName(name string) ([]DNSRecord, error) {
+	if c.zoneID == "" {
+		return nil, fmt.Errorf("cloudflare zone ID not configured")
+	}
+	resp, err := c.doRequest("GET", fmt.Sprintf("/zones/%s/dns_records?name=%s", c.zoneID, url.QueryEscape(name)), nil)
+	if err != nil {
+		return nil, err
+	}
+	var records []DNSRecord
+	if err := json.Unmarshal(resp.Result, &records); err != nil {
+		return nil, err
+	}
+	return records, nil
+}
+
+// GetDNSRecordByName finds a CNAME DNS record by name
 func (c *CloudflareClient) GetDNSRecordByName(name string) (*DNSRecord, error) {
 	resp, err := c.doRequest("GET", fmt.Sprintf("/zones/%s/dns_records?name=%s&type=CNAME", c.zoneID, url.QueryEscape(name)), nil)
 	if err != nil {

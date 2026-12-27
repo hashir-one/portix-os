@@ -1,0 +1,179 @@
+{{define "backups.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="flex-wrap:wrap; gap:12px;">
+                <div>
+                    <h1>Backups</h1>
+                    <p>Snapshot SQLite, MariaDB, configs, and websites locally in <code>/var/backups/portixos</code></p>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                    <button type="button" class="btn btn-ghost" onclick="createBackup(false)">
+                        <i data-lucide="database" style="width:15px;height:15px;" aria-hidden="true"></i> Backup DB + Configs
+                    </button>
+                    <button type="button" class="btn btn-primary" onclick="createBackup(true)">
+                        <i data-lucide="archive" style="width:15px;height:15px;" aria-hidden="true"></i> Full Backup (+ Sites)
+                    </button>
+                </div>
+            </div>
+            <div class="page-body">
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="archive" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i>Snapshots</h3>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="loadBackups()"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Refresh</button>
+                    </div>
+                    <div class="card-body" id="backupList">
+                        <p style="color:var(--text-muted); font-size:0.86rem;">Loading snapshots...</p>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <div class="modal-overlay" id="restoreModal">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="restoreTitle">
+            <div class="modal-header">
+                <h3 id="restoreTitle">Restore Snapshot</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('restoreModal')">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p style="font-size:0.84rem; color:var(--text-muted); margin-bottom:12px;">A safety <code>pre-restore</code> backup is created automatically before restoring.</p>
+                <input type="hidden" id="restoreName">
+                <label style="display:flex; gap:10px; align-items:center; margin-bottom:10px;"><input type="checkbox" id="resMaria"> MariaDB Databases (<code>mariadb-all.sql.gz</code>)</label>
+                <label style="display:flex; gap:10px; align-items:center; margin-bottom:10px;"><input type="checkbox" id="resConfigs"> Configs &amp; Tunnel YAML (<code>configs.tar.gz</code>)</label>
+                <label style="display:flex; gap:10px; align-items:center;"><input type="checkbox" id="resSites"> Website Files (<code>/var/www</code>)</label>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-ghost" onclick="closeModal('restoreModal')">Cancel</button>
+                <button type="button" class="btn btn-danger" id="confirmRestoreBtn" onclick="confirmRestore()">Restore Selected</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass3"></script>
+    <script>
+        let backups = [];
+        function fmtBytes(b) {
+            const n = Number(b || 0);
+            if (!n || n < 1024) return n + ' B';
+            const u = ['KB', 'MB', 'GB'];
+            let v = n / 1024, i = 0;
+            while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+            return v.toFixed(v >= 10 ? 1 : 2) + ' ' + u[i];
+        }
+
+        async function loadBackups() {
+            const res = await API.get('/backups');
+            const el = document.getElementById('backupList');
+            if (!res.success || !res.data) {
+                el.innerHTML = '<p style="color:var(--accent-red);">Failed to load backups.</p>';
+                return;
+            }
+            backups = res.data.backups || [];
+            if (!backups.length) {
+                el.innerHTML = '<p style="color:var(--text-muted); font-size:0.88rem;">No backup snapshots found yet.</p>';
+                return;
+            }
+            el.innerHTML = backups.map(b => `
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 14px; border:1px solid ${b.warning ? 'rgba(245,158,11,0.38)' : 'var(--border-color)'}; border-radius:12px; margin-bottom:10px; flex-wrap:wrap;">
+                    <div style="min-width:220px; flex:1;">
+                        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                            <strong class="mono">${escHtml(b.name)}</strong>
+                            <span class="badge badge-info">${escHtml(b.label)}</span>
+                            <span class="mono" style="font-size:0.8rem; color:var(--text-secondary);">${fmtBytes(b.bytes)}</span>
+                        </div>
+                        <div style="display:flex; gap:6px; margin-top:6px; flex-wrap:wrap;">
+                            ${b.has_sqlite ? '<span class="badge badge-success">SQLite</span>' : ''}
+                            ${b.has_mariadb ? '<span class="badge badge-success">MariaDB</span>' : '<span class="badge badge-warning">No MariaDB</span>'}
+                            ${b.has_configs ? '<span class="badge badge-success">Configs</span>' : ''}
+                            ${b.has_sites ? '<span class="badge badge-success">Sites</span>' : ''}
+                        </div>
+                        ${b.warning ? `<div style="color:#fbbf24; font-size:0.77rem; margin-top:4px;">${escHtml(b.warning)}</div>` : ''}
+                    </div>
+                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                        <a class="btn btn-ghost btn-sm" href="/api/backups/${encodeURIComponent(b.name)}/download">Download</a>
+                        <button type="button" class="btn btn-primary btn-sm" data-action="restore" data-name="${escHtml(b.name)}">Restore</button>
+                        <button type="button" class="btn btn-danger btn-sm" data-action="delete" data-name="${escHtml(b.name)}" aria-label="Delete backup"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button>
+                    </div>
+                </div>
+            `).join('');
+            if (window.lucide) lucide.createIcons();
+        }
+
+        document.getElementById('backupList').addEventListener('click', async (ev) => {
+            const btn = ev.target.closest('button[data-action]');
+            if (!btn) return;
+            const name = btn.dataset.name;
+            const item = backups.find(x => x.name === name);
+            if (!item) return;
+            if (btn.dataset.action === 'restore') {
+                document.getElementById('restoreName').value = name;
+                document.getElementById('restoreTitle').textContent = 'Restore ' + name;
+                document.getElementById('resMaria').checked = !!item.has_mariadb;
+                document.getElementById('resMaria').disabled = !item.has_mariadb;
+                document.getElementById('resConfigs').checked = false;
+                document.getElementById('resConfigs').disabled = !item.has_configs;
+                document.getElementById('resSites').checked = false;
+                document.getElementById('resSites').disabled = !item.has_sites;
+                openModal('restoreModal');
+            } else if (btn.dataset.action === 'delete') {
+                if (!confirm('Delete backup ' + name + '?')) return;
+                const res = await API.delete('/backups/' + encodeURIComponent(name));
+                res.success ? (showToast('Backup deleted', 'success'), loadBackups()) : showToast(res.error || 'Delete failed', 'error');
+            }
+        });
+
+        async function createBackup(withSites) {
+            showToast(withSites ? 'Creating full backup...' : 'Creating DB + configs backup...', 'info');
+            const res = await API.post('/backups/create', { with_sites: withSites });
+            if (res.success) {
+                showToast('Backup created' + (res.data && res.data.warning ? ' (with warning)' : ''), res.data && res.data.warning ? 'warning' : 'success');
+                loadBackups();
+            } else {
+                showToast(res.error || 'Backup failed', 'error');
+            }
+        }
+
+        async function confirmRestore() {
+            const name = document.getElementById('restoreName').value;
+            const payload = {
+                restore_mariadb: document.getElementById('resMaria').checked,
+                restore_configs: document.getElementById('resConfigs').checked,
+                restore_sites: document.getElementById('resSites').checked
+            };
+            const btn = document.getElementById('confirmRestoreBtn');
+            btn.disabled = true;
+            const res = await API.post('/backups/' + encodeURIComponent(name) + '/restore', payload);
+            btn.disabled = false;
+            if (res.success) {
+                closeModal('restoreModal');
+                showToast((res.data.restored || []).join(', ') || 'Restored', 'success');
+                loadBackups();
+            } else {
+                showToast(res.error || 'Restore failed', 'error');
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            if (window.lucide) lucide.createIcons();
+            loadBackups();
+        });
+    </script>
+</body>
+
+</html>
+{{end}}
