@@ -3,7 +3,7 @@
 [![Release](https://img.shields.io/github/v/release/hashir-one/portix-os?style=flat-square)](https://github.com/hashir-one/portix-os/releases)
 [![Kernel](https://img.shields.io/badge/kernel-3.18.140%2B_arm64-38bdf8?style=flat-square)](#architecture)
 [![OS](https://img.shields.io/badge/rootfs-Alpine_Linux_aarch64-10b981?style=flat-square)](#architecture)
-[![Panel Branch](https://img.shields.io/badge/panel-mobile_branch-0ea5e9?style=flat-square)](https://github.com/hashir-one/portix-os/tree/mobile)
+[![Panel Branch](https://img.shields.io/badge/panel-panel_branch-0ea5e9?style=flat-square)](https://github.com/hashir-one/portix-os/tree/panel)
 
 Turn a spare or display-cracked **Samsung Galaxy J5 Prime (`SM-G570F`, Exynos 7570)** into a silent, low-power, 24/7 **headless Alpine Linux (`aarch64`) hosting server** with a native touchscreen framebuffer HUD, smart Li-ion battery care, Cloudflare Tunnels, Docker, Nginx + PHP 8.3 (Laravel/WordPress ready), MariaDB, and an aaPanel-style web control panel — **zero Android framework overhead**.
 
@@ -15,8 +15,11 @@ Turn a spare or display-cracked **Samsung Galaxy J5 Prime (`SM-G570F`, Exynos 75
 
 | Branch | Contents |
 |---|---|
-| **`main`** | **PortixOS** — framebuffer HUD (`portixos-ui`), OpenRC init/shutdown/power/battery/backup/firewall scripts, kernel config fragment, and full TWRP release build pipeline |
-| **[`mobile`](https://github.com/hashir-one/portix-os/tree/mobile)** | **Portix Control Panel & Android App** — Go backend + Obsidian Glass web UI (runs natively on PortixOS Linux *and* Android) |
+| **`mobile`** *(this branch)* | **PortixOS Mobile (`SM-G570F` / `on5xelte`)** — framebuffer HUD (`portixos-ui`), OpenRC init/shutdown/power/battery/backup/firewall scripts, kernel config fragment, and TWRP release build pipeline |
+| **[`panel`](https://github.com/hashir-one/portix-os/tree/panel)** | **Portix Control Panel** — Go backend + Obsidian Glass web UI used on PortixOS |
+| **[`main`](https://github.com/hashir-one/portix-os/tree/main)** | Platform index & overview (future `pc` OS branch will be added here) |
+
+*(Looking for the non-root Android app? See **[`hashir-one/portix-mobile`](https://github.com/hashir-one/portix-mobile)**.)*
 
 ---
 
@@ -30,7 +33,7 @@ Turn a spare or display-cracked **Samsung Galaxy J5 Prime (`SM-G570F`, Exynos 75
 - **Cold USB Touch Fix (`lpcharge` Bypass):** Kernel patch keeps `sec_touchscreen` (`event7`) and `sec_touchkey` (`event2`) active even when booting cold on USB (`androidboot.mode=charger`).
 - **Lifecycle & Networking:** Early-boot hardware init (`portixos-early`), graceful ordered shutdown (`portixos-shutdown`), 1 GiB LZ4/LZO `zram0`, `noop` eMMC scheduler, USB-Ethernet RNDIS rescue (`172.16.42.1/24` + DHCP), `PORTIX_INPUT` default-DROP firewall (preserves Docker chains), `fail2ban`, and `cron` nightly backups.
 
-### Web Control Panel ([`mobile`](https://github.com/hashir-one/portix-os/tree/mobile) branch)
+### Web Control Panel ([`panel`](https://github.com/hashir-one/portix-os/tree/panel) branch)
 - **Websites:** Zone-locked Cloudflare subdomain picker with live DNS conflict checking, presets (`Default PHP`, **`Laravel (/public)`**, `WordPress`, `Static / SPA`, `Reverse Proxy`, `Redirect 301/302`), raw Nginx config editor with mandatory `nginx -t` + auto-rollback, and per-site error log links.
 - **Databases:** MariaDB CRUD, users, phpMyAdmin auto-tunnel, and 1-click **`.sql.gz` Export & `.sql`/`.sql.gz` Import**.
 - **Process Supervisor:** Lightweight background worker manager using native Alpine OpenRC `supervise-daemon` (Laravel queues/scheduler, Node, Python, Go — zero Python Supervisor RAM bloat).
@@ -85,7 +88,7 @@ flowchart TB
 ## Build From Source (WSL2 Ubuntu)
 
 ```bash
-# 0. Cross-compile Portix panel from the `mobile` branch
+# 0. Cross-compile Portix panel from the `panel` branch
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
   -o /mnt/d/PROJECS/portix-os-on5xelte/out/portix ./cmd/server
 
