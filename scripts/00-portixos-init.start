@@ -1,0 +1,9 @@
+#!/bin/sh
+# Finalizes boot stage after OpenRC default services (portix, docker, nginx, mariadb, tunnels) start.
+# Early hardware/cgroups/zram/RNDIS/Wi-Fi/bootanim are handled in /etc/init.d/portixos-early.
+mkdir -p /run
+if [ -x /usr/local/bin/portixos-ui ] && [ -c /dev/fb0 ] && ! pidof portixos-ui >/dev/null 2>&1; then
+    nohup /usr/local/bin/portixos-ui --mode auto >>/var/log/portixos-ui.log 2>&1 </dev/null &
+    echo $! > /run/portixos-ui.pid
+fi
+printf '100|PortixOS ready!\n' > /run/portixos-boot-stage

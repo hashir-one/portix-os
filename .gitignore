@@ -1,0 +1,23 @@
+# Built images, kernels, backups, and device dumps (never commit)
+out/
+backups/
+device-backup/
+*.img
+*.tar.gz
+*.cpio.gz
+*.dtb
+*.bak
+*.log
+*.exe
+portixos-ui/portixos-ui
+portixos-ui/*.bin
+
+# Credentials & runtime configs
+wpa_supplicant*
+*.key
+*.pem
+*creds*.json
+panel.db*
+config.json
+.battery-care-state
+.oc-enabled

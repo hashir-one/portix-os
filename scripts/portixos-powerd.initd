@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+name="portixos-powerd"
+description="PortixOS Adaptive Power & Thermal Controller"
+command="/usr/local/bin/portixos-powerd"
+command_background="yes"
+pidfile="/run/portixos-powerd.pid"
+
+depend() {
+    need localmount
+}
+
+start_pre() {
+    mkdir -p /var/log/portix /run
+}
