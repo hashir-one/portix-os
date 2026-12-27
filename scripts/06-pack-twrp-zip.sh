@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Builds a clean, device-agnostic, TWRP-flashable PortixOS release ZIP
+# Builds a complete, sanitized, TWRP-flashable PortixOS release ZIP
 # plus SHA256SUMS.txt inside out/release/.
-# Strips device-specific /efs/wifi/.mac.* calibration files so personal MACs never leak.
 set -euo pipefail
 
-VERSION="${VERSION:-v1.0.0}"
+VERSION="${VERSION:-v1.0.1}"
 OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-twrp-stage"
@@ -19,7 +18,7 @@ done
 rm -rf "$STAGE" "$REL_DIR"
 mkdir -p "$STAGE/META-INF/com/google/android" "$REL_DIR"
 
-echo "[1/4] Sanitizing rootfs.tar.gz (removing device-specific /efs/wifi/.mac* and runtime state)..."
+echo "[1/4] Sanitizing rootfs.tar.gz (removing device-specific MACs, keys, DB state, blowfish secret)..."
 WORK_RF="/tmp/portix-rf-clean"
 rm -rf "$WORK_RF"
 mkdir -p "$WORK_RF"
@@ -31,13 +30,21 @@ rm -f "$WORK_RF/efs/wifi/.mac.info" "$WORK_RF/efs/wifi/.mac.cob" \
       "$WORK_RF/etc/portix/portix-"*.json \
       "$WORK_RF/etc/portix/.battery-care-state" \
       "$WORK_RF/etc/portix/.oc-enabled" \
+      "$WORK_RF/etc/portix/firewall-custom.conf" \
       "$WORK_RF/root/.ssh/authorized_keys" \
-      "$WORK_RF/etc/ssh/ssh_host_"*
-mkdir -p "$WORK_RF/efs/wifi" "$WORK_RF/etc/portix/workers" "$WORK_RF/var/log/portix" "$WORK_RF/var/backups/portixos"
+      "$WORK_RF/etc/ssh/ssh_host_"* \
+      "$WORK_RF/usr/bin/qemu-aarch64"*
+# Reset MariaDB datadir & phpMyAdmin blowfish_secret so every fresh phone initializes its own
+rm -rf "$WORK_RF/var/lib/mysql/"*
+if [ -f "$WORK_RF/etc/phpmyadmin/config.inc.php" ]; then
+  sed -i "s|\['blowfish_secret'\] = '.*';|['blowfish_secret'] = '';|" "$WORK_RF/etc/phpmyadmin/config.inc.php"
+fi
+mkdir -p "$WORK_RF/efs/wifi" "$WORK_RF/etc/portix/workers" "$WORK_RF/var/log/portix" \
+         "$WORK_RF/var/backups/portixos" "$WORK_RF/var/lib/mysql" "$WORK_RF/var/www"
 tar -C "$WORK_RF" -czf "$STAGE/rootfs.tar.gz" .
 rm -rf "$WORK_RF"
 
-echo "[2/4] Copying boot.img and writing TWRP update-binary..."
+echo "[2/4] Copying boot.img and writing hardened TWRP update-binary..."
 cp -f "$BOOT_SRC" "$STAGE/boot.img"
 
 cat > "$STAGE/META-INF/com/google/android/updater-script" <<'EOF'
@@ -93,16 +100,16 @@ done
 [ -n "$DATA_DEV" ] || abort "Could not find USERDATA partition (mmcblk0p24)."
 [ -n "$BOOT_DEV" ] || abort "Could not find BOOT partition (mmcblk0p10)."
 
-# 3. Ensure /data is mounted rw
-if ! mountpoint -q /data 2>/dev/null; then
+# 3. Ensure /data is mounted rw (avoid relying on mountpoint applet missing in some TWRP builds)
+if ! grep -q ' /data ' /proc/mounts 2>/dev/null; then
   mkdir -p /data
   mount -t ext4 -o rw "$DATA_DEV" /data || abort "Failed to mount /data ($DATA_DEV). Format Data as ext4 in TWRP if encrypted."
 fi
 
 FREE_KB="$(df -k /data 2>/dev/null | tail -n1 | awk '{print $4}')"
 ui_print "Free space on /data: ${FREE_KB:-unknown} KB"
-if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 614400 ]; then
-  abort "Need at least 600 MB free on /data to extract PortixOS rootfs."
+if [ -n "$FREE_KB" ] && [ "$FREE_KB" -lt 1048576 ]; then
+  abort "Need at least 1 GB free on /data to extract PortixOS rootfs."
 fi
 
 # 4. One-time automatic stock BOOT backup
@@ -115,23 +122,29 @@ else
   ui_print "Existing BOOT backup found; preserving /data/portixos-backup/stock-boot.img"
 fi
 
-# 5. Preserve existing PortixOS user configs/data on upgrade flashes
+# 5. Preserve existing PortixOS user configs, SSH keys, and MariaDB data on upgrades
 TARGET="/data/portixos"
 KEEP="/data/portixos-keep"
 rm -rf "$KEEP"
 if [ -f "$TARGET/etc/portix/panel.db" ] || [ -f "$TARGET/etc/portix/wpa_supplicant.conf" ]; then
   ui_print "Upgrade detected — preserving configs, DB, SSH keys, and Wi-Fi..."
-  mkdir -p "$KEEP/etc-portix" "$KEEP/root-ssh"
+  mkdir -p "$KEEP/etc-portix" "$KEEP/root-ssh" "$KEEP/mysql" "$KEEP/pma"
   cp -a "$TARGET/etc/portix/." "$KEEP/etc-portix/" 2>/dev/null || true
   [ -d "$TARGET/root/.ssh" ] && cp -a "$TARGET/root/.ssh/." "$KEEP/root-ssh/" 2>/dev/null || true
+  [ -d "$TARGET/var/lib/mysql/mysql" ] && cp -a "$TARGET/var/lib/mysql/." "$KEEP/mysql/" 2>/dev/null || true
+  [ -f "$TARGET/etc/phpmyadmin/config.inc.php" ] && cp -a "$TARGET/etc/phpmyadmin/config.inc.php" "$KEEP/pma/" 2>/dev/null || true
 fi
 
-# 6. Stream rootfs.tar.gz directly into /data/portixos (zero extra RAM usage)
+# 6. Stream rootfs.tar.gz directly into /data/portixos (gzip -dc compatible with older BusyBox tar)
 ui_print "Extracting PortixOS rootfs into /data/portixos..."
 mkdir -p "$TARGET"
-unzip -p "$ZIPFILE" rootfs.tar.gz | tar -C "$TARGET" -xzf - || abort "Rootfs extraction failed!"
+if command -v gzip >/dev/null 2>&1; then
+  unzip -p "$ZIPFILE" rootfs.tar.gz | gzip -dc | tar -C "$TARGET" -xf - || abort "Rootfs extraction failed!"
+else
+  unzip -p "$ZIPFILE" rootfs.tar.gz | tar -C "$TARGET" -xzf - || abort "Rootfs extraction failed!"
+fi
 
-# Restore user state on upgrade
+# Restore user state on upgrade (never wipes /data/portixos/var/www)
 if [ -d "$KEEP/etc-portix" ]; then
   cp -a "$KEEP/etc-portix/." "$TARGET/etc/portix/" 2>/dev/null || true
 fi
@@ -139,6 +152,12 @@ if [ -d "$KEEP/root-ssh" ]; then
   mkdir -p "$TARGET/root/.ssh"
   chmod 0700 "$TARGET/root/.ssh"
   cp -a "$KEEP/root-ssh/." "$TARGET/root/.ssh/" 2>/dev/null || true
+fi
+if [ -d "$KEEP/mysql/mysql" ]; then
+  cp -a "$KEEP/mysql/." "$TARGET/var/lib/mysql/" 2>/dev/null || true
+fi
+if [ -f "$KEEP/pma/config.inc.php" ]; then
+  cp -a "$KEEP/pma/config.inc.php" "$TARGET/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
 fi
 rm -rf "$KEEP"
 
@@ -161,18 +180,26 @@ if [ ! -f "$TARGET/system/etc/wifi/mx140.bin" ]; then
   rmdir /tmp/sysmnt 2>/dev/null || true
 fi
 
-# 7. Extract, validate, and flash boot.img
+# 7. Extract, validate, flash, and read-back verify boot.img
 ui_print "Extracting and flashing boot.img to $BOOT_DEV..."
 rm -f /tmp/portix-boot.img
 unzip -p "$ZIPFILE" boot.img > /tmp/portix-boot.img || abort "Failed to extract boot.img!"
 MAGIC="$(dd if=/tmp/portix-boot.img bs=8 count=1 2>/dev/null || true)"
 [ "$MAGIC" = "ANDROID!" ] || abort "Invalid boot.img header ($MAGIC)!"
+SZ="$(wc -c < /tmp/portix-boot.img 2>/dev/null || echo 0)"
 dd if=/tmp/portix-boot.img of="$BOOT_DEV" bs=4096 conv=fsync || abort "Failed to flash boot.img!"
+if command -v sha256sum >/dev/null 2>&1 && [ "$SZ" -gt 0 ]; then
+  EXP="$(sha256sum /tmp/portix-boot.img | awk '{print $1}')"
+  CNT="$(( (SZ + 4095) / 4096 ))"
+  GOT="$(dd if="$BOOT_DEV" bs=4096 count="$CNT" 2>/dev/null | head -c "$SZ" | sha256sum | awk '{print $1}')"
+  [ "$EXP" = "$GOT" ] || abort "BOOT read-back SHA-256 mismatch! Do NOT reboot; restore stock-boot.img."
+  ui_print "BOOT read-back SHA-256 verified OK."
+fi
 rm -f /tmp/portix-boot.img
 
 sync
 ui_print "============================================"
-ui_print "  PortixOS installed successfully!          "
+ui_print "  PortixOS ${VERSION} installed OK!         "
 ui_print "  Reboot -> System.                         "
 ui_print "  Default SSH: root / portixos              "
 ui_print "  Rescue USB:  172.16.42.1:8443 / :22       "
@@ -180,17 +207,22 @@ ui_print "  Backup: /data/portixos-backup/stock-boot  "
 ui_print "============================================"
 exit 0
 EOF
+sed -i "s|\${VERSION}|${VERSION}|g" "$STAGE/META-INF/com/google/android/update-binary"
 chmod 0755 "$STAGE/META-INF/com/google/android/update-binary"
 
 cat > "$STAGE/README.txt" <<EOF
-PortixOS ${VERSION} — TWRP Flashable Package (Samsung SM-G570F / on5xelte)
-==========================================================================
+PortixOS ${VERSION} — Complete TWRP Flashable Package (Samsung SM-G570F / on5xelte)
+===================================================================================
+Includes full stack out of the box: Portix Panel, PortixOS HUD, Nginx, PHP 8.3
+(+ Composer & Laravel extensions), MariaDB, phpMyAdmin, Docker, fail2ban, crond,
+chronyd (NTP), iptables-legacy, cloudflared, and OpenRC boot/shutdown/powerd.
+
 1. Boot into TWRP recovery (Vol Up + Home + Power).
 2. Back up EFS, BOOT, and RECOVERY before flashing.
 3. Flash this ZIP via Install -> select zip -> Swipe to confirm.
    - Zero-wipe dual-boot install into /data/portixos/
    - Automatically backs up current BOOT to /data/portixos-backup/stock-boot.img
-   - Upgrades preserve panel.db, Wi-Fi, SSH keys, and /var/www
+   - Upgrades preserve panel.db, Wi-Fi, SSH keys, MariaDB data, and /var/www
 4. Reboot -> System. Complete Wi-Fi setup on screen or via USB RNDIS (172.16.42.1).
 5. Default SSH: root / portixos  (CHANGE IMMEDIATELY!)
 6. 1690 MHz OC stays disabled until you run: touch /etc/portix/.oc-enabled
@@ -199,10 +231,9 @@ Rollback: Flash /data/portixos-backup/stock-boot.img (or portix-os-boot-stock158
 to BOOT inside TWRP.
 EOF
 
-echo "[3/4] Creating ZIP archive (store pre-compressed blobs fast + valid zip)..."
+echo "[3/4] Creating ZIP archive..."
 (cd "$STAGE" && zip -r -0 "$REL_DIR/$ZIP_NAME" META-INF README.txt boot.img rootfs.tar.gz)
 
-# Also publish standalone stock & OC boot images for Odin/TWRP rollback
 [ -f "$OUT/portix-os-boot.img" ] && cp -f "$OUT/portix-os-boot.img" "$REL_DIR/portix-os-boot-stock1586.img"
 cp -f "$BOOT_SRC" "$REL_DIR/portix-os-boot-oc1690.img"
 

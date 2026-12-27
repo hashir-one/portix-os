@@ -31,7 +31,7 @@ Turn a spare or display-cracked **Samsung Galaxy J5 Prime (`SM-G570F`, Exynos 75
 - **Adaptive Power & Thermal Daemon (`portixos-powerd`):** 5-state hysteresis (`ECO` / `BALANCED` / `TURBO` / `THROTTLE` / `CRITICAL`) driven by real `/proc/stat` CPU% + battery/SoC sensors. Includes **safe `1690 MHz` Stage 1 CPU overclock** gated behind `/etc/portix/.oc-enabled` (boots safely at `1378`/`1586 MHz`!).
 - **Smart Battery Care (24/7 Safe):** Reversible charge-pause using Samsung `sec_battery` `batt_slate_mode` (never one-way `store_mode`) with `Smart Auto`, `Server (Cap)`, and `Pocket (100%)` modes configurable right from the touchscreen.
 - **Cold USB Touch Fix (`lpcharge` Bypass):** Kernel patch keeps `sec_touchscreen` (`event7`) and `sec_touchkey` (`event2`) active even when booting cold on USB (`androidboot.mode=charger`).
-- **Lifecycle & Networking:** Early-boot hardware init (`portixos-early`), graceful ordered shutdown (`portixos-shutdown`), 1 GiB LZ4/LZO `zram0`, `noop` eMMC scheduler, USB-Ethernet RNDIS rescue (`172.16.42.1/24` + DHCP), `PORTIX_INPUT` default-DROP firewall (preserves Docker chains), `fail2ban`, and `cron` nightly backups.
+- **Lifecycle & Networking:** Early-boot hardware init (`portixos-early`), auto-initialized MariaDB & random phpMyAdmin secret on first boot, `chronyd` NTP sync, graceful ordered shutdown (`portixos-shutdown`), 1 GiB LZ4/LZO `zram0`, `noop` eMMC scheduler, USB-Ethernet RNDIS rescue (`172.16.42.1/24` + DHCP), `PORTIX_INPUT` default-DROP firewall (`iptables-legacy`, preserves Docker chains), `fail2ban`, and `crond` nightly backups.
 
 ### Web Control Panel ([`panel`](https://github.com/hashir-one/portix-os/tree/panel) branch)
 - **Websites:** Zone-locked Cloudflare subdomain picker with live DNS conflict checking, presets (`Default PHP`, **`Laravel (/public)`**, `WordPress`, `Static / SPA`, `Reverse Proxy`, `Redirect 301/302`), raw Nginx config editor with mandatory `nginx -t` + auto-rollback, and per-site error log links.
@@ -106,7 +106,7 @@ bash scripts/06-pack-twrp-zip.sh
 ```
 
 Release outputs land in `out/release/`:
-- `portix-os-v1.0.0-on5xelte-twrp.zip` — All-in-one TWRP flashable package (sanitized: no personal MACs, Wi-Fi PSKs, DBs, or keys)
+- `portix-os-v1.0.1-on5xelte-twrp.zip` — Complete self-contained TWRP flashable package (PHP 8.3, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, iptables-legacy, zero personal MACs/keys/DBs)
 - `portix-os-boot-oc1690.img` — Boot image with `lpcharge` touch bypass + `1690 MHz` DVFS unlocked
 - `portix-os-boot-stock1586.img` — Stock `1586 MHz` fallback boot image
 - `SHA256SUMS.txt` — Verification checksums

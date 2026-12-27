@@ -11,7 +11,7 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 - Battery charged above **60%** and inspected (no swelling or physical damage).
 - Good **micro-USB data cable** and a Windows/Linux PC.
 - **Downloads:**
-  - Latest `portix-os-v1.0.0-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
+  - Latest `portix-os-v1.0.1-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
   - **TWRP** for `on5xelte` (`.tar` for Odin)
   - **Odin3** (Windows) or **Heimdall** (Linux/macOS)
   - **ADB / Fastboot** (`platform-tools`)
@@ -52,26 +52,26 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 ### Option A — TWRP On-Screen Install (Recommended)
 1. Verify `SHA256SUMS.txt` on your PC:
    ```powershell
-   Get-FileHash .\portix-os-v1.0.0-on5xelte-twrp.zip -Algorithm SHA256
+   Get-FileHash .\portix-os-v1.0.1-on5xelte-twrp.zip -Algorithm SHA256
    ```
 2. Copy the ZIP to the phone (or push via ADB in TWRP):
    ```bash
-   adb push portix-os-v1.0.0-on5xelte-twrp.zip /tmp/
+   adb push portix-os-v1.0.1-on5xelte-twrp.zip /tmp/
    ```
-3. In TWRP: **Install** → select `portix-os-v1.0.0-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
+3. In TWRP: **Install** → select `portix-os-v1.0.1-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
    - What the installer automatically does:
      1. Verifies device is `on5xelte` / `SM-G570F`.
-     2. Checks `/data` is mountable ext4 with `>= 600 MB` free *(if `/data` is encrypted and won't mount, run **Wipe → Format Data → yes** first, then reboot recovery)*.
+     2. Checks `/data` is mountable ext4 with `>= 1 GB` free *(if `/data` is encrypted and won't mount, run **Wipe → Format Data → yes** first, then reboot recovery)*.
      3. Backs up your existing `BOOT` (`/dev/mmcblk0p10`) to **`/data/portixos-backup/stock-boot.img`**.
-     4. Installs PortixOS cleanly into **`/data/portixos/`** (zero-wipe dual-boot; preserves `/data` files, and on upgrades preserves `panel.db`, Wi-Fi, SSH keys, and `/var/www`).
+     4. Installs the complete PortixOS stack (Nginx, PHP 8.3 + Composer, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, iptables-legacy, HUD, Panel) cleanly into **`/data/portixos/`** (zero-wipe dual-boot; on upgrades preserves `panel.db`, Wi-Fi, SSH keys, MariaDB data, and `/var/www`).
      5. Opportunistically copies your phone's own `/system/etc/wifi/` firmware if missing.
-     6. Validates the `ANDROID!` boot header and flashes `boot.img` to `/dev/mmcblk0p10`.
+     6. Validates the `ANDROID!` boot header, flashes `boot.img` to `/dev/mmcblk0p10`, and verifies read-back SHA-256.
 4. Tap **Reboot → System**.
 
 ### Option B — Headless ADB Install (If Your Display/Touch Is Broken)
 While connected in TWRP recovery:
 ```bash
-adb push portix-os-v1.0.0-on5xelte-twrp.zip /tmp/portixos.zip
+adb push portix-os-v1.0.1-on5xelte-twrp.zip /tmp/portixos.zip
 adb shell "twrp install /tmp/portixos.zip"
 adb reboot
 ```

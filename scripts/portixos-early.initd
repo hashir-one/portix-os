@@ -22,10 +22,24 @@ start() {
     stage 12 "Starting PortixOS hardware services..."
     [ -d /sys/kernel/debug ] && (mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true)
 
-    # Ensure PHP-FPM & Nginx runtime dirs exist BEFORE default runlevel services start!
-    mkdir -p /var/run/php /run/nginx /var/log/nginx
-    chown www-data:www-data /var/run/php 2>/dev/null || true
+    # Ensure runtime dirs exist BEFORE default runlevel services start!
+    mkdir -p /var/run/php /run/nginx /var/log/nginx /run/mysqld /var/lib/mysql /etc/portix/workers /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp
+    chown www-data:www-data /var/run/php /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
     chmod 0775 /var/run/php
+    chmod 0770 /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
+    chown mysql:mysql /run/mysqld /var/lib/mysql 2>/dev/null || true
+
+    # First-boot MariaDB system tables init (so public release tarballs never ship stale DB UUIDs)
+    if [ -x /etc/init.d/mariadb ] && [ ! -d /var/lib/mysql/mysql ]; then
+        stage 18 "Initializing MariaDB system tables..."
+        /etc/init.d/mariadb setup || true
+    fi
+
+    # First-boot random phpMyAdmin blowfish_secret (never hardcoded in public release)
+    if [ -f /etc/phpmyadmin/config.inc.php ] && grep -q "blowfish_secret'\] = '';" /etc/phpmyadmin/config.inc.php; then
+        _sec="$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n' | cut -c1-32)"
+        sed -i "s|\['blowfish_secret'\] = '';|['blowfish_secret'] = '${_sec}';|" /etc/phpmyadmin/config.inc.php
+    fi
 
     # Clear any stale shutdown lock from previous boot
     rm -rf /run/portixos-shutdown.lock /run/portixos-shutdown-stage
