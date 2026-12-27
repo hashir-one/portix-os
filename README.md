@@ -15,7 +15,7 @@
 
 | Branch | Platform | Status | Highlights |
 |---|---|---|---|
-| **[`mobile`](https://github.com/hashir-one/portix-os/tree/mobile)** | **Samsung Galaxy J5 Prime (`SM-G570F` / `on5xelte`, ARM64)** | **Active (`v1.0.1`)** | Headless Alpine Linux `aarch64`, `720×1280` touchscreen framebuffer HUD (`portixos-ui`), Smart Battery Care (`batt_slate_mode`), `lpcharge` touch bypass, opt-in `1690 MHz` OC, Nginx/PHP 8.3/MariaDB/Docker, TWRP flashable ZIP |
+| **[`mobile`](https://github.com/hashir-one/portix-os/tree/mobile)** | **Samsung Galaxy J5 Prime (`SM-G570F` / `on5xelte`, ARM64)** | **Active (`v1.0.2`)** | Headless Alpine Linux `aarch64`, `720×1280` touchscreen framebuffer HUD (`portixos-ui`), Smart Battery Care (`batt_slate_mode`), `lpcharge` touch bypass, opt-in `1690 MHz` OC, Nginx/PHP 8.3/MariaDB/Docker, TWRP flashable ZIP |
 | **[`panel`](https://github.com/hashir-one/portix-os/tree/panel)** | **Portix Web Control Panel (Go)** | **Active** | Obsidian Glass panel (Websites w/ Laravel/WP/SPA/Proxy/Redirect presets, DB SQL import/export, OpenRC Supervisor, Firewall, Cron, Backups, Logs, File Manager w/ Zip/Unzip, SSH Tunnel Manager) |
 | **`pc`** | **x86_64 PC / Mini-PC / Laptop** | Planned | Headless Alpine/Linux server OS ISO for desktop/mini-PC hosts |
 
@@ -23,7 +23,7 @@
 
 ## Quick Start — Mobile (`SM-G570F` / `on5xelte`)
 
-1. Download **`portix-os-v1.0.1-on5xelte-twrp.zip`** from **[Releases](https://github.com/hashir-one/portix-os/releases/tag/v1.0.1)**.
+1. Download **`portix-os-v1.0.2-on5xelte-twrp.zip`** from **[Releases](https://github.com/hashir-one/portix-os/releases/tag/v1.0.2)**.
 2. Follow the full step-by-step flashing guide in **[`mobile/INSTALL.md`](https://github.com/hashir-one/portix-os/blob/mobile/INSTALL.md)**.
 3. Inspect the OS source, HUD, scripts, and build pipeline on the **[`mobile` branch](https://github.com/hashir-one/portix-os/tree/mobile)**.
 
