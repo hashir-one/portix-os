@@ -1,0 +1,920 @@
+{{define "docker.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .deploy-card {
+            background: var(--glass-card);
+            backdrop-filter: blur(18px) saturate(140%);
+            -webkit-backdrop-filter: blur(18px) saturate(140%);
+            border: 1px solid var(--border-color);
+            box-shadow: var(--specular-top), var(--shadow-sm);
+            border-radius: var(--radius-lg);
+            padding: 20px 24px;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 16px;
+        }
+
+        .deploy-card .deploy-info h3 {
+            font-size: 1.05rem;
+            margin-bottom: 3px;
+        }
+
+        .deploy-card .deploy-info p {
+            color: var(--text-muted);
+            font-size: 0.85rem;
+        }
+
+        .container-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+            gap: 14px;
+        }
+
+        .container-card {
+            background: var(--glass-subcard);
+            border: 1px solid var(--border-color);
+            box-shadow: var(--specular-soft);
+            border-radius: var(--radius-md);
+            padding: 18px;
+            transition: transform var(--transition-fast);
+        }
+
+        .container-card:hover {
+            border-color: var(--border-active);
+            transform: translateY(-1px);
+        }
+
+        .container-card .cc-header {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            margin-bottom: 12px;
+        }
+
+        .container-card .cc-name {
+            font-weight: 600;
+            font-size: 1rem;
+            display: flex;
+            align-items: center;
+            gap: 8px;
+        }
+
+        .container-card .cc-image {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            margin-top: 2px;
+        }
+
+        .container-card .cc-meta {
+            display: flex;
+            gap: 12px;
+            margin-bottom: 12px;
+            flex-wrap: wrap;
+        }
+
+        .container-card .cc-meta-item {
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .container-card .cc-actions {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+        }
+
+        .deploy-log {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 12px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            max-height: 300px;
+            overflow-y: auto;
+            display: none;
+            margin-top: 12px;
+            line-height: 1.7;
+            white-space: pre-wrap;
+            word-break: break-all;
+        }
+
+        .deploy-log.active {
+            display: block;
+        }
+
+        .log-viewer {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 16px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            max-height: 400px;
+            overflow-y: auto;
+            white-space: pre-wrap;
+            word-break: break-all;
+            line-height: 1.6;
+        }
+
+        .env-row {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 8px;
+            align-items: center;
+        }
+
+        .env-row input {
+            flex: 1;
+        }
+
+        .env-row button {
+            flex-shrink: 0;
+        }
+
+        .status-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            display: inline-block;
+            flex-shrink: 0;
+        }
+
+        .status-dot.running {
+            background: var(--accent-green);
+        }
+
+        .status-dot.exited,
+        .status-dot.stopped,
+        .status-dot.failed {
+            background: var(--accent-red);
+        }
+
+        .status-dot.created,
+        .status-dot.paused,
+        .status-dot.deploying {
+            background: var(--accent-amber);
+        }
+
+        .deploy-stepper {
+            display: none;
+            grid-template-columns: repeat(4, 1fr);
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+
+        .deploy-stepper.active {
+            display: grid;
+        }
+
+        .step-pill {
+            padding: 8px 10px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-color);
+            background: var(--glass-subcard);
+            font-size: 0.76rem;
+            color: var(--text-muted);
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .step-pill.active {
+            border-color: var(--border-active);
+            color: #e0f2fe;
+            background: var(--accent-glow);
+        }
+
+        .step-pill.done {
+            border-color: rgba(16, 185, 129, 0.45);
+            color: #a7f3d0;
+            background: rgba(16, 185, 129, 0.1);
+        }
+
+        .step-pill.warn {
+            border-color: rgba(245, 158, 11, 0.55);
+            color: #fde68a;
+            background: rgba(245, 158, 11, 0.12);
+        }
+
+        .step-pill.failed {
+            border-color: rgba(239, 68, 68, 0.55);
+            color: #fecaca;
+            background: rgba(239, 68, 68, 0.12);
+        }
+
+        .deploy-status-bar {
+            display: none;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 0.82rem;
+            color: var(--text-secondary);
+            margin-bottom: 8px;
+            gap: 8px;
+        }
+
+        .deploy-status-bar.active {
+            display: flex;
+        }
+
+        .deploy-summary {
+            display: none;
+            margin-top: 12px;
+            padding: 14px;
+            border-radius: 10px;
+            border: 1px solid rgba(16, 185, 129, 0.4);
+            background: rgba(16, 185, 129, 0.08);
+            font-size: 0.84rem;
+            line-height: 1.6;
+        }
+
+        .deploy-summary.active {
+            display: block;
+        }
+
+        .deploy-summary.warn {
+            border-color: rgba(245, 158, 11, 0.45);
+            background: rgba(245, 158, 11, 0.08);
+        }
+
+        .active-deploy-banner {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 12px;
+            flex-wrap: wrap;
+            padding: 12px 16px;
+            margin-bottom: 18px;
+            border-radius: var(--radius-lg);
+            border: 1px solid var(--border-active);
+            background: var(--accent-glow);
+            backdrop-filter: blur(16px);
+            -webkit-backdrop-filter: blur(16px);
+            font-size: 0.86rem;
+        }
+
+        .active-deploy-banner.active {
+            display: flex;
+        }
+
+        .cc-domain-link {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 0.78rem;
+            color: #38bdf8;
+            text-decoration: none;
+            margin-bottom: 10px;
+            word-break: break-all;
+        }
+
+        .cc-domain-link:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header">
+                <h1>Docker</h1>
+                <p>Deploy and manage containerized applications</p>
+            </div>
+
+            <div class="page-body">
+                {{if .IsAndroid}}
+                <!-- Android Docker Engine (Embedded QEMU + Alpine VM / Remote Host) -->
+                <div class="card" style="margin-bottom:20px;" id="androidVmCard">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div style="display:flex; align-items:center; gap:10px;">
+                            <h3 style="margin:0;"><i data-lucide="cpu"
+                                    style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                                Android Docker Engine</h3>
+                            <span class="badge" id="vmStateBadge">Checking...</span>
+                        </div>
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <button class="btn btn-primary btn-sm" id="vmStartBtn" onclick="startDockerVM()"><i data-lucide="play" style="width:14px;height:14px;"></i> Start VM</button>
+                            <button class="btn btn-ghost btn-sm" id="vmStopBtn" onclick="stopDockerVM()"><i data-lucide="square" style="width:14px;height:14px;"></i> Stop VM</button>
+                            <button class="btn btn-ghost btn-sm" onclick="toggleVmLogs()"><i data-lucide="scroll-text" style="width:14px;height:14px;"></i> Boot Log</button>
+                            <button class="btn btn-ghost btn-sm" onclick="toggleVmSettings()"><i data-lucide="settings" style="width:14px;height:14px;"></i> Engine Settings</button>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="vmSummary" style="font-size:0.86rem; color:var(--text-secondary); line-height:1.6;">
+                            Checking built-in QEMU + Alpine VM status...
+                        </div>
+                        <div id="vmBundleBox" style="display:none; margin-top:14px; padding:14px; border:1px solid var(--border-active); border-radius:var(--radius-md); background:var(--glass-subcard);">
+                            <div style="font-size:0.85rem; margin-bottom:8px; color:#38bdf8; font-weight:600;">Alpine Docker VM Bundle Required</div>
+                            <p style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:10px;">
+                                Download the ~80–110 MB Alpine ARM64 bundle (with SHA-256 verification) or push files to <code id="vmDirPath"></code>.
+                            </p>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <input type="text" class="form-control" id="vmManifestUrl" placeholder="https://.../docker-vm/manifest.json" style="flex:1; min-width:220px;">
+                                <button class="btn btn-primary btn-sm" id="vmDownloadBtn" onclick="downloadVmBundle()">Download Bundle</button>
+                            </div>
+                        </div>
+                        <div id="vmSettingsBox" style="display:none; margin-top:14px; padding:14px; border:1px solid var(--border-color); border-radius:8px;">
+                            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap:12px;">
+                                <div class="form-group" style="margin:0;">
+                                    <label>Docker Mode</label>
+                                    <select class="form-control" id="cfgDockerMode">
+                                        <option value="vm">Built-in QEMU Alpine VM</option>
+                                        <option value="remote">Remote Docker Host</option>
+                                        <option value="auto">Auto (Remote if set, else VM)</option>
+                                        <option value="disabled">Disabled</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="margin:0;">
+                                    <label>Remote Host (optional)</label>
+                                    <input type="text" class="form-control" id="cfgDockerHost" placeholder="tcp://192.168.1.50:2375">
+                                </div>
+                                <div class="form-group" style="margin:0;">
+                                    <label>VM RAM (MB)</label>
+                                    <select class="form-control" id="cfgVmRam">
+                                        <option value="768">768 MB (lightest)</option>
+                                        <option value="1024">1024 MB (recommended)</option>
+                                        <option value="1536">1536 MB (more headroom)</option>
+                                    </select>
+                                </div>
+                                <div class="form-group" style="margin:0;">
+                                    <label>VM vCPUs</label>
+                                    <select class="form-control" id="cfgVmCpus">
+                                        <option value="1">1 vCPU (coolest)</option>
+                                        <option value="2">2 vCPUs (balanced / 2×A76)</option>
+                                        <option value="3">3 vCPUs</option>
+                                        <option value="4">4 vCPUs (faster builds, warmer)</option>
+                                        <option value="6">6 vCPUs (max — keeps 2 for Android)</option>
+                                    </select>
+                                </div>
+                            </div>
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-top:12px;">
+                                <label style="display:flex; align-items:center; gap:8px; font-size:0.84rem; color:var(--text-secondary); cursor:pointer;">
+                                    <input type="checkbox" id="cfgVmAutoStart"> Auto-start VM when Portix Server starts
+                                </label>
+                                <button class="btn btn-primary btn-sm" onclick="saveDockerConfig()">Save Engine Settings</button>
+                            </div>
+                        </div>
+                        <pre class="log-viewer" id="vmLogViewer" style="display:none; margin-top:14px; max-height:240px;"></pre>
+                        <div style="margin-top:10px; font-size:0.78rem; color:var(--text-muted);">
+                            Note: Kirin 810 has 2×A76 big cores (2.28 GHz) + 6×A55 efficiency cores (1.88 GHz), no KVM (TCG software emulation). Stop &amp; Start VM to apply RAM/vCPU changes. Prefer lightweight <code>linux/arm64</code> images. Thermal Guard pauses the VM automatically at 45°C.
+                        </div>
+                    </div>
+                </div>
+                {{end}}
+
+                <!-- Deploy Card -->
+                <div class="deploy-card">
+                    <div class="deploy-info">
+                        <h3><i data-lucide="rocket"
+                                style="width:20px;height:20px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Deploy a Service</h3>
+                        <p>Deploy from a Git repository or Docker image with auto-tunneling to your domain</p>
+                    </div>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                        <a class="btn btn-primary" href="/docker/deploy?source=git"><i data-lucide="git-branch"
+                                style="width:14px;height:14px;"></i> New Service (Git / .env)</a>
+                        <a class="btn btn-ghost" href="/docker/deploy?source=image"><i data-lucide="container"
+                                style="width:14px;height:14px;"></i> From Image</a>
+                    </div>
+                </div>
+
+                <!-- Active Deploy Banner (persists across refresh) -->
+                <div class="active-deploy-banner" id="activeDeployBanner">
+                    <div id="activeDeployText">Deploying...</div>
+                    <a class="btn btn-primary btn-sm" id="activeDeployLink" href="/docker">View Live Progress</a>
+                </div>
+
+                <!-- Running Services -->
+                <div class="card" style="margin-bottom:24px;">
+                    <div class="card-header">
+                        <h3><i data-lucide="layers"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Services</h3>
+                        <button class="btn btn-ghost btn-sm" onclick="loadContainers()"><i data-lucide="refresh-cw"
+                                style="width:14px;height:14px;"></i> Refresh</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="container-grid" id="containerGrid">
+                            <div class="empty-state" style="grid-column: 1 / -1;">
+                                <div class="spinner" style="margin:0 auto;"></div>
+                                <p style="margin-top:8px;">Loading containers...</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Images -->
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="box"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Images</h3>
+                        <button class="btn btn-ghost btn-sm" onclick="showPullModal()"><i data-lucide="download"
+                                style="width:14px;height:14px;"></i> Pull Image</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="table-container">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Image</th>
+                                        <th>ID</th>
+                                        <th>Size</th>
+                                        <th>Created</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="imagesBody">
+                                    <tr>
+                                        <td colspan="4">
+                                            <div class="empty-state">
+                                                <p>Loading...</p>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Container Logs Modal -->
+    <div class="modal-overlay" id="logsModal">
+        <div class="modal" style="width:700px; max-width:95vw;">
+            <div class="modal-header">
+                <h3 id="logsTitle"><i data-lucide="scroll-text"
+                        style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                    Container Logs</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('logsModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="log-viewer" id="logContent">Loading logs...</div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('logsModal')">Close</button>
+                <button class="btn btn-ghost btn-sm" id="refreshLogsBtn" onclick="refreshLogs()"><i
+                        data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Refresh</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Pull Image Modal -->
+    <div class="modal-overlay" id="pullModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3>Pull Image</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('pullModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label>Image Name</label>
+                    <input type="text" class="form-control" id="pullImageName" placeholder="nginx:latest">
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('pullModal')">Cancel</button>
+                <button class="btn btn-primary" id="pullBtn" onclick="pullImage()">Pull</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        let currentLogsId = '';
+        let vmPollTimer = null;
+        let lastVmState = '';
+        const isAndroidPage = {{if .IsAndroid}}true{{else}}false{{end}};
+
+        function escHtml(s) {
+            return String(s ?? '').replace(/[&<>"']/g, ch => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[ch]));
+        }
+
+        function setDeployButtonsEnabled(enabled) {
+            document.querySelectorAll('.deploy-card button').forEach(b => {
+                b.disabled = !enabled;
+                b.style.opacity = enabled ? '1' : '0.5';
+            });
+            const pullBtn = document.querySelector('button[onclick="showPullModal()"]');
+            if (pullBtn) {
+                pullBtn.disabled = !enabled;
+                pullBtn.style.opacity = enabled ? '1' : '0.5';
+            }
+        }
+
+        async function loadVMStatus() {
+            if (!isAndroidPage) return;
+            const res = await API.get('/docker/vm/status');
+            if (!res.success || !res.data) return;
+            const d = res.data;
+            const vm = d.vm || {};
+            const state = vm.state || 'stopped';
+            const badge = document.getElementById('vmStateBadge');
+            const summary = document.getElementById('vmSummary');
+            const bundleBox = document.getElementById('vmBundleBox');
+            const dirEl = document.getElementById('vmDirPath');
+            const startBtn = document.getElementById('vmStartBtn');
+            const stopBtn = document.getElementById('vmStopBtn');
+            const logEl = document.getElementById('vmLogViewer');
+
+            const isRemote = d.docker_mode === 'remote' || (d.docker_mode === 'auto' && d.docker_host);
+            const stateLabels = {
+                missing_assets: ['Bundle Missing', 'badge-warning'],
+                stopped: ['VM Stopped', ''],
+                starting: ['VM Starting...', 'badge-info'],
+                ready: ['VM Ready', 'badge-success'],
+                stopping: ['VM Stopping...', 'badge-warning'],
+                paused_thermal: ['Thermal Paused', 'badge-danger'],
+                error: ['VM Error', 'badge-danger'],
+            };
+            if (isRemote) {
+                badge.textContent = 'Remote Host';
+                badge.className = 'badge badge-success';
+                badge.style.background = '';
+                summary.innerHTML = 'Connected mode: <code>' + escHtml(d.effective_host) + '</code>';
+            } else {
+                const pair = stateLabels[state] || [state, ''];
+                badge.textContent = pair[0];
+                badge.className = 'badge' + (pair[1] ? ' ' + pair[1] : '');
+                badge.style.background = '';
+                const bundleMB = vm.bundle_bytes ? (vm.bundle_bytes / (1024 * 1024)).toFixed(1) + ' MB' : '0 MB';
+                const extra = vm.downloading ? (' • ' + escHtml(vm.download_status || 'Downloading...'))
+                    : (vm.last_error ? (' • <span style="color:#f87171;">' + escHtml(vm.last_error) + '</span>') : '');
+                const up = vm.uptime_sec ? (' • Up ' + vm.uptime_sec + 's') : '';
+                summary.innerHTML = 'Endpoint: <code>' + escHtml(d.effective_host || 'disabled') + '</code>' +
+                    ' • QEMU: ' + (vm.qemu_present ? 'bundled' : '<span style="color:#f87171;">missing</span>') +
+                    ' • Bundle: ' + bundleMB +
+                    ' • ' + escHtml(vm.ram_mb || 1024) + ' MB / ' + escHtml(vm.cpus || 2) + ' vCPUs' + up + extra;
+            }
+
+            if (dirEl) dirEl.textContent = vm.vm_dir || '';
+            if (bundleBox) bundleBox.style.display = (!isRemote && !vm.bundle_present) ? 'block' : 'none';
+            if (startBtn) startBtn.disabled = isRemote || !vm.qemu_present || !vm.bundle_present || state === 'starting' || state === 'ready' || vm.thermal_paused;
+            if (stopBtn) stopBtn.disabled = isRemote || (state !== 'starting' && state !== 'ready');
+            if (logEl && vm.log_tail) {
+                logEl.textContent = vm.log_tail;
+                if (logEl.style.display !== 'none') logEl.scrollTop = logEl.scrollHeight;
+            }
+
+            // Populate settings form once when hidden so we don't clobber edits
+            const settingsBox = document.getElementById('vmSettingsBox');
+            if (settingsBox && settingsBox.style.display === 'none') {
+                document.getElementById('cfgDockerMode').value = d.docker_mode || 'auto';
+                document.getElementById('cfgDockerHost').value = d.docker_host || '';
+                document.getElementById('cfgVmRam').value = String(vm.ram_mb || 1024);
+                document.getElementById('cfgVmCpus').value = String(vm.cpus || 2);
+                document.getElementById('cfgVmAutoStart').checked = !!vm.autostart;
+            }
+
+            if (lastVmState !== state && (state === 'ready' || state === 'stopped' || state === 'error')) {
+                loadContainers();
+                loadImages();
+            }
+            lastVmState = state;
+
+            if (state === 'starting' || state === 'stopping' || vm.downloading) {
+                if (!vmPollTimer) vmPollTimer = setTimeout(() => { vmPollTimer = null; loadVMStatus(); }, 3000);
+            } else if (vmPollTimer) {
+                clearTimeout(vmPollTimer);
+                vmPollTimer = null;
+            }
+        }
+
+        async function startDockerVM() {
+            const btn = document.getElementById('vmStartBtn');
+            if (btn) btn.disabled = true;
+            const res = await API.post('/docker/vm/start', {});
+            if (res.success) {
+                showToast('Docker VM booting (30–90s)...', 'success');
+            } else {
+                showToast(res.error || 'Failed to start VM', 'error');
+            }
+            loadVMStatus();
+        }
+
+        async function stopDockerVM() {
+            const btn = document.getElementById('vmStopBtn');
+            if (btn) btn.disabled = true;
+            const res = await API.post('/docker/vm/stop', {});
+            if (res.success) showToast('Docker VM stopping cleanly...', 'success');
+            else showToast(res.error || 'Failed to stop VM', 'error');
+            loadVMStatus();
+        }
+
+        function toggleVmLogs() {
+            const el = document.getElementById('vmLogViewer');
+            el.style.display = el.style.display === 'none' ? 'block' : 'none';
+            if (el.style.display !== 'none') loadVMStatus();
+        }
+
+        function toggleVmSettings() {
+            const el = document.getElementById('vmSettingsBox');
+            el.style.display = el.style.display === 'none' ? 'block' : 'none';
+        }
+
+        async function saveDockerConfig() {
+            const res = await API.put('/docker/config', {
+                docker_mode: document.getElementById('cfgDockerMode').value,
+                docker_host: document.getElementById('cfgDockerHost').value.trim(),
+                docker_vm_ram_mb: parseInt(document.getElementById('cfgVmRam').value, 10),
+                docker_vm_cpus: parseInt(document.getElementById('cfgVmCpus').value, 10),
+                docker_vm_autostart: document.getElementById('cfgVmAutoStart').checked,
+            });
+            if (res.success) {
+                showToast('Docker settings saved — Stop & Start VM to apply RAM/vCPU changes', 'success');
+                document.getElementById('vmSettingsBox').style.display = 'none';
+                loadVMStatus();
+                loadContainers();
+                loadImages();
+            } else {
+                showToast(res.error || 'Save failed', 'error');
+            }
+        }
+
+        async function downloadVmBundle() {
+            const url = document.getElementById('vmManifestUrl').value.trim();
+            if (!url) { showToast('Enter manifest.json URL', 'error'); return; }
+            const res = await API.post('/docker/vm/bundle', { manifest_url: url });
+            if (res.success) showToast('Downloading Alpine VM bundle...', 'success');
+            else showToast(res.error || 'Download failed', 'error');
+            loadVMStatus();
+        }
+
+        // Load live containers AND managed deploy_apps (so failed/deploying apps like aurora never vanish)
+        async function loadContainers() {
+            const [data, appsRes] = await Promise.all([
+                API.get('/docker/containers?all=true'),
+                API.get('/docker/apps').catch(() => ({ success: false, data: [] }))
+            ]);
+            const grid = document.getElementById('containerGrid');
+            const managedApps = (appsRes && appsRes.success && Array.isArray(appsRes.data)) ? appsRes.data : [];
+            const liveContainers = (data && data.success && Array.isArray(data.data)) ? data.data : [];
+            const liveNames = new Set(liveContainers.map(c => c.name));
+            const orphanApps = managedApps.filter(a => a && a.name && !liveNames.has(a.name));
+
+            const renderOrphanCard = a => {
+                const st = a.status || 'stopped';
+                const stateSafe = escHtml(st);
+                const badgeCls = st === 'running' ? 'badge-success' : (st === 'deploying' ? 'badge-warning' : 'badge-danger');
+                const nameSafe = escHtml(a.name);
+                const srcSafe = escHtml(a.source_type === 'git' ? ((a.repo_url || 'git') + (a.branch ? ' @ ' + a.branch : '')) : (a.image_tag || 'image'));
+                const portsStr = a.host_port ? `${escHtml(a.host_port)}:${escHtml(a.internal_port || a.host_port)}` : 'No ports';
+                const domSafe = a.tunnel_domain ? escHtml(a.tunnel_domain) : '';
+                const domHtml = domSafe
+                    ? `<a class="cc-domain-link" href="https://${domSafe}" target="_blank" rel="noopener noreferrer"><i data-lucide="globe" style="width:13px;height:13px;"></i> https://${domSafe}</a>`
+                    : '';
+                const note = st === 'failed'
+                    ? 'Last deploy failed — open Manage to inspect build logs and retry.'
+                    : (st === 'deploying' ? 'Deployment in progress — open Manage for live logs.' : 'No active container yet.');
+
+                return `<div class="container-card">
+                    <div class="cc-header">
+                        <div style="min-width:0;">
+                            <div class="cc-name"><span class="status-dot ${stateSafe}"></span> ${nameSafe}</div>
+                            <div class="cc-image" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${srcSafe}</div>
+                        </div>
+                        <span class="badge ${badgeCls}">${stateSafe}</span>
+                    </div>
+                    ${domHtml}
+                    <div class="cc-meta">
+                        <span class="cc-meta-item"><i data-lucide="network" style="width:12px;height:12px;"></i> ${portsStr}</span>
+                        <span class="cc-meta-item"><i data-lucide="key-round" style="width:12px;height:12px;"></i> ${(a.env_vars || []).length} env vars</span>
+                    </div>
+                    <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:12px;">${note}</div>
+                    <div class="cc-actions">
+                        <a class="btn btn-primary btn-sm" href="/docker/apps/${encodeURIComponent(a.name)}"><i data-lucide="scroll-text" style="width:14px;height:14px;"></i> Manage / View Log</a>
+                    </div>
+                </div>`;
+            };
+
+            const renderContainerCard = c => {
+                const stateClass = escHtml(c.state || 'exited');
+                const idSafe = escHtml(c.id);
+                const nameSafe = escHtml(c.name || c.id);
+                const imageSafe = escHtml(c.image);
+                const portsStr = escHtml((c.ports || []).filter(p => p.public_port > 0).map(p => `${p.public_port}:${p.private_port}`).join(', ') || 'No ports');
+                const created = escHtml(new Date(c.created * 1000).toLocaleDateString());
+                const domainSafe = c.tunnel_domain ? escHtml(c.tunnel_domain) : '';
+                const domainHtml = domainSafe
+                    ? `<a class="cc-domain-link" href="https://${domainSafe}" target="_blank" rel="noopener noreferrer"><i data-lucide="globe" style="width:13px;height:13px;"></i> https://${domainSafe}</a>`
+                    : '';
+
+                return `<div class="container-card">
+                    <div class="cc-header">
+                        <div style="min-width:0;">
+                            <div class="cc-name"><span class="status-dot ${stateClass}"></span> ${nameSafe}</div>
+                            <div class="cc-image" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${imageSafe}</div>
+                        </div>
+                        <span class="badge ${c.state === 'running' ? 'badge-success' : 'badge-danger'}">${stateClass}</span>
+                    </div>
+                    ${domainHtml}
+                    <div class="cc-meta">
+                        <span class="cc-meta-item"><i data-lucide="hash" style="width:12px;height:12px;"></i> ${idSafe}</span>
+                        <span class="cc-meta-item"><i data-lucide="network" style="width:12px;height:12px;"></i> ${portsStr}</span>
+                        <span class="cc-meta-item"><i data-lucide="calendar" style="width:12px;height:12px;"></i> ${created}</span>
+                    </div>
+                    <div class="cc-actions">
+                        <a class="btn btn-ghost btn-sm" href="/docker/apps/${encodeURIComponent(c.name || c.id)}"><i data-lucide="sliders" style="width:14px;height:14px;"></i> Manage</a>
+                        ${domainSafe ? `<a class="btn btn-primary btn-sm" href="https://${domainSafe}" target="_blank" rel="noopener noreferrer"><i data-lucide="external-link" style="width:14px;height:14px;"></i> Open</a>` : ''}
+                        ${c.state === 'running'
+                        ? `<button type="button" class="btn btn-ghost btn-sm ct-act-btn" data-id="${idSafe}" data-act="stop"><i data-lucide="square" style="width:14px;height:14px;" aria-hidden="true"></i> Stop</button>
+                               <button type="button" class="btn btn-ghost btn-sm ct-act-btn" data-id="${idSafe}" data-act="restart"><i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Restart</button>`
+                        : `<button type="button" class="btn btn-ghost btn-sm ct-act-btn" data-id="${idSafe}" data-act="start"><i data-lucide="play" style="width:14px;height:14px;" aria-hidden="true"></i> Start</button>`
+                    }
+                        <button type="button" class="btn btn-ghost btn-sm ct-log-btn" data-id="${idSafe}" data-name="${nameSafe}"><i data-lucide="scroll-text" style="width:14px;height:14px;" aria-hidden="true"></i> Logs</button>
+                        <button type="button" class="btn btn-ghost btn-sm ct-act-btn" data-id="${idSafe}" data-act="remove" aria-label="Remove container ${nameSafe}" style="color:var(--accent-red);"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                    </div>
+                </div>`;
+            };
+
+            if (!data.success) {
+                const notice = '<div class="empty-state" style="grid-column:1/-1;padding:20px;"><p>' + escHtml(data.error || 'Docker is not available. Make sure Docker is running.') + '</p></div>';
+                grid.innerHTML = notice + orphanApps.map(renderOrphanCard).join('');
+                lucide.createIcons();
+                return;
+            }
+
+            if (data.available === false) {
+                const notice = '<div class="empty-state" style="grid-column:1/-1;text-align:left;padding:20px;">' +
+                    '<h4 style="margin-bottom:6px;color:var(--accent-primary);">Docker Engine Not Ready</h4>' +
+                    '<p style="margin-bottom:12px;">' + escHtml(data.reason || 'Start the built-in Docker VM or configure a remote host above.') + '</p>' +
+                    '<a href="/sites" class="btn btn-ghost btn-sm">Open Websites (Instant Static / SPA)</a></div>';
+                setDeployButtonsEnabled(false);
+                grid.innerHTML = notice + orphanApps.map(renderOrphanCard).join('');
+                lucide.createIcons();
+                return;
+            }
+
+            setDeployButtonsEnabled(true);
+
+            const cards = [
+                ...liveContainers.map(renderContainerCard),
+                ...orphanApps.map(renderOrphanCard)
+            ];
+            if (cards.length === 0) {
+                grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;"><p>No containers yet. Deploy a service to get started!</p></div>';
+                return;
+            }
+            grid.innerHTML = cards.join('');
+            lucide.createIcons();
+        }
+
+        // Delegated click handlers for container cards (XSS-safe)
+        document.addEventListener('click', (e) => {
+            const actBtn = e.target.closest('.ct-act-btn');
+            if (actBtn) { containerAction(actBtn.dataset.id, actBtn.dataset.act); return; }
+            const logBtn = e.target.closest('.ct-log-btn');
+            if (logBtn) viewLogs(logBtn.dataset.id, logBtn.dataset.name);
+        });
+
+        // Container action
+        async function containerAction(id, action) {
+            if (action === 'remove' && !confirm('Remove this container? This cannot be undone.')) return;
+
+            const data = await API.post(`/docker/containers/${id}/${action}`, {});
+            if (data.success) {
+                showToast(`Container ${action} successful`, 'success');
+                setTimeout(loadContainers, 1000);
+            } else {
+                showToast(data.error || `${action} failed`, 'error');
+            }
+        }
+
+        // View logs
+        async function viewLogs(id, name) {
+            currentLogsId = id;
+            document.getElementById('logsTitle').innerHTML = `<i data-lucide="scroll-text" style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i> ${escHtml(name)}`;
+            document.getElementById('logContent').textContent = 'Loading...';
+            document.getElementById('logsModal').classList.add('active');
+            lucide.createIcons();
+
+            const data = await API.get(`/docker/containers/${id}/logs?tail=200`);
+            if (data.success) {
+                document.getElementById('logContent').textContent = data.data.logs || '(no logs)';
+                document.getElementById('logContent').scrollTop = document.getElementById('logContent').scrollHeight;
+            } else {
+                document.getElementById('logContent').textContent = 'Error: ' + (data.error || 'Failed to load logs');
+            }
+        }
+
+        async function refreshLogs() {
+            if (!currentLogsId) return;
+            const data = await API.get(`/docker/containers/${currentLogsId}/logs?tail=200`);
+            if (data.success) {
+                document.getElementById('logContent').textContent = data.data.logs || '(no logs)';
+                document.getElementById('logContent').scrollTop = document.getElementById('logContent').scrollHeight;
+            }
+        }
+
+        // Load images
+        async function loadImages() {
+            const data = await API.get('/docker/images');
+            const body = document.getElementById('imagesBody');
+
+            if (!data.success || !data.data || data.data.length === 0) {
+                body.innerHTML = '<tr><td colspan="4"><div class="empty-state"><p>No local images</p></div></td></tr>';
+                return;
+            }
+
+            body.innerHTML = data.data.map(img => {
+                const tags = escHtml((img.tags || []).filter(t => t !== '<none>:<none>').join(', ') || '<none>');
+                const size = escHtml(formatBytes(img.size));
+                const created = escHtml(new Date(img.created * 1000).toLocaleDateString());
+                return `<tr>
+                    <td><strong style="font-family:'JetBrains Mono',monospace; font-size:0.85rem;">${tags}</strong></td>
+                    <td style="font-family:'JetBrains Mono',monospace; font-size:0.8rem; color:var(--text-muted);">${escHtml(img.id)}</td>
+                    <td style="color:var(--text-muted);">${size}</td>
+                    <td style="color:var(--text-muted); font-size:0.85rem;">${created}</td>
+                </tr>`;
+            }).join('');
+        }
+
+        // Active deploy banner (links directly to the service's live deploy page)
+        function fmtElapsed(sec) {
+            const s = Math.max(0, parseInt(sec || 0, 10));
+            return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+        }
+
+        async function checkActiveDeploys() {
+            const res = await API.get('/docker/deploys');
+            const banner = document.getElementById('activeDeployBanner');
+            const text = document.getElementById('activeDeployText');
+            const link = document.getElementById('activeDeployLink');
+            if (!res.success || !Array.isArray(res.data)) return;
+            const running = res.data.find(d => !d.complete);
+            if (running && banner && text && link) {
+                banner.classList.add('active');
+                text.textContent = `Deploying ${running.name || 'app'} — ${running.step || running.status} (${fmtElapsed(running.elapsed_sec)})`;
+                link.href = '/docker/apps/' + encodeURIComponent(running.name || '');
+                setTimeout(checkActiveDeploys, 4000);
+            } else if (banner) {
+                banner.classList.remove('active');
+            }
+        }
+
+        // Pull image
+        async function pullImage() {
+            const name = document.getElementById('pullImageName').value.trim();
+            if (!name) return;
+
+            const btn = document.getElementById('pullBtn');
+            btn.disabled = true;
+            btn.textContent = 'Pulling...';
+
+            const data = await API.post('/docker/images/pull', { image: name });
+            if (data.success) {
+                showToast('Image pulled: ' + name, 'success');
+                closeModal('pullModal');
+                loadImages();
+            } else {
+                showToast(data.error || 'Pull failed', 'error');
+            }
+
+            btn.disabled = false;
+            btn.textContent = 'Pull';
+        }
+
+        function showPullModal() {
+            document.getElementById('pullImageName').value = '';
+            document.getElementById('pullModal').classList.add('active');
+        }
+
+        // Init
+        if (isAndroidPage) loadVMStatus();
+        loadContainers();
+        loadImages();
+        checkActiveDeploys();
+        lucide.createIcons();
+    </script>
+</body>
+
+</html>
+{{end}}

@@ -1,0 +1,472 @@
+{{define "sites.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .creation-log {
+            background: var(--bg-canvas);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-sm);
+            padding: 12px;
+            font-family: var(--font-mono);
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            max-height: 220px;
+            overflow-y: auto;
+            display: none;
+            margin-top: 12px;
+            line-height: 1.6;
+        }
+
+        .creation-log.active {
+            display: block;
+        }
+
+        .creation-log .log-step {
+            margin-bottom: 2px;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+
+        .creation-log .step-icon {
+            width: 16px;
+            text-align: center;
+            flex-shrink: 0;
+        }
+
+        .creation-log .success {
+            color: var(--accent-green);
+        }
+
+        .creation-log .error {
+            color: var(--accent-red);
+        }
+
+        .creation-log .warning {
+            color: #f59e0b;
+        }
+
+        .creation-log .pending {
+            color: var(--text-muted);
+        }
+
+        .log-spinner {
+            width: 14px;
+            height: 14px;
+            border: 2px solid var(--border-color);
+            border-top-color: var(--accent-primary);
+            border-radius: 50%;
+            animation: spin 0.6s linear infinite;
+            display: inline-block;
+        }
+
+        @keyframes spin {
+            to {
+                transform: rotate(360deg);
+            }
+        }
+
+        .site-result {
+            background: var(--glass-subcard);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-md);
+            padding: 14px;
+            margin-top: 12px;
+            display: none;
+        }
+
+        .site-result.active {
+            display: block;
+        }
+
+        .site-result .result-row {
+            display: flex;
+            justify-content: space-between;
+            padding: 4px 0;
+            font-size: 0.85rem;
+        }
+
+        .site-result .result-label {
+            color: var(--text-muted);
+        }
+
+        .site-result .result-value {
+            font-family: 'JetBrains Mono', monospace;
+            color: var(--text-primary);
+        }
+    </style>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header">
+                <h1>Websites</h1>
+                <p>Manage static &amp; SPA websites with built-in Go HTTP servers and auto-tunneling</p>
+            </div>
+
+            <div class="page-body">
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="globe"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Sites</h3>
+                        <button class="btn btn-primary btn-sm" onclick="showCreateSiteModal()">+ Create Site</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="table-container">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Name</th>
+                                        <th>Domain</th>
+                                        <th>PHP</th>
+                                        <th>Port</th>
+                                        <th>Status</th>
+                                        <th>Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="sitesBody">
+                                    <tr>
+                                        <td colspan="6">
+                                            <div class="empty-state">
+                                                <div class="spinner" style="margin:0 auto;"></div>
+                                                <p style="margin-top:8px;">Loading...</p>
+                                            </div>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+
+                {{if not .IsAndroid}}
+                <!-- PHP Versions -->
+                <div class="card" style="margin-top:16px;">
+                    <div class="card-header">
+                        <h3><i data-lucide="boxes"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            PHP Versions</h3>
+                    </div>
+                    <div class="card-body">
+                        <div id="phpVersions" style="display:flex; gap:12px; flex-wrap:wrap;">Loading...</div>
+                    </div>
+                </div>
+                {{else}}
+                <div class="card" style="margin-top:16px;">
+                    <div class="card-body" style="font-size:0.85rem; color:var(--text-secondary);">
+                        <strong style="color:#38bdf8;">Android Static / SPA Mode</strong> — Sites are served natively by Portix's built-in Go HTTP server on <code>127.0.0.1:8080–9000</code> and automatically wired to <code>portix-apps-tunnel</code> (no nginx or Docker required).
+                    </div>
+                </div>
+                {{end}}
+            </div>
+        </main>
+    </div>
+
+    <!-- Create Site Modal -->
+    <div class="modal-overlay" id="createSiteModal">
+        <div class="modal" style="width:520px;">
+            <div class="modal-header">
+                <h3>Create New Site</h3>
+                <button class="modal-close" id="createModalClose" aria-label="Close modal" onclick="closeCreateModal()">✕</button>
+            </div>
+            <div class="modal-body">
+                <!-- Form fields -->
+                <div id="createFormFields">
+                    <div class="form-group">
+                        <label>Site Name</label>
+                        <input type="text" class="form-control" id="siteName" placeholder="my-website">
+                        <small style="color:var(--text-muted);">Used as the folder name inside <code>files/portix/apps/sites/</code></small>
+                    </div>
+                    <div class="form-group">
+                        <label>Domain</label>
+                        <input type="text" class="form-control" id="siteDomain" placeholder="blog.yourdomain.com">
+                        <small style="color:var(--text-muted);">DNS CNAME + tunnel ingress will be created
+                            automatically</small>
+                    </div>
+                    <div class="form-group" {{if .IsAndroid}}style="display:none;"{{end}}>
+                        <label>PHP Version</label>
+                        <select class="form-control" id="sitePhpVersion">
+                            <option value="8.2">PHP 8.2</option>
+                            <option value="8.1">PHP 8.1</option>
+                            <option value="8.0">PHP 8.0</option>
+                            <option value="7.4">PHP 7.4</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Creation Progress Log -->
+                <div class="creation-log" id="creationLog"></div>
+
+                <!-- Result Summary -->
+                <div class="site-result" id="siteResult">
+                    <div style="font-weight:600; margin-bottom:8px; color:var(--accent-green);">Site Created
+                        Successfully</div>
+                    <div class="result-row">
+                        <span class="result-label">Port</span>
+                        <span class="result-value" id="resultPort">—</span>
+                    </div>
+                    <div class="result-row">
+                        <span class="result-label">Document Root</span>
+                        <span class="result-value" id="resultDocRoot">—</span>
+                    </div>
+                    <div class="result-row">
+                        <span class="result-label">Local URL</span>
+                        <span class="result-value" id="resultLocalUrl">—</span>
+                    </div>
+                    <div class="result-row">
+                        <span class="result-label">Tunnel URL</span>
+                        <span class="result-value" id="resultTunnelUrl">—</span>
+                    </div>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" id="cancelBtn" onclick="closeCreateModal()">Cancel</button>
+                <button class="btn btn-primary" id="createBtn" onclick="createSite()">
+                    <span id="createBtnText">Create Site</span>
+                    <div class="log-spinner" id="createSpinner" style="display:none;"></div>
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        let creatingInProgress = false;
+
+        function addCreationLog(msg, type = '') {
+            const log = document.getElementById('creationLog');
+            log.classList.add('active');
+            const line = document.createElement('div');
+            line.className = 'log-step ' + type;
+
+            let icon = '';
+            if (type === 'success') icon = '<span class="step-icon">✓</span>';
+            else if (type === 'error') icon = '<span class="step-icon">✗</span>';
+            else if (type === 'warning') icon = '<span class="step-icon">!</span>';
+            else if (type === 'pending') icon = '<span class="step-icon"><div class="log-spinner"></div></span>';
+            else icon = '<span class="step-icon">→</span>';
+
+            line.innerHTML = icon + '<span>' + msg + '</span>';
+            log.appendChild(line);
+            log.scrollTop = log.scrollHeight;
+            return line;
+        }
+
+        function updateLastLog(msg, type) {
+            const log = document.getElementById('creationLog');
+            const last = log.lastElementChild;
+            if (last) {
+                last.className = 'log-step ' + type;
+                let icon = type === 'success' ? '✓' : type === 'error' ? '✗' : type === 'warning' ? '!' : '→';
+                last.innerHTML = '<span class="step-icon">' + icon + '</span><span>' + msg + '</span>';
+            }
+        }
+
+        async function loadSites() {
+            const data = await API.get('/sites');
+            const body = document.getElementById('sitesBody');
+
+            if (!data.success || !data.data || data.data.length === 0) {
+                body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>No sites yet. Click "Create Site" to get started!</p></div></td></tr>';
+                return;
+            }
+
+            body.innerHTML = data.data.map(s => {
+                const nSafe = escHtml(s.name);
+                const dSafe = escHtml(s.domain);
+                const docEnc = encodeURIComponent(s.document_root || '');
+                return `<tr>
+                <td><strong>${nSafe}</strong></td>
+                <td><a href="https://${dSafe}" target="_blank" rel="noopener noreferrer" style="color:var(--text-accent);">${dSafe}</a></td>
+                <td><span class="badge badge-info">${s.php_version === 'static' ? 'Static / SPA' : 'PHP ' + escHtml(s.php_version)}</span></td>
+                <td class="mono" style="font-size:0.85rem;">${escHtml(s.port)}</td>
+                <td><span class="badge ${s.status === 'active' ? 'badge-success' : 'badge-danger'}">${escHtml(s.status)}</span></td>
+                <td>
+                    <div style="display:flex; gap:4px;">
+                        <a class="btn btn-ghost btn-sm" href="/files?path=${docEnc}"><i data-lucide="folder-open" style="width:14px;height:14px;" aria-hidden="true"></i> Files</a>
+                        <button type="button" class="btn btn-ghost btn-sm site-del-btn" data-id="${escHtml(s.id)}" data-name="${nSafe}" aria-label="Delete site ${nSafe}"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                    </div>
+                </td>
+            </tr>`;
+            }).join('');
+            lucide.createIcons();
+        }
+
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest('.site-del-btn');
+            if (btn) deleteSite(Number(btn.dataset.id), btn.dataset.name);
+        });
+
+        async function loadPHPVersions() {
+            const container = document.getElementById('phpVersions');
+            if (!container) return;
+            const data = await API.get('/sites/php-versions');
+            if (!data.success || !data.data) {
+                container.innerHTML = '<span style="color:var(--text-muted);">Unable to detect PHP versions</span>';
+                return;
+            }
+            container.innerHTML = data.data.map(v => `
+                <div style="background:rgba(255,255,255,0.02); border:1px solid var(--border-color); border-radius:8px; padding:12px 16px; min-width:120px;">
+                    <div style="font-weight:600;">PHP ${v.version}</div>
+                    <div style="font-size:0.8rem; margin-top:4px;">
+                        <span class="badge ${v.active ? 'badge-success' : 'badge-danger'}" style="font-size:0.7rem;">${v.active ? 'Active' : 'Inactive'}</span>
+                    </div>
+                </div>
+            `).join('');
+        }
+
+        function showCreateSiteModal() {
+            // Reset form
+            document.getElementById('siteName').value = '';
+            document.getElementById('siteDomain').value = '';
+            document.getElementById('creationLog').innerHTML = '';
+            document.getElementById('creationLog').classList.remove('active');
+            document.getElementById('siteResult').classList.remove('active');
+            document.getElementById('createFormFields').style.display = 'block';
+            document.getElementById('createBtn').disabled = false;
+            document.getElementById('createBtnText').textContent = 'Create Site';
+            document.getElementById('createSpinner').style.display = 'none';
+            document.getElementById('cancelBtn').textContent = 'Cancel';
+            creatingInProgress = false;
+
+            document.getElementById('createSiteModal').classList.add('active');
+        }
+
+        function closeCreateModal() {
+            if (creatingInProgress) return; // can't close while creating
+            document.getElementById('createSiteModal').classList.remove('active');
+        }
+
+        async function createSite() {
+            const name = document.getElementById('siteName').value.trim();
+            const domain = document.getElementById('siteDomain').value.trim();
+            const phpVersion = document.getElementById('sitePhpVersion').value;
+
+            if (!name || !domain) {
+                showToast('Name and domain are required', 'error');
+                return;
+            }
+
+            // Start creation
+            creatingInProgress = true;
+            document.getElementById('createBtn').disabled = true;
+            document.getElementById('createSpinner').style.display = 'inline-block';
+            document.getElementById('createBtnText').textContent = 'Creating...';
+            document.getElementById('createModalClose').style.display = 'none';
+            document.getElementById('cancelBtn').style.display = 'none';
+
+            // Show creation log with simulated steps
+            addCreationLog('Allocating port from pool...', 'pending');
+            await sleep(300);
+            updateLastLog('Port allocation requested', 'success');
+
+            addCreationLog('Creating document root apps/sites/' + name + '/', 'pending');
+            await sleep(200);
+            updateLastLog('Document root prepared', 'success');
+
+            addCreationLog('Starting built-in Go HTTP server...', 'pending');
+            await sleep(200);
+            updateLastLog('Static server queued', 'success');
+
+            addCreationLog('Saving site to database...', 'pending');
+            await sleep(200);
+            updateLastLog('Database entry created', 'success');
+
+            addCreationLog('Wiring Cloudflare Apps Tunnel...', 'pending');
+            await sleep(300);
+
+            addCreationLog('Creating DNS CNAME record for ' + domain + '...', 'pending');
+            addCreationLog('Adding tunnel ingress rule...', 'pending');
+            addCreationLog('Regenerating apps tunnel config...', 'pending');
+            addCreationLog('Reloading tunnel service...', 'pending');
+
+            // Make the actual API call
+            addCreationLog('', '');
+            updateLastLog('Processing on server (this may take 5-10s)...', 'pending');
+
+            try {
+                const data = await API.post('/sites', { name, domain, php_version: phpVersion });
+
+                if (data.success) {
+                    updateLastLog('Server processing complete!', 'success');
+                    addCreationLog('', '');
+                    addCreationLog('Site created successfully!', 'success');
+
+                    const site = data.data;
+                    if (site) {
+                        // Show result card
+                        document.getElementById('resultPort').textContent = site.port || '—';
+                        document.getElementById('resultDocRoot').textContent = site.document_root || ('apps/sites/' + name);
+                        document.getElementById('resultLocalUrl').textContent = 'http://localhost:' + (site.port || '?');
+                        document.getElementById('resultTunnelUrl').innerHTML = '<a href="https://' + domain + '" target="_blank" style="color:var(--text-accent);">https://' + domain + '</a>';
+                        document.getElementById('siteResult').classList.add('active');
+                    }
+
+                    // Update button to "Done"
+                    const btn = document.getElementById('createBtn');
+                    document.getElementById('createBtnText').textContent = 'Done';
+                    btn.onclick = closeCreateModal;
+                    btn.disabled = false;
+                    document.getElementById('createSpinner').style.display = 'none';
+                    document.getElementById('cancelBtn').style.display = 'inline-flex';
+                    document.getElementById('cancelBtn').textContent = 'Close';
+                    document.getElementById('createModalClose').style.display = 'block';
+
+                    loadSites(); // refresh table
+                } else {
+                    updateLastLog('Failed: ' + (data.error || 'Unknown error'), 'error');
+                    addCreationLog((data.error || 'Site creation failed'), 'error');
+
+                    const btn = document.getElementById('createBtn');
+                    btn.onclick = createSite;
+                    btn.disabled = false;
+                    document.getElementById('createBtnText').textContent = 'Retry';
+                    document.getElementById('createSpinner').style.display = 'none';
+                    document.getElementById('cancelBtn').style.display = 'inline-flex';
+                    document.getElementById('createModalClose').style.display = 'block';
+                }
+            } catch (err) {
+                updateLastLog('Connection error: ' + err.message, 'error');
+                document.getElementById('createBtn').disabled = false;
+                document.getElementById('createBtnText').textContent = 'Retry';
+                document.getElementById('createSpinner').style.display = 'none';
+                document.getElementById('cancelBtn').style.display = 'inline-flex';
+                document.getElementById('createModalClose').style.display = 'block';
+            }
+
+            creatingInProgress = false;
+        }
+
+        function sleep(ms) {
+            return new Promise(resolve => setTimeout(resolve, ms));
+        }
+
+        async function deleteSite(id, name) {
+            if (!confirm('Delete site "' + name + '"? The document root will NOT be deleted.')) return;
+            const data = await API.delete('/sites/' + id);
+            if (data.success) { showToast('Site deleted', 'success'); loadSites(); }
+            else showToast(data.error, 'error');
+        }
+
+        // Init
+        loadSites();
+        loadPHPVersions();
+        lucide.createIcons();
+    </script>
+</body>
+
+</html>
+{{end}}

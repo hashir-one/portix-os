@@ -1,0 +1,273 @@
+{{define "setup.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <style>
+        .setup-steps {
+            display: flex;
+            gap: 8px;
+            margin-bottom: 24px;
+        }
+
+        .setup-step {
+            flex: 1;
+            text-align: center;
+            padding: 8px 10px;
+            border-radius: var(--radius-sm);
+            background: var(--glass-subcard);
+            border: 1px solid var(--border-color);
+            font-size: 0.78rem;
+            font-weight: 600;
+            color: var(--text-muted);
+        }
+
+        .setup-step.active {
+            border-color: var(--border-active);
+            background: var(--accent-glow);
+            color: #e0f2fe;
+        }
+
+        .setup-step.done {
+            border-color: rgba(52, 211, 153, 0.38);
+            background: var(--accent-green-glow);
+            color: #6ee7b7;
+        }
+
+        .help-text {
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-top: 4px;
+            line-height: 1.45;
+        }
+
+        .setup-log {
+            background: var(--bg-canvas);
+            border: 1px solid var(--border-color);
+            border-radius: var(--radius-sm);
+            padding: 12px;
+            font-family: var(--font-mono);
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            max-height: 200px;
+            overflow-y: auto;
+            display: none;
+            margin-top: 12px;
+        }
+
+        .setup-log.active { display: block; }
+        .setup-log .log-line { margin-bottom: 4px; }
+        .setup-log .success { color: var(--accent-green); }
+        .setup-log .error { color: var(--accent-red); }
+    </style>
+</head>
+
+<body>
+    <div class="login-page">
+        <div class="login-card" style="max-width: 560px;">
+            <div class="logo">
+                <div class="icon" aria-hidden="true">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                        stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="6" rx="2" />
+                        <rect x="3" y="14" width="18" height="6" rx="2" />
+                        <circle cx="7" cy="7" r="1" fill="currentColor" stroke="none" />
+                        <circle cx="7" cy="17" r="1" fill="currentColor" stroke="none" />
+                    </svg>
+                </div>
+                <h2>Welcome to Portix</h2>
+                <p>Server Control Panel by Hashir</p>
+            </div>
+
+            <div class="setup-steps">
+                <div class="setup-step active" id="step1">1. Admin Account</div>
+                <div class="setup-step" id="step2">2. Cloudflare</div>
+                <div class="setup-step" id="step3">3. Done</div>
+            </div>
+
+            <div class="login-error" id="setupError" role="alert"></div>
+
+            <form id="setupForm" onsubmit="handleSetup(event)">
+                <h3 style="margin-bottom:12px; font-size:0.96rem;">Admin Account</h3>
+
+                <div class="form-group">
+                    <label for="username">Username</label>
+                    <input type="text" class="form-control" id="username" placeholder="admin" required autofocus value="admin">
+                </div>
+
+                <div class="grid-2" style="gap:12px;">
+                    <div class="form-group">
+                        <label for="password">Password</label>
+                        <input type="password" class="form-control" id="password" placeholder="Strong password (8+ chars)" required minlength="8">
+                    </div>
+                    <div class="form-group">
+                        <label for="password2">Confirm Password</label>
+                        <input type="password" class="form-control" id="password2" placeholder="Repeat password" required minlength="8">
+                    </div>
+                </div>
+
+                <hr style="border:none; border-top:1px solid var(--border-color); margin: 16px 0 20px;">
+
+                <h3 style="margin-bottom:4px; font-size:0.96rem;">Cloudflare Integration</h3>
+                <p class="help-text" style="margin-bottom:14px;">
+                    Tunnels are auto-created. <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">Create API Token →</a>
+                    <br>Required permissions: <strong>Zone:DNS:Edit</strong>, <strong>Zone:Zone:Read</strong>, <strong>Account:Tunnel:Edit</strong>
+                </p>
+
+                <div class="form-group">
+                    <label for="cf_token">API Token</label>
+                    <input type="password" class="form-control" id="cf_token" placeholder="Cloudflare API Token">
+                </div>
+
+                <div class="grid-2" style="gap:12px;">
+                    <div class="form-group">
+                        <label for="cf_account">Account ID</label>
+                        <input type="text" class="form-control" id="cf_account" placeholder="Account ID">
+                        <div class="help-text">Dashboard → domain → right sidebar</div>
+                    </div>
+                    <div class="form-group">
+                        <label for="cf_zone_id">Zone ID</label>
+                        <input type="text" class="form-control" id="cf_zone_id" placeholder="Zone ID">
+                        <div class="help-text">Same location, below Account ID</div>
+                    </div>
+                </div>
+
+                <div class="grid-2" style="gap:12px;">
+                    <div class="form-group">
+                        <label for="cf_zone_name">Zone Name (Domain)</label>
+                        <input type="text" class="form-control" id="cf_zone_name" placeholder="example.com">
+                    </div>
+                    <div class="form-group">
+                        <label for="panel_domain">Panel Domain</label>
+                        <input type="text" class="form-control" id="panel_domain" placeholder="panel.example.com">
+                        <div class="help-text">Subdomain to access this panel</div>
+                    </div>
+                </div>
+
+                <div class="setup-log" id="setupLog" aria-live="polite"></div>
+
+                <button type="submit" class="btn btn-primary" id="setupBtn" style="width:100%; margin-top:16px;">
+                    <span id="setupBtnText">Complete Setup</span>
+                    <div class="spinner" id="setupSpinner" style="display:none; width:16px; height:16px; border-top-color:#04131c;"></div>
+                </button>
+
+                <p style="text-align:center; margin-top:12px; font-size:0.75rem; color:var(--text-muted);">
+                    Cloudflare is optional — you can configure it later in Settings.
+                </p>
+            </form>
+        </div>
+    </div>
+
+    <script>
+        function addLog(msg, type = '') {
+            const log = document.getElementById('setupLog');
+            log.classList.add('active');
+            const line = document.createElement('div');
+            line.className = 'log-line ' + type;
+            line.textContent = msg;
+            log.appendChild(line);
+            log.scrollTop = log.scrollHeight;
+        }
+
+        async function handleSetup(e) {
+            e.preventDefault();
+            const errorEl = document.getElementById('setupError');
+            const pw1 = document.getElementById('password').value;
+            const pw2 = document.getElementById('password2').value;
+
+            if (pw1 !== pw2) {
+                errorEl.textContent = 'Passwords do not match';
+                errorEl.style.display = 'block';
+                return;
+            }
+
+            const btn = document.getElementById('setupBtn');
+            btn.disabled = true;
+            document.getElementById('setupSpinner').style.display = 'block';
+            errorEl.style.display = 'none';
+
+            const cfToken = document.getElementById('cf_token').value;
+            const hasCF = cfToken.length > 0;
+
+            if (hasCF) {
+                document.getElementById('setupBtnText').textContent = 'Creating admin account...';
+                addLog('✓ Creating admin account...');
+            } else {
+                document.getElementById('setupBtnText').textContent = 'Setting up...';
+            }
+
+            document.getElementById('step1').classList.remove('active');
+            document.getElementById('step1').classList.add('done');
+            document.getElementById('step1').textContent = '✓ Admin';
+            document.getElementById('step2').classList.add('active');
+
+            try {
+                if (hasCF) {
+                    addLog('✓ Configuring Cloudflare...');
+                    addLog('→ Creating Panel Tunnel (#1)...');
+                    addLog('→ Creating App Tunnel (#2)...');
+                    addLog('→ Writing credentials & configs...');
+                    addLog('→ Creating DNS records...');
+                    addLog('→ Starting tunnel services...');
+                    document.getElementById('setupBtnText').textContent = 'Creating tunnels (~15s)...';
+                }
+
+                const resp = await fetch('/api/setup', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username: document.getElementById('username').value,
+                        password: pw1,
+                        cloudflare_api_token: cfToken,
+                        cloudflare_account_id: document.getElementById('cf_account').value,
+                        cloudflare_zone_id: document.getElementById('cf_zone_id').value,
+                        cloudflare_zone_name: document.getElementById('cf_zone_name').value,
+                        panel_domain: document.getElementById('panel_domain').value
+                    })
+                });
+
+                const data = await resp.json();
+                if (data.success) {
+                    document.getElementById('step2').classList.remove('active');
+                    document.getElementById('step2').classList.add('done');
+                    document.getElementById('step2').textContent = '✓ Cloudflare';
+                    document.getElementById('step3').classList.add('done');
+
+                    if (data.data && data.data.tunnels) {
+                        addLog('✓ Panel Tunnel: ' + data.data.tunnels.panel_tunnel_id, 'success');
+                        addLog('✓ Apps Tunnel: ' + data.data.tunnels.apps_tunnel_id, 'success');
+                        addLog('✓ Panel accessible at: https://' + data.data.tunnels.panel_domain, 'success');
+                    }
+                    if (data.data && data.data.tunnel_error) {
+                        addLog('! Tunnel setup warning: ' + data.data.tunnel_error, 'error');
+                    }
+                    addLog('✓ Setup complete. Redirecting...', 'success');
+
+                    document.getElementById('setupBtnText').textContent = 'Setup Complete';
+                    setTimeout(() => { window.location.href = '/dashboard'; }, 2000);
+                } else {
+                    errorEl.textContent = data.error || 'Setup failed';
+                    errorEl.style.display = 'block';
+                    addLog('✗ ' + (data.error || 'Setup failed'), 'error');
+                    btn.disabled = false;
+                    document.getElementById('setupSpinner').style.display = 'none';
+                    document.getElementById('setupBtnText').textContent = 'Complete Setup';
+                }
+            } catch (err) {
+                errorEl.textContent = 'Connection error: ' + err.message;
+                errorEl.style.display = 'block';
+                addLog('✗ Connection error', 'error');
+                btn.disabled = false;
+                document.getElementById('setupSpinner').style.display = 'none';
+                document.getElementById('setupBtnText').textContent = 'Complete Setup';
+            }
+        }
+    </script>
+</body>
+
+</html>
+{{end}}

@@ -1,0 +1,108 @@
+{{define "settings.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header">
+                <div>
+                    <h1>Settings</h1>
+                    <p>Panel configuration and Android runtime guardrails</p>
+                </div>
+            </div>
+            <div class="page-body">
+                <div class="card" style="margin-bottom:20px; max-width:740px;">
+                    <div class="card-header">
+                        <h3><i data-lucide="settings" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i>Panel Settings</h3>
+                        <span class="badge badge-info" id="settingsModeBadge">android</span>
+                    </div>
+                    <div class="card-body">
+                        <div class="grid-3" style="gap:14px;">
+                            <div class="form-group">
+                                <label for="settingsPort">Listen Port (restart to change)</label>
+                                <input type="number" class="form-control mono" value="8443" id="settingsPort" disabled>
+                            </div>
+                            <div class="form-group">
+                                <label for="settingsDirectAccess">Direct IP Access</label>
+                                <select class="form-control" id="settingsDirectAccess">
+                                    <option value="false">Disabled (tunnel only)</option>
+                                    <option value="true">Enabled (fallback)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="settingsExpiry">Session Expiry (hours)</label>
+                                <input type="number" class="form-control mono" value="24" min="1" max="720" id="settingsExpiry">
+                            </div>
+                        </div>
+                        <div id="runtimeLimits" style="font-size:0.82rem; color:var(--text-muted); margin-bottom:14px;"></div>
+                        <button type="button" class="btn btn-primary" id="saveSettingsBtn" onclick="saveSettings()">Save Settings</button>
+                    </div>
+                </div>
+
+                <div class="card" style="border-color: rgba(248, 113, 113, 0.28); max-width:740px;">
+                    <div class="card-header">
+                        <h3 style="color:var(--accent-red);"><i data-lucide="alert-triangle" style="width:16px;height:16px;" aria-hidden="true"></i>Recovery &amp; Thermal Guard</h3>
+                    </div>
+                    <div class="card-body">
+                        <p style="color:var(--text-secondary); margin-bottom:12px; font-size:0.86rem;">Thermal Guard automatically pauses the Docker VM at <strong>45°C</strong> and pauses the main server at <strong>46°C</strong> to protect battery health.</p>
+                        <div class="mono" style="display:grid; gap:8px; font-size:0.83rem; color:var(--text-muted);">
+                            <div><code>portix password reset</code> — Reset admin password</div>
+                            <div><code>portix restart</code> — Restart panel</div>
+                            <div><code>portix tunnel restart</code> — Restart tunnels</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        async function loadSettings() {
+            const res = await API.get('/settings');
+            if (!res.success || !res.data) return;
+            const d = res.data;
+            document.getElementById('settingsModeBadge').textContent = d.mode || 'android';
+            document.getElementById('settingsPort').value = d.port || 8443;
+            document.getElementById('settingsDirectAccess').value = d.allow_direct_access ? 'true' : 'false';
+            document.getElementById('settingsExpiry').value = d.session_expiry || 24;
+            document.getElementById('runtimeLimits').textContent =
+                `Docker VM: ${d.docker_vm_ram_mb || 1024} MB / ${d.docker_vm_cpus || 2} vCPUs • Thermal Guard: VM ${d.thermal_docker_c || 45}°C / Server ${d.thermal_server_c || 46}°C`;
+        }
+
+        async function saveSettings() {
+            const btn = document.getElementById('saveSettingsBtn');
+            const expiry = parseInt(document.getElementById('settingsExpiry').value, 10);
+            const allowDirect = document.getElementById('settingsDirectAccess').value === 'true';
+            if (!expiry || expiry < 1 || expiry > 720) {
+                showToast('Session expiry must be between 1 and 720 hours', 'error');
+                return;
+            }
+            btn.disabled = true;
+            const res = await API.put('/settings', {
+                session_expiry: expiry,
+                allow_direct_access: allowDirect
+            });
+            btn.disabled = false;
+            if (res.success) showToast('Settings saved', 'success');
+            else showToast(res.error || 'Failed to save settings', 'error');
+        }
+
+        loadSettings();
+        lucide.createIcons();
+    </script>
+</body>
+
+</html>
+{{end}}

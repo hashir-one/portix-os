@@ -1,0 +1,102 @@
+{{define "sidebar"}}
+<div class="sidebar-backdrop" id="sidebarBackdrop" onclick="toggleSidebar(false)" aria-hidden="true"></div>
+<aside class="sidebar" id="sidebar" aria-label="Primary navigation">
+    <div class="sidebar-logo">
+        <div class="logo-icon" aria-hidden="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="6" rx="2" />
+                <rect x="3" y="14" width="18" height="6" rx="2" />
+                <circle cx="7" cy="7" r="1" fill="currentColor" stroke="none" />
+                <circle cx="7" cy="17" r="1" fill="currentColor" stroke="none" />
+            </svg>
+        </div>
+        <div class="logo-meta">
+            <span class="logo-text">Portix</span>
+            <span class="logo-sub">{{if .IsAndroid}}Android Server &amp; Lab{{else}}Server Control Panel{{end}}</span>
+        </div>
+    </div>
+
+    <nav class="sidebar-nav">
+        <div class="sidebar-section-title">Overview</div>
+        <a href="/dashboard" class="sidebar-link {{if eq .Active "dashboard"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="layout-dashboard"></i></span>
+            <span>Dashboard</span>
+        </a>
+
+        <div class="sidebar-section-title">Hosting</div>
+        <a href="/sites" class="sidebar-link {{if eq .Active "sites"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="globe"></i></span>
+            <span>Websites</span>
+        </a>
+        <a href="/docker" class="sidebar-link {{if eq .Active "docker"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="container"></i></span>
+            <span>Docker</span>
+        </a>
+        <a href="/databases" class="sidebar-link {{if eq .Active "databases"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="database"></i></span>
+            <span>Databases</span>
+        </a>
+
+        <div class="sidebar-section-title">Network</div>
+        <a href="/tunnels" class="sidebar-link {{if eq .Active "tunnels"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="cable"></i></span>
+            <span>Tunnels</span>
+        </a>
+
+        <div class="sidebar-section-title">Tools</div>
+        <a href="/files" class="sidebar-link {{if eq .Active "files"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="folder"></i></span>
+            <span>File Manager</span>
+        </a>
+        <a href="/terminal" class="sidebar-link {{if eq .Active "terminal"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="terminal"></i></span>
+            <span>Terminal</span>
+        </a>
+
+        {{if .IsAndroid}}
+        <a href="/android" class="sidebar-link {{if eq .Active "android"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="smartphone"></i></span>
+            <span>Android Lab</span>
+        </a>
+        {{end}}
+
+        <div class="sidebar-section-title">System</div>
+        <a href="/settings" class="sidebar-link {{if eq .Active "settings"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="settings"></i></span>
+            <span>Settings</span>
+        </a>
+    </nav>
+
+    <div class="sidebar-footer">
+        <div class="sidebar-user">
+            <div class="avatar" aria-hidden="true">{{slice (printf "%s" .Username) 0 1}}</div>
+            <div class="user-info">
+                <div class="user-name">{{.Username}}</div>
+                <div class="user-role">Administrator</div>
+            </div>
+            <button type="button" onclick="logout()" class="btn btn-ghost btn-sm" title="Logout" aria-label="Log out" style="padding:6px;">
+                <i data-lucide="log-out" style="width:15px;height:15px;" aria-hidden="true"></i>
+            </button>
+        </div>
+        <div style="text-align:center; padding:8px 0 0; font-size:0.68rem; color:var(--text-muted); opacity:0.65;">
+            <a href="https://github.com/muhammedhashirm009/portix" target="_blank" rel="noopener" style="color:inherit;">Portix by Hashir</a>
+        </div>
+    </div>
+</aside>
+<header class="mobile-topbar">
+    <div class="mobile-topbar-brand">
+        <span class="logo-icon" aria-hidden="true" style="width:30px;height:30px;">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+                stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="4" width="18" height="6" rx="2" />
+                <rect x="3" y="14" width="18" height="6" rx="2" />
+            </svg>
+        </span>
+        <span>Portix</span>
+    </div>
+    <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" onclick="toggleSidebar()" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
+        <i data-lucide="menu" style="width:18px;height:18px;" aria-hidden="true"></i>
+    </button>
+</header>
+{{end}}

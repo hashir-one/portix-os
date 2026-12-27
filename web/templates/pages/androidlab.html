@@ -1,0 +1,460 @@
+{{define "androidlab.html"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .lab-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+            gap: 14px;
+            margin-bottom: 20px;
+        }
+        .lab-stat {
+            background: var(--glass-card);
+            backdrop-filter: blur(18px) saturate(140%);
+            -webkit-backdrop-filter: blur(18px) saturate(140%);
+            border: 1px solid var(--border-color);
+            box-shadow: var(--specular-top), var(--shadow-sm);
+            border-radius: var(--radius-lg);
+            padding: 16px 18px;
+        }
+        .lab-stat .lbl {
+            font-size: 0.78rem;
+            color: var(--text-muted);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            margin-bottom: 6px;
+        }
+        .lab-stat .val {
+            font-size: 1.45rem;
+            font-weight: 700;
+            font-variant-numeric: tabular-nums;
+            color: var(--text-primary);
+            line-height: 1.2;
+        }
+        .lab-stat .sub {
+            font-size: 0.78rem;
+            color: var(--text-secondary);
+            margin-top: 4px;
+        }
+        .mini-bar {
+            height: 6px;
+            background: rgba(148, 163, 184, 0.16);
+            border-radius: 99px;
+            margin-top: 10px;
+            overflow: hidden;
+        }
+        .mini-bar > div {
+            height: 100%;
+            border-radius: 99px;
+            background: #38bdf8;
+            transition: width 0.3s ease;
+        }
+        .check-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+            gap: 10px;
+        }
+        .check-row {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            padding: 10px 12px;
+            border-radius: var(--radius-sm);
+            border: 1px solid var(--border-color);
+            background: var(--glass-subcard);
+            box-shadow: var(--specular-soft);
+            font-size: 0.84rem;
+        }
+        .check-row.ok { border-color: rgba(16, 185, 129, 0.35); }
+        .check-row.warn { border-color: rgba(245, 158, 11, 0.4); }
+        .check-dot {
+            width: 22px;
+            height: 22px;
+            border-radius: 99px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 0.75rem;
+            font-weight: 700;
+            flex-shrink: 0;
+        }
+        .check-row.ok .check-dot { background: rgba(16, 185, 129, 0.18); color: #34d399; }
+        .check-row.warn .check-dot { background: rgba(245, 158, 11, 0.2); color: #fbbf24; }
+        .log-tabs {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .log-tab.active {
+            background: rgba(2, 132, 199, 0.22);
+            border-color: rgba(56, 189, 248, 0.5);
+            color: #e0f2fe;
+        }
+        .lab-console {
+            background: var(--bg-primary);
+            border: 1px solid var(--border-color);
+            border-radius: 10px;
+            padding: 14px;
+            color: #cbd5e1;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.76rem;
+            max-height: 290px;
+            overflow: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+            line-height: 1.6;
+        }
+        .apk-picker {
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            padding: 7px 12px;
+            border-radius: var(--radius-sm);
+            border: 1px dashed rgba(56, 189, 248, 0.42);
+            background: var(--glass-subcard);
+            color: var(--text-secondary);
+            font-size: 0.82rem;
+            cursor: pointer;
+        }
+        .apk-picker:hover { border-color: var(--accent-primary); color: #e0f2fe; }
+    </style>
+</head>
+<body>
+<div class="app-layout">
+    {{template "sidebar" .}}
+    <main class="main-content">
+        <div class="page-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+            <div>
+                <h1 style="margin:0;">Android Lab</h1>
+                <p style="margin-top:4px;">24/7 keep-alive health, thermal guard, service logs, and loopback ADB test lab</p>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center;">
+                <span id="last-updated" style="font-size:0.78rem; color:var(--text-muted);"></span>
+                <button class="btn btn-primary btn-sm" onclick="refreshAll()">
+                    <i data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Refresh
+                </button>
+            </div>
+        </div>
+
+        <div class="page-body">
+            <!-- Telemetry Cards -->
+            <div class="lab-grid">
+                <div class="lab-stat">
+                    <div class="lbl"><span>Battery</span><i data-lucide="battery-charging" style="width:15px;height:15px;color:#34d399;"></i></div>
+                    <div class="val" id="bat-level">--</div>
+                    <div class="sub" id="bat-state">--</div>
+                    <div class="mini-bar"><div id="bat-bar" style="width:0%; background:#10b981;"></div></div>
+                </div>
+                <div class="lab-stat">
+                    <div class="lbl"><span>Temperature</span><i data-lucide="thermometer" style="width:15px;height:15px;color:#38bdf8;"></i></div>
+                    <div class="val" id="bat-temp">--</div>
+                    <div class="sub" id="bat-health">--</div>
+                    <div class="mini-bar"><div id="temp-bar" style="width:0%; background:#38bdf8;"></div></div>
+                </div>
+                <div class="lab-stat">
+                    <div class="lbl"><span>RAM Free</span><i data-lucide="memory-stick" style="width:15px;height:15px;color:#2dd4bf;"></i></div>
+                    <div class="val" id="ram-val">--</div>
+                    <div class="sub" id="ram-sub">--</div>
+                    <div class="mini-bar"><div id="ram-bar" style="width:0%; background:#2dd4bf;"></div></div>
+                </div>
+                <div class="lab-stat">
+                    <div class="lbl"><span>Storage Free</span><i data-lucide="hard-drive" style="width:15px;height:15px;color:#f59e0b;"></i></div>
+                    <div class="val" id="disk-val">--</div>
+                    <div class="sub" id="disk-sub">--</div>
+                    <div class="mini-bar"><div id="disk-bar" style="width:0%; background:#f59e0b;"></div></div>
+                </div>
+                <div class="lab-stat">
+                    <div class="lbl"><span>Keep-Alive</span><i data-lucide="shield-check" style="width:15px;height:15px;color:#34d399;"></i></div>
+                    <div class="val" id="ka-state">--</div>
+                    <div class="sub" id="ka-source">--</div>
+                </div>
+                <div class="lab-stat">
+                    <div class="lbl"><span>Device</span><i data-lucide="smartphone" style="width:15px;height:15px;color:#38bdf8;"></i></div>
+                    <div class="val" id="dev-model" style="font-size:1.15rem;">--</div>
+                    <div class="sub" id="dev-ip">--</div>
+                </div>
+            </div>
+
+            <!-- Live Keep-Alive Checklist -->
+            <div class="card" style="margin-bottom:20px;">
+                <div class="card-header">
+                    <h3><i data-lucide="activity" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>24/7 Keep-Alive Checklist</h3>
+                    <span class="pill ok" id="ka-summary-pill">Checking...</span>
+                </div>
+                <div class="card-body">
+                    <div class="check-grid" id="ka-grid"></div>
+                    <div id="ka-notes" style="margin-top:12px; font-size:0.8rem; color:var(--text-muted); line-height:1.6;"></div>
+                </div>
+            </div>
+
+            <!-- Service Logs & Quick Tunnel Controls -->
+            <div class="card" style="margin-bottom:20px;">
+                <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                    <h3 style="margin:0;"><i data-lucide="terminal" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>Service Logs</h3>
+                    <div class="log-tabs">
+                        <button class="btn btn-ghost btn-sm log-tab active" data-log="portix-panel-tunnel" onclick="loadLogs('portix-panel-tunnel')">Panel Tunnel</button>
+                        <button class="btn btn-ghost btn-sm log-tab" data-log="portix-apps-tunnel" onclick="loadLogs('portix-apps-tunnel')">Apps Tunnel</button>
+                        <button class="btn btn-ghost btn-sm log-tab" data-log="portix-server" onclick="loadLogs('portix-server')">Portix Server</button>
+                        <button class="btn btn-ghost btn-sm log-tab" data-log="docker-vm" onclick="loadLogs('docker-vm')">Docker VM</button>
+                        <button class="btn btn-ghost btn-sm" onclick="copyLogs()"><i data-lucide="copy" style="width:13px;height:13px;"></i> Copy</button>
+                    </div>
+                </div>
+                <div class="card-body">
+                    <pre id="svc-logs" class="lab-console">Loading panel tunnel logs...</pre>
+                </div>
+            </div>
+
+            <!-- Local ADB Test Lab -->
+            <div class="card">
+                <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <h3 style="margin:0;"><i data-lucide="bug" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>Local ADB Test Lab</h3>
+                        <span class="pill off" id="adb-pill">checking...</span>
+                    </div>
+                    <span id="adb-addr-label" style="font-family:'JetBrains Mono',monospace; font-size:0.78rem; color:var(--text-muted);">127.0.0.1:5555</span>
+                </div>
+                <div class="card-body">
+                    <p id="adb-hint" style="font-size:0.84rem; color:var(--text-secondary); margin-bottom:14px; line-height:1.55;">
+                        Uses loopback ADB on <code>127.0.0.1:5555</code>. Enable over USB once with <code>adb tcpip 5555</code> (note: HarmonyOS binds <code>*:5555</code> on LAN, so keep it on a trusted Wi-Fi network).
+                    </p>
+                    <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:14px;">
+                        <label class="apk-picker">
+                            <i data-lucide="upload" style="width:14px;height:14px;"></i>
+                            <span id="apk-label">Choose .apk file</span>
+                            <input type="file" id="apk-file" accept=".apk" style="display:none;" onchange="document.getElementById('apk-label').textContent = this.files[0] ? this.files[0].name : 'Choose .apk file';">
+                        </label>
+                        <button class="btn btn-primary btn-sm" id="btn-connect-adb" style="display:none;" onclick="connectADB()"><i data-lucide="shield-check" style="width:14px;height:14px;"></i> Authorize ADB</button>
+                        <button class="btn btn-primary btn-sm" id="btn-install-apk" onclick="installApk()"><i data-lucide="download" style="width:14px;height:14px;"></i> Install APK</button>
+                        <button class="btn btn-ghost btn-sm" id="btn-list-apps" onclick="loadApps()"><i data-lucide="list" style="width:14px;height:14px;"></i> List Apps</button>
+                        <button class="btn btn-ghost btn-sm" id="btn-shot" onclick="takeShot()"><i data-lucide="camera" style="width:14px;height:14px;"></i> Screenshot</button>
+                    </div>
+                    <div id="lab-msg" style="font-size:0.83rem; margin-bottom:10px; color:var(--text-secondary);"></div>
+                    <div id="apps-list" style="display:grid; gap:8px;"></div>
+                    <img id="shot-img" style="display:none; max-width:320px; border-radius:10px; border:1px solid var(--border-color); margin-top:12px;" alt="Device screenshot">
+                </div>
+            </div>
+        </div>
+    </main>
+</div>
+
+<div class="toast-container" id="toastContainer"></div>
+<script src="/static/js/api.js"></script>
+<script src="/static/js/app.js?v=glass2"></script>
+<script>
+let currentLogName = 'portix-panel-tunnel';
+
+function fmtGB(bytes) {
+    if (!bytes) return '--';
+    return (bytes / (1024 * 1024 * 1024)).toFixed(1) + ' GB';
+}
+
+function addCheckRow(container, ok, title, detail) {
+    const row = document.createElement('div');
+    row.className = 'check-row ' + (ok ? 'ok' : 'warn');
+    const dot = document.createElement('span');
+    dot.className = 'check-dot';
+    dot.textContent = ok ? '✓' : '!';
+    const body = document.createElement('div');
+    const t = document.createElement('div');
+    t.style.fontWeight = '600';
+    t.textContent = title;
+    const d = document.createElement('div');
+    d.style.fontSize = '0.76rem';
+    d.style.color = 'var(--text-muted)';
+    d.textContent = detail;
+    body.appendChild(t);
+    body.appendChild(d);
+    row.appendChild(dot);
+    row.appendChild(body);
+    container.appendChild(row);
+}
+
+async function refreshAll() {
+    const res = await fetch('/api/android/status');
+    const json = await res.json();
+    if (!json.success) return;
+    const t = json.data.telemetry;
+
+    const bat = t.battery_level || 0;
+    document.getElementById('bat-level').textContent = bat + '%';
+    document.getElementById('bat-state').textContent = t.charging ? ('Charging (' + (t.plugged_type || 'USB') + ')') : 'Discharging';
+    document.getElementById('bat-bar').style.width = Math.min(100, bat) + '%';
+    document.getElementById('bat-bar').style.background = bat < 20 ? '#ef4444' : (bat < 40 ? '#f59e0b' : '#10b981');
+
+    const temp = t.battery_temp_c || 0;
+    document.getElementById('bat-temp').textContent = temp ? temp.toFixed(1) + ' °C' : '--';
+    document.getElementById('bat-health').textContent = t.thermal_critical ? 'CRITICAL (≥46°C)' : (t.thermal_warning ? 'Warm (Docker pauses at 45°C)' : ((t.battery_health || 'Good') + ' • Guard: 45°C / 46°C'));
+    const tempPct = Math.min(100, Math.max(0, (temp - 20) / 30 * 100));
+    document.getElementById('temp-bar').style.width = tempPct + '%';
+    document.getElementById('temp-bar').style.background = temp >= 45 ? '#ef4444' : (temp >= 42 ? '#f59e0b' : '#38bdf8');
+
+    if (t.total_ram_bytes > 0) {
+        const usedPct = Math.round((1 - t.avail_ram_bytes / t.total_ram_bytes) * 100);
+        document.getElementById('ram-val').textContent = fmtGB(t.avail_ram_bytes);
+        document.getElementById('ram-sub').textContent = usedPct + '% used of ' + fmtGB(t.total_ram_bytes);
+        document.getElementById('ram-bar').style.width = Math.min(100, usedPct) + '%';
+    }
+    if (t.total_storage_bytes > 0) {
+        const usedPct = Math.round((1 - t.avail_storage_bytes / t.total_storage_bytes) * 100);
+        document.getElementById('disk-val').textContent = fmtGB(t.avail_storage_bytes);
+        document.getElementById('disk-sub').textContent = usedPct + '% used of ' + fmtGB(t.total_storage_bytes);
+        document.getElementById('disk-bar').style.width = Math.min(100, usedPct) + '%';
+    }
+
+    const protectedOk = t.ignoring_battery_optimizations && t.wake_lock_held && t.wifi_lock_held && t.foreground_service_active;
+    document.getElementById('ka-state').textContent = protectedOk ? 'Protected' : 'Needs Check';
+    document.getElementById('ka-source').textContent = t.source + ' / ' + json.data.svc_mode;
+    document.getElementById('dev-model').textContent = t.model || t.arch;
+    document.getElementById('dev-ip').textContent = (t.wifi_ip || 'no Wi-Fi IP') + (t.android_version ? (' • Android ' + t.android_version) : '');
+
+    // Live Keep-Alive Checklist
+    const grid = document.getElementById('ka-grid');
+    grid.innerHTML = '';
+    const checks = [
+        [!!t.ignoring_battery_optimizations, 'Battery Unrestricted', 'Doze mode bypass enabled'],
+        [!!t.notifications_enabled, 'Persistent Notification', 'Keeps foreground service visible'],
+        [!!t.foreground_service_active, 'Foreground Service', 'specialUse FGS active 24/7'],
+        [!!t.wake_lock_held, 'Partial WakeLock', 'CPU stays awake on screen off'],
+        [!!t.wifi_lock_held, 'Wi-Fi Low-Latency Lock', 'Prevents Wi-Fi sleep cutoff'],
+        [!t.thermal_warning, 'Thermal Guard', 'Docker pauses 45°C • Server 46°C'],
+    ];
+    let passCount = 0;
+    checks.forEach(([ok, title, detail]) => { if (ok) passCount++; addCheckRow(grid, ok, title, detail); });
+    const sumPill = document.getElementById('ka-summary-pill');
+    sumPill.className = 'pill ' + (passCount === checks.length ? 'ok' : 'warn');
+    sumPill.textContent = passCount + ' / ' + checks.length + ' active';
+
+    const notesEl = document.getElementById('ka-notes');
+    notesEl.textContent = (t.keep_alive_recommendations || []).join(' • ');
+
+    // ADB status (built-in pure-Go ADB TCP client — zero external adb binary required!)
+    const adbState = json.data.adb_state || (json.data.adb_available ? 'connected' : 'offline');
+    const adbOk = adbState === 'connected';
+    const binMode = json.data.adb_binary_present ? 'adb CLI' : 'Native Go ADB';
+    const pill = document.getElementById('adb-pill');
+    const hint = document.getElementById('adb-hint');
+    const connBtn = document.getElementById('btn-connect-adb');
+    document.getElementById('adb-addr-label').textContent = json.data.adb_addr || '127.0.0.1:5555';
+    if (adbOk) {
+        pill.className = 'pill ok';
+        pill.textContent = 'Connected (' + binMode + ')';
+        hint.textContent = 'Loopback ADB is authorized and ready for APK installs, app control, and screenshots.';
+        if (connBtn) connBtn.style.display = 'none';
+    } else if (adbState === 'unauthorized') {
+        pill.className = 'pill warn';
+        pill.textContent = 'Tap "Allow" on Phone';
+        hint.textContent = 'TCP 5555 is open! Click "Authorize ADB" and tap "Allow" (+ Always allow) on the Honor 9X Pro screen once.';
+        if (connBtn) connBtn.style.display = 'inline-flex';
+    } else {
+        pill.className = 'pill off';
+        pill.textContent = 'Offline';
+        hint.textContent = 'Run "adb tcpip 5555" over USB once to enable adbd TCP mode on 127.0.0.1:5555 (keep device on a trusted LAN).';
+        if (connBtn) connBtn.style.display = 'none';
+    }
+    ['btn-install-apk', 'btn-list-apps', 'btn-shot'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) { el.disabled = !adbOk; el.style.opacity = adbOk ? '1' : '0.45'; }
+    });
+    document.getElementById('last-updated').textContent = 'Updated ' + new Date().toLocaleTimeString();
+    if (window.lucide) lucide.createIcons();
+}
+
+async function loadLogs(name) {
+    currentLogName = name;
+    document.querySelectorAll('.log-tab').forEach(b => b.classList.toggle('active', b.dataset.log === name));
+    const el = document.getElementById('svc-logs');
+    el.textContent = 'Loading ' + name + '...';
+    const res = await fetch('/api/android/logs/' + encodeURIComponent(name));
+    const json = await res.json();
+    el.textContent = (json.data && json.data.logs) || '(no logs yet)';
+    el.scrollTop = el.scrollHeight;
+}
+
+function copyLogs() {
+    navigator.clipboard.writeText(document.getElementById('svc-logs').textContent || '')
+        .then(() => { if (window.showToast) showToast('Copied logs', 'success'); });
+}
+
+async function connectADB() {
+    const msg = document.getElementById('lab-msg');
+    msg.textContent = 'Waiting for authorization — check your phone screen and tap Allow...';
+    const btn = document.getElementById('btn-connect-adb');
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch('/api/android/adb/connect', { method: 'POST' });
+        const json = await res.json();
+        msg.textContent = json.success ? json.data.message : (json.error || 'Authorization timed out');
+        if (window.showToast) showToast(msg.textContent, json.success ? 'success' : 'warning');
+    } catch (e) {
+        msg.textContent = 'Connection error: ' + e.message;
+    }
+    if (btn) btn.disabled = false;
+    refreshAll();
+}
+
+async function loadApps() {
+    const res = await fetch('/api/android/apps');
+    const json = await res.json();
+    const box = document.getElementById('apps-list');
+    box.innerHTML = '';
+    if (!json.success) { document.getElementById('lab-msg').textContent = json.error; return; }
+    (json.data.packages || []).forEach(p => {
+        const row = document.createElement('div');
+        row.className = 'check-row ok';
+        row.style.justifyContent = 'space-between';
+        const label = document.createElement('span');
+        label.style.fontFamily = "'JetBrains Mono', monospace";
+        label.style.fontSize = '0.8rem';
+        label.textContent = p;
+        const actions = document.createElement('span');
+        actions.style.cssText = 'display:flex;gap:6px;';
+        const launchBtn = document.createElement('button');
+        launchBtn.className = 'btn btn-primary btn-sm';
+        launchBtn.textContent = 'Launch';
+        launchBtn.addEventListener('click', () => appAct(p, 'launch'));
+        const stopBtn = document.createElement('button');
+        stopBtn.className = 'btn btn-ghost btn-sm';
+        stopBtn.textContent = 'Stop';
+        stopBtn.addEventListener('click', () => appAct(p, 'stop'));
+        actions.appendChild(launchBtn);
+        actions.appendChild(stopBtn);
+        row.appendChild(label);
+        row.appendChild(actions);
+        box.appendChild(row);
+    });
+}
+async function appAct(pkg, act) {
+    const res = await fetch('/api/android/apps/' + encodeURIComponent(pkg) + '/' + act, { method: 'POST' });
+    const json = await res.json();
+    document.getElementById('lab-msg').textContent = json.success ? json.data.message : json.error;
+}
+async function installApk() {
+    const f = document.getElementById('apk-file').files[0];
+    if (!f) { document.getElementById('lab-msg').textContent = 'Pick an .apk file first.'; return; }
+    const fd = new FormData(); fd.append('apk', f);
+    document.getElementById('lab-msg').textContent = 'Installing ' + f.name + '...';
+    const res = await fetch('/api/android/apk/install', { method: 'POST', body: fd });
+    const json = await res.json();
+    document.getElementById('lab-msg').textContent = json.success ? json.data.output : json.error;
+}
+function takeShot() {
+    const img = document.getElementById('shot-img');
+    img.src = '/api/android/screenshot?t=' + Date.now();
+    img.style.display = 'block';
+}
+
+refreshAll();
+loadLogs(currentLogName);
+if (window.lucide) lucide.createIcons();
+</script>
+</body>
+</html>
+{{end}}

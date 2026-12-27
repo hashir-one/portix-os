@@ -1,0 +1,463 @@
+{{define "docker_deploy.html"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .deploy-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) 310px;
+            gap: 20px;
+            align-items: start;
+        }
+        @media (max-width: 960px) {
+            .deploy-grid { grid-template-columns: 1fr; }
+        }
+        .source-tabs {
+            display: inline-flex;
+            background: var(--glass-subcard);
+            border: 1px solid var(--border-color);
+            box-shadow: var(--specular-soft);
+            border-radius: var(--radius-md);
+            padding: 4px;
+            gap: 4px;
+            margin-bottom: 18px;
+        }
+        .source-tab {
+            padding: 8px 16px;
+            border-radius: 8px;
+            border: 1px solid transparent;
+            background: transparent;
+            color: var(--text-muted);
+            cursor: pointer;
+            font-weight: 500;
+            font-size: 0.85rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .source-tab.active {
+            background: rgba(56, 189, 248, 0.14);
+            color: #e0f2fe;
+            border-color: rgba(56, 189, 248, 0.34);
+        }
+        .env-row {
+            display: grid;
+            grid-template-columns: minmax(140px, 1fr) minmax(160px, 1.4fr) auto auto;
+            gap: 8px;
+            margin-bottom: 8px;
+            align-items: center;
+        }
+        @media (max-width: 640px) {
+            .env-row { grid-template-columns: 1fr 1fr auto auto; }
+        }
+        .env-row input { font-family: 'JetBrains Mono', monospace; font-size: 0.82rem; }
+        .env-toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+        .env-import-box {
+            display: none;
+            margin-bottom: 14px;
+            padding: 14px;
+            border-radius: var(--radius-md);
+            border: 1px solid var(--border-active);
+            background: var(--glass-subcard);
+        }
+        .env-import-box.active { display: block; }
+        .summary-sticky { position: sticky; top: 20px; }
+        .summary-kv { display: flex; justify-content: space-between; font-size: 0.83rem; padding: 6px 0; border-bottom: 1px solid rgba(148,163,184,0.1); gap: 8px; }
+        .summary-kv span:first-child { color: var(--text-muted); }
+        .summary-kv code { color: #e2e8f0; word-break: break-all; text-align: right; }
+        .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+        .form-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+        @media (max-width: 640px) {
+            .form-grid-2, .form-grid-3 { grid-template-columns: 1fr; }
+        }
+        .provider-pill { font-size: 0.72rem; padding: 2px 8px; border-radius: 99px; background: rgba(56,189,248,0.16); color: #38bdf8; margin-left: 6px; }
+    </style>
+</head>
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                <div>
+                    <a href="/docker" style="font-size:0.82rem; color:#38bdf8; text-decoration:none; display:inline-flex; align-items:center; gap:4px; margin-bottom:4px;">
+                        <i data-lucide="arrow-left" style="width:14px;height:14px;"></i> Back to Docker
+                    </a>
+                    <h1 style="margin:0;">Deploy a Service</h1>
+                    <p style="margin-top:4px;">Heroku / Koyeb-style pipeline with .env bulk import, healthchecks, safe swaps, and auto-tunneling</p>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <div class="source-tabs">
+                    <button type="button" class="source-tab active" id="tabGit" onclick="setSource('git')">
+                        <i data-lucide="git-branch" style="width:15px;height:15px;"></i> Git Repository
+                    </button>
+                    <button type="button" class="source-tab" id="tabImage" onclick="setSource('image')">
+                        <i data-lucide="container" style="width:15px;height:15px;"></i> Docker Image
+                    </button>
+                </div>
+
+                <div class="deploy-grid">
+                    <div>
+                        <!-- Source Card -->
+                        <div class="card" style="margin-bottom:20px;">
+                            <div class="card-header">
+                                <h3><i data-lucide="package" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>1. Source & Build</h3>
+                            </div>
+                            <div class="card-body">
+                                <div id="gitSection">
+                                    <div class="form-group">
+                                        <label>Repository URL <span id="providerBadge"></span></label>
+                                        <input type="text" class="form-control" id="repoUrl" placeholder="https://github.com/user/my-app" oninput="onRepoChange()">
+                                        <small style="color:var(--text-muted);">Public GitHub, GitLab, Codeberg/Gitea, or Bitbucket URL (no git binary needed on Android)</small>
+                                    </div>
+                                    <div class="form-grid-3">
+                                        <div class="form-group">
+                                            <label>Branch</label>
+                                            <input type="text" class="form-control" id="branch" value="main" oninput="refreshSummary()">
+                                        </div>
+                                        <div class="form-group">
+                                            <label>Dockerfile Path</label>
+                                            <input type="text" class="form-control" id="dockerfilePath" value="Dockerfile" placeholder="Dockerfile or api/Dockerfile">
+                                        </div>
+                                        <div class="form-group">
+                                            <label>Build Context</label>
+                                            <input type="text" class="form-control" id="buildContext" value="." placeholder=". or api/">
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div id="imageSection" style="display:none;">
+                                    <div class="form-group">
+                                        <label>Docker Image</label>
+                                        <input type="text" class="form-control" id="imageTag" placeholder="nginx:alpine" oninput="refreshSummary()">
+                                        <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
+                                            <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('nginx:alpine','web',80)">nginx:alpine</button>
+                                            <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('traefik/whoami','whoami',80)">traefik/whoami</button>
+                                            <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('redis:alpine','redis',6379)">redis:alpine</button>
+                                        </div>
+                                    </div>
+                                </div>
+
+                                <div class="form-grid-2" style="margin-top:4px;">
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label>Service Name</label>
+                                        <input type="text" class="form-control" id="serviceName" placeholder="my-app" oninput="nameTouched=true; refreshSummary()">
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label>Restart Policy</label>
+                                        <select class="form-control" id="restartPolicy">
+                                            <option value="unless-stopped">unless-stopped (recommended)</option>
+                                            <option value="always">always</option>
+                                            <option value="on-failure">on-failure</option>
+                                            <option value="no">no</option>
+                                        </select>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Networking & Healthcheck Card -->
+                        <div class="card" style="margin-bottom:20px;">
+                            <div class="card-header">
+                                <h3><i data-lucide="globe" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>2. Networking & Healthcheck</h3>
+                            </div>
+                            <div class="card-body">
+                                <div class="form-grid-2">
+                                    <div class="form-group">
+                                        <label>Public Domain (optional)</label>
+                                        <input type="text" class="form-control" id="tunnelDomain" placeholder="app.hashir.one" oninput="refreshSummary()">
+                                        <small style="color:var(--text-muted);">Auto-wired to Cloudflare Apps Tunnel</small>
+                                    </div>
+                                    <div class="form-group">
+                                        <label>Healthcheck Path</label>
+                                        <input type="text" class="form-control" id="healthPath" value="/" placeholder="/health">
+                                        <small style="color:var(--text-muted);">Probed after start before marking healthy</small>
+                                    </div>
+                                </div>
+                                <div class="form-grid-2">
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label>Internal Container Port</label>
+                                        <input type="number" class="form-control" id="internalPort" placeholder="e.g. 3000 or 80" oninput="refreshSummary()">
+                                        <small style="color:var(--text-muted);">Port your app listens on inside the container</small>
+                                    </div>
+                                    <div class="form-group" style="margin-bottom:0;">
+                                        <label>Host Port (optional)</label>
+                                        <input type="number" class="form-control" id="hostPort" placeholder="Auto-assign (8080–9000)" oninput="refreshSummary()">
+                                        <small style="color:var(--text-muted);">Leave blank for auto-assignment</small>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Environment Variables Card -->
+                        <div class="card" style="margin-bottom:20px;">
+                            <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+                                <h3><i data-lucide="key-round" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>3. Environment Variables <span id="envCountBadge" class="provider-pill">0</span></h3>
+                            </div>
+                            <div class="card-body">
+                                <div class="env-toolbar">
+                                    <button type="button" class="btn btn-primary btn-sm" onclick="toggleImportBox()"><i data-lucide="file-text" style="width:14px;height:14px;"></i> Bulk Import .env</button>
+                                    <label class="btn btn-ghost btn-sm" style="cursor:pointer; margin:0;">
+                                        <i data-lucide="upload" style="width:14px;height:14px;"></i> Upload .env File
+                                        <input type="file" id="envFileInput" accept=".env,.txt,text/plain" style="display:none;" onchange="handleEnvFileUpload(event)">
+                                    </label>
+                                    <button type="button" class="btn btn-ghost btn-sm" onclick="exportEnvCopy()"><i data-lucide="copy" style="width:14px;height:14px;"></i> Copy .env</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" onclick="addEnvRow()"><i data-lucide="plus" style="width:14px;height:14px;"></i> Add Row</button>
+                                    <button type="button" class="btn btn-ghost btn-sm" id="maskToggleBtn" onclick="toggleMaskAll()"><i data-lucide="eye" style="width:14px;height:14px;"></i> Show Secrets</button>
+                                </div>
+
+                                <div class="env-import-box" id="envImportBox">
+                                    <label style="font-size:0.82rem; color:#38bdf8; display:block; margin-bottom:6px;">Paste raw <code>.env</code> contents (supports comments, <code>export</code>, quotes, multiline)</label>
+                                    <textarea class="form-control" id="envRawInput" rows="6" placeholder="NODE_ENV=production&#10;PORT=3000&#10;API_KEY=&quot;secret-value&quot;" style="font-family:'JetBrains Mono',monospace; font-size:0.8rem;"></textarea>
+                                    <div id="envParseWarnings" style="font-size:0.78rem; color:#fbbf24; margin-top:6px;"></div>
+                                    <div style="display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;">
+                                        <button type="button" class="btn btn-primary btn-sm" onclick="importRawEnv('merge')">Merge Into Variables</button>
+                                        <button type="button" class="btn btn-ghost btn-sm" onclick="importRawEnv('replace')">Replace All</button>
+                                        <button type="button" class="btn btn-ghost btn-sm" onclick="toggleImportBox()">Close</button>
+                                    </div>
+                                </div>
+
+                                <div id="envRows"></div>
+                            </div>
+                        </div>
+
+                        <!-- Build Args Card (Git only) -->
+                        <div class="card" id="buildArgsCard" style="margin-bottom:20px;">
+                            <div class="card-header">
+                                <h3><i data-lucide="hammer" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>4. Docker Build Args <span style="font-size:0.75rem; color:var(--text-muted); font-weight:400;">(optional <code>ARG</code>)</span></h3>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="addBuildArgRow()"><i data-lucide="plus" style="width:14px;height:14px;"></i> Add</button>
+                            </div>
+                            <div class="card-body">
+                                <div id="buildArgRows"></div>
+                                <small style="color:var(--text-muted);">Passed to Docker build as <code>--build-arg</code> (e.g. <code>VITE_API_URL</code>, <code>NODE_ENV</code>).</small>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Sticky Review & Deploy Panel -->
+                    <aside class="summary-sticky">
+                        <div class="card">
+                            <div class="card-header">
+                                <h3>Deployment Summary</h3>
+                            </div>
+                            <div class="card-body">
+                                <div class="summary-kv"><span>Source</span><code id="sumSource">Git Repository</code></div>
+                                <div class="summary-kv"><span>Service</span><code id="sumName">—</code></div>
+                                <div class="summary-kv"><span>Target</span><code id="sumTarget">—</code></div>
+                                <div class="summary-kv"><span>Ports</span><code id="sumPorts">Auto → app</code></div>
+                                <div class="summary-kv"><span>Domain</span><code id="sumDomain">Local only</code></div>
+                                <div class="summary-kv"><span>Env Vars</span><code id="sumEnv">0 vars</code></div>
+                                <div id="deployError" style="color:#f87171; font-size:0.82rem; margin-top:10px; display:none;"></div>
+                                <button type="button" class="btn btn-primary" id="submitDeployBtn" onclick="submitDeploy()" style="width:100%; margin-top:16px; justify-content:center;">
+                                    <i data-lucide="rocket" style="width:16px;height:16px;"></i> Deploy Service
+                                </button>
+                                <p style="font-size:0.76rem; color:var(--text-muted); margin-top:10px; line-height:1.5;">
+                                    After clicking Deploy, you'll jump straight to the live build console with step tracking, real-time logs, healthcheck, and rollback safety.
+                                </p>
+                            </div>
+                        </div>
+                    </aside>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        let sourceType = new URLSearchParams(location.search).get('source') === 'image' ? 'image' : 'git';
+        let nameTouched = false;
+        let showSecrets = false;
+        let envVars = [];
+        let buildArgs = [];
+
+        function escHtml(s) {
+            return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+        }
+
+        function setSource(type) {
+            sourceType = type;
+            document.getElementById('tabGit').classList.toggle('active', type === 'git');
+            document.getElementById('tabImage').classList.toggle('active', type === 'image');
+            document.getElementById('gitSection').style.display = type === 'git' ? 'block' : 'none';
+            document.getElementById('imageSection').style.display = type === 'image' ? 'block' : 'none';
+            document.getElementById('buildArgsCard').style.display = type === 'git' ? 'block' : 'none';
+            refreshSummary();
+        }
+
+        function onRepoChange() {
+            const raw = document.getElementById('repoUrl').value.trim();
+            const badge = document.getElementById('providerBadge');
+            let prov = '';
+            if (raw.includes('github.com')) prov = 'GitHub';
+            else if (raw.includes('gitlab')) prov = 'GitLab';
+            else if (raw.includes('codeberg.org')) prov = 'Codeberg';
+            else if (raw.includes('bitbucket.org')) prov = 'Bitbucket';
+            badge.innerHTML = prov ? `<span class="provider-pill">${prov}</span>` : '';
+
+            if (!nameTouched && raw) {
+                const m = raw.replace(/\/+$/, '').replace(/\.git$/, '').split('/').pop();
+                if (m && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/.test(m)) {
+                    document.getElementById('serviceName').value = m.toLowerCase().replace(/[^a-z0-9-]/g, '-');
+                }
+            }
+            refreshSummary();
+        }
+
+        function pickImage(img, name, port) {
+            document.getElementById('imageTag').value = img;
+            if (!nameTouched) document.getElementById('serviceName').value = name;
+            document.getElementById('internalPort').value = port;
+            refreshSummary();
+        }
+
+        function renderEnvRows() {
+            const container = document.getElementById('envRows');
+            document.getElementById('envCountBadge').textContent = String(envVars.filter(v => v.key.trim()).length);
+            if (envVars.length === 0) {
+                container.innerHTML = '<div style="font-size:0.82rem; color:var(--text-muted); padding:6px 0;">No variables yet. Click <strong>Bulk Import .env</strong>, <strong>Upload .env File</strong>, or <strong>Add Row</strong>.</div>';
+                refreshSummary();
+                return;
+            }
+            container.innerHTML = envVars.map((v, i) => `
+                <div class="env-row">
+                    <input class="form-control" placeholder="KEY" value="${escHtml(v.key)}" oninput="envVars[${i}].key=this.value; refreshSummary();">
+                    <input class="form-control" type="${(v.secret && !showSecrets) ? 'password' : 'text'}" placeholder="VALUE" value="${escHtml(v.value)}" oninput="envVars[${i}].value=this.value;">
+                    <button type="button" class="btn btn-ghost btn-sm" title="Toggle secret" onclick="envVars[${i}].secret=!envVars[${i}].secret; renderEnvRows();">
+                        <i data-lucide="${v.secret ? 'lock' : 'unlock'}" style="width:14px;height:14px;color:${v.secret ? '#fbbf24' : 'inherit'};"></i>
+                    </button>
+                    <button type="button" class="btn btn-ghost btn-sm" title="Remove" onclick="envVars.splice(${i},1); renderEnvRows();">
+                        <i data-lucide="x" style="width:14px;height:14px;"></i>
+                    </button>
+                </div>`).join('');
+            lucide.createIcons();
+            refreshSummary();
+        }
+
+        function renderBuildArgRows() {
+            const el = document.getElementById('buildArgRows');
+            el.innerHTML = buildArgs.map((v, i) => `
+                <div class="env-row" style="grid-template-columns:1fr 1.4fr auto;">
+                    <input class="form-control" placeholder="ARG_NAME" value="${escHtml(v.key)}" oninput="buildArgs[${i}].key=this.value;">
+                    <input class="form-control" placeholder="VALUE" value="${escHtml(v.value)}" oninput="buildArgs[${i}].value=this.value;">
+                    <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove build arg" onclick="buildArgs.splice(${i},1); renderBuildArgRows();"><i data-lucide="x" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                </div>`).join('');
+            lucide.createIcons();
+        }
+
+        function addEnvRow() { envVars.push({ key: '', value: '', secret: false }); renderEnvRows(); }
+        function addBuildArgRow() { buildArgs.push({ key: '', value: '', secret: false }); renderBuildArgRows(); }
+        function toggleImportBox() { document.getElementById('envImportBox').classList.toggle('active'); }
+
+        function toggleMaskAll() {
+            showSecrets = !showSecrets;
+            document.getElementById('maskToggleBtn').innerHTML = `<i data-lucide="${showSecrets ? 'eye-off' : 'eye'}" style="width:14px;height:14px;"></i> ${showSecrets ? 'Hide Secrets' : 'Show Secrets'}`;
+            renderEnvRows();
+        }
+
+        async function importRawEnv(mode) {
+            const raw = document.getElementById('envRawInput').value;
+            const res = await API.post('/docker/env/parse', { raw });
+            const warnEl = document.getElementById('envParseWarnings');
+            if (!res.success) {
+                warnEl.textContent = res.error || 'Failed to parse .env';
+                return;
+            }
+            const parsed = res.data.vars || [];
+            warnEl.textContent = (res.data.warnings || []).join(' • ');
+            if (mode === 'replace') {
+                envVars = parsed;
+            } else {
+                const map = new Map(envVars.filter(v => v.key.trim()).map(v => [v.key.trim(), v]));
+                parsed.forEach(v => map.set(v.key, v));
+                envVars = Array.from(map.values());
+            }
+            renderEnvRows();
+            showToast(`Imported ${parsed.length} variable(s)`, 'success');
+            if (!(res.data.warnings || []).length) toggleImportBox();
+        }
+
+        function handleEnvFileUpload(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                document.getElementById('envRawInput').value = reader.result || '';
+                document.getElementById('envImportBox').classList.add('active');
+                importRawEnv('merge');
+            };
+            reader.readAsText(file);
+            e.target.value = '';
+        }
+
+        function exportEnvCopy() {
+            const text = envVars.filter(v => v.key.trim()).map(v => `${v.key.trim()}=${v.value}`).join('\n');
+            navigator.clipboard.writeText(text).then(() => showToast('Copied .env to clipboard', 'success'));
+        }
+
+        function refreshSummary() {
+            const name = document.getElementById('serviceName').value.trim();
+            const dom = document.getElementById('tunnelDomain').value.trim();
+            const hp = document.getElementById('hostPort').value.trim() || 'Auto';
+            const ip = document.getElementById('internalPort').value.trim() || hp;
+            document.getElementById('sumSource').textContent = sourceType === 'git' ? 'Git Repository' : 'Docker Image';
+            document.getElementById('sumName').textContent = name || '—';
+            document.getElementById('sumTarget').textContent = sourceType === 'git'
+                ? ((document.getElementById('branch').value.trim() || 'main') + ' @ repo')
+                : (document.getElementById('imageTag').value.trim() || '—');
+            document.getElementById('sumPorts').textContent = `${hp} → ${ip}`;
+            document.getElementById('sumDomain').textContent = dom ? `https://${dom}` : 'Local only';
+            const count = envVars.filter(v => v.key.trim()).length;
+            document.getElementById('sumEnv').textContent = `${count} var${count === 1 ? '' : 's'}`;
+        }
+
+        async function submitDeploy() {
+            const errEl = document.getElementById('deployError');
+            errEl.style.display = 'none';
+            const btn = document.getElementById('submitDeployBtn');
+            const name = document.getElementById('serviceName').value.trim();
+            const payload = {
+                source_type: sourceType,
+                name: name,
+                repo_url: document.getElementById('repoUrl').value.trim(),
+                branch: document.getElementById('branch').value.trim() || 'main',
+                dockerfile_path: document.getElementById('dockerfilePath').value.trim() || 'Dockerfile',
+                build_context: document.getElementById('buildContext').value.trim() || '.',
+                image: document.getElementById('imageTag').value.trim(),
+                port: parseInt(document.getElementById('hostPort').value, 10) || 0,
+                internal_port: parseInt(document.getElementById('internalPort').value, 10) || 0,
+                tunnel_domain: document.getElementById('tunnelDomain').value.trim(),
+                health_path: document.getElementById('healthPath').value.trim() || '/',
+                restart_policy: document.getElementById('restartPolicy').value,
+                env_vars: envVars.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, secret: !!v.secret })),
+                build_args: buildArgs.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, secret: false })),
+            };
+            btn.disabled = true;
+            btn.textContent = 'Starting deploy...';
+            const res = await API.post('/docker/deploy', payload);
+            if (!res.success) {
+                errEl.textContent = res.error || 'Deploy failed to start';
+                errEl.style.display = 'block';
+                btn.disabled = false;
+                btn.innerHTML = '<i data-lucide="rocket" style="width:16px;height:16px;"></i> Deploy Service';
+                lucide.createIcons();
+                return;
+            }
+            window.location.href = `/docker/apps/${encodeURIComponent(name)}?tab=deployments&deploy=${encodeURIComponent(res.data.deploy_id)}`;
+        }
+
+        setSource(sourceType);
+        renderEnvRows();
+        renderBuildArgRows();
+        lucide.createIcons();
+    </script>
+</body>
+</html>
+{{end}}

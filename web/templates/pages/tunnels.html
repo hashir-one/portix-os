@@ -1,0 +1,456 @@
+{{define "tunnels.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <meta name="description" content="Portix — Tunnel & Domain Manager">
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+
+        <main class="main-content">
+            <div class="page-header">
+                <h1>Tunnel Manager</h1>
+                <p>Manage Cloudflare tunnels and domain routing for all your apps</p>
+            </div>
+
+            <!-- Tunnel Setup Banner (shown when tunnels not created) -->
+            <div id="tunnelSetupBanner" class="card"
+                style="display:none; margin:24px 32px 0; border: 1px solid var(--accent-amber); background: var(--accent-amber-glow);">
+                <div class="card-body"
+                    style="display:flex; align-items:center; justify-content:space-between; gap:16px;">
+                    <div>
+                        <h3 style="margin:0 0 4px 0;"><i data-lucide="alert-triangle"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;color:var(--accent-amber);"></i>
+                            Tunnel Issue Detected</h3>
+                        <p id="tunnelBannerMsg" style="margin:0; font-size:0.85rem; color:var(--text-secondary);">
+                            Tunnels are not configured or have errors. Click the button to set them up.</p>
+                    </div>
+                    <button class="btn btn-primary" id="setupTunnelsBtn" onclick="setupTunnels()"
+                        style="white-space:nowrap;">Setup Tunnels</button>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <!-- Tunnel Status Cards -->
+                <div class="grid-2" style="margin-bottom:20px;">
+                    <div class="tunnel-status-card">
+                        <div class="tunnel-header">
+                            <span class="tunnel-name"><i data-lucide="shield"
+                                    style="width:16px;height:16px;display:inline-block;vertical-align:middle;margin-right:4px;"></i>
+                                Panel Tunnel (#1)</span>
+                            <span class="badge" id="panelTunnelBadge">Loading</span>
+                        </div>
+                        <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:12px;">
+                            Dedicated tunnel for panel access, supervised in-process by Portix Server with auto-restart.
+                        </p>
+                        <div style="display:flex; gap:8px;">
+                            <button class="btn btn-ghost btn-sm"
+                                onclick="controlService('portix-panel-tunnel', 'restart')"><i
+                                    data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Restart</button>
+                            <button class="btn btn-ghost btn-sm" onclick="viewLogs('panel')"><i
+                                    data-lucide="scroll-text" style="width:14px;height:14px;"></i> Logs</button>
+                        </div>
+                        <div id="panelTunnelErr"
+                            style="display:none;margin-top:8px;font-size:0.78rem;color:#ef4444;background:rgba(239,68,68,0.1);padding:6px 10px;border-radius:6px">
+                        </div>
+                    </div>
+
+                    <div class="tunnel-status-card">
+                        <div class="tunnel-header">
+                            <span class="tunnel-name"><i data-lucide="globe"
+                                    style="width:16px;height:16px;display:inline-block;vertical-align:middle;margin-right:4px;"></i>
+                                App Tunnel (#2)</span>
+                            <span class="badge" id="appsTunnelBadge">Loading</span>
+                        </div>
+                        <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:12px;">
+                            Routes all hosted sites and containers to their domains.
+                        </p>
+                        <div style="display:flex; gap:8px;">
+                            <button class="btn btn-ghost btn-sm"
+                                onclick="controlService('portix-apps-tunnel', 'restart')"><i
+                                    data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Restart</button>
+                            <button class="btn btn-ghost btn-sm" onclick="viewLogs('apps')"><i data-lucide="scroll-text"
+                                    style="width:14px;height:14px;"></i> Logs</button>
+                        </div>
+                        <div id="appsTunnelErr"
+                            style="display:none;margin-top:8px;font-size:0.78rem;color:#ef4444;background:rgba(239,68,68,0.1);padding:6px 10px;border-radius:6px">
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Cloudflare Config -->
+                <div class="card" style="margin-bottom:24px;">
+                    <div class="card-header">
+                        <h3><i data-lucide="cloud"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Cloudflare Configuration</h3>
+                        <button class="btn btn-ghost btn-sm" id="cfEditBtn" onclick="toggleCFConfig()">Edit</button>
+                    </div>
+                    <!-- Display View -->
+                    <div class="card-body" id="cfConfigDisplay">
+                        <div class="grid-3">
+                            <div>
+                                <div
+                                    style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; margin-bottom:4px;">
+                                    API Token</div>
+                                <div id="cfToken" style="font-family:'JetBrains Mono', monospace; font-size:0.85rem;">--
+                                </div>
+                            </div>
+                            <div>
+                                <div
+                                    style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; margin-bottom:4px;">
+                                    Zone</div>
+                                <div id="cfZone">--</div>
+                            </div>
+                            <div>
+                                <div
+                                    style="font-size:0.75rem; color:var(--text-muted); text-transform:uppercase; margin-bottom:4px;">
+                                    Panel Domain</div>
+                                <div id="cfPanelDomain" style="color:var(--text-accent);">--</div>
+                            </div>
+                        </div>
+                    </div>
+                    <!-- Edit Form (hidden by default) -->
+                    <div class="card-body" id="cfConfigEdit" style="display:none;">
+                        <div class="grid-2" style="gap:12px;">
+                            <div class="form-group">
+                                <label>API Token</label>
+                                <input type="text" class="form-control" id="cfEditToken"
+                                    placeholder="Cloudflare API Token">
+                            </div>
+                            <div class="form-group">
+                                <label>Account ID</label>
+                                <input type="text" class="form-control" id="cfEditAccountId" placeholder="Account ID">
+                            </div>
+                            <div class="form-group">
+                                <label>Zone ID</label>
+                                <input type="text" class="form-control" id="cfEditZoneId" placeholder="Zone ID">
+                            </div>
+                            <div class="form-group">
+                                <label>Zone Name</label>
+                                <input type="text" class="form-control" id="cfEditZoneName" placeholder="example.com">
+                            </div>
+                            <div class="form-group">
+                                <label>Panel Domain</label>
+                                <input type="text" class="form-control" id="cfEditPanelDomain"
+                                    placeholder="panel.example.com">
+                            </div>
+                        </div>
+                        <div style="display:flex; gap:8px; margin-top:12px;">
+                            <button class="btn btn-primary btn-sm" onclick="saveCFConfig()">Save</button>
+                            <button class="btn btn-ghost btn-sm" onclick="toggleCFConfig()">Cancel</button>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Ingress Rules Table -->
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="git-branch"
+                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                            Ingress Rules</h3>
+                        <button class="btn btn-primary btn-sm" onclick="showAddIngressModal()">+ Add Rule</button>
+                    </div>
+                    <div class="card-body">
+                        <div class="table-container">
+                            <table class="ingress-table" id="ingressTable">
+                                <thead>
+                                    <tr>
+                                        <th>Domain</th>
+                                        <th>Target</th>
+                                        <th>Type</th>
+                                        <th>Status</th>
+                                        <th>Actions</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="ingressBody">
+                                    <tr>
+                                        <td colspan="5" class="empty-state">
+                                            <div class="spinner" style="margin:0 auto;"></div>
+                                            <p style="margin-top:8px;">Loading ingress rules...</p>
+                                        </td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Add Ingress Rule Modal -->
+    <div class="modal-overlay" id="addIngressModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3>Add Ingress Rule</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('addIngressModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="form-group">
+                    <label for="ingressDomain">Domain</label>
+                    <input type="text" class="form-control" id="ingressDomain" placeholder="app.yourdomain.com">
+                </div>
+                <div class="form-group">
+                    <label for="ingressPort">Local Port</label>
+                    <input type="number" class="form-control" id="ingressPort" placeholder="8080">
+                </div>
+                <div class="form-group">
+                    <label for="ingressType">App Type</label>
+                    <select class="form-control" id="ingressType">
+                        <option value="custom">Custom</option>
+                        <option value="site">PHP Site</option>
+                        <option value="docker">Docker Container</option>
+                    </select>
+                </div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('addIngressModal')">Cancel</button>
+                <button class="btn btn-primary" onclick="addIngressRule()">Add Rule</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        // Load tunnel status
+        async function loadTunnelStatus() {
+            const data = await API.get('/tunnels/status');
+            if (!data.success) return;
+
+            const s = data.data;
+            updateTunnelCard('panelTunnel', s.panel_tunnel);
+            updateTunnelCard('appsTunnel', s.apps_tunnel);
+
+            // Show setup/repair banner if neither tunnel is healthy
+            const banner = document.getElementById('tunnelSetupBanner');
+            const hasErrors = s.panel_tunnel.last_error || s.apps_tunnel.last_error;
+            const neitherRunning = !s.panel_tunnel.running && !s.apps_tunnel.running;
+
+            if (hasErrors || neitherRunning) {
+                // Collect all unique errors to display
+                const errors = [s.panel_tunnel.last_error, s.apps_tunnel.last_error]
+                    .filter(Boolean)
+                    .filter((v, i, a) => a.indexOf(v) === i);
+
+                const bannerMsg = document.getElementById('tunnelBannerMsg');
+                if (bannerMsg) {
+                    bannerMsg.textContent = errors.length > 0
+                        ? errors[0]
+                        : 'Tunnels are not running. Click the button to configure them.';
+                }
+                const bannerBtn = document.getElementById('setupTunnelsBtn');
+                if (bannerBtn) bannerBtn.textContent = hasErrors ? '🔧 Repair Tunnels' : 'Setup Tunnels';
+                banner.style.display = 'block';
+            } else {
+                banner.style.display = 'none';
+            }
+        }
+
+        // Update a tunnel status card badge + inline error
+        function updateTunnelCard(tunnelKey, info) {
+            const badgeId = tunnelKey === 'panelTunnel' ? 'panelTunnelBadge' : 'appsTunnelBadge';
+            const errId = tunnelKey === 'panelTunnel' ? 'panelTunnelErr' : 'appsTunnelErr';
+            const badge = document.getElementById(badgeId);
+            const errEl = document.getElementById(errId);
+
+            if (!badge) return;
+
+            if (info.healthy) {
+                badge.className = 'badge badge-success';
+                badge.textContent = 'Connected ✓';
+            } else if (info.running && info.last_error) {
+                badge.className = 'badge badge-warning';
+                badge.textContent = 'Error';
+            } else if (info.running) {
+                badge.className = 'badge badge-warning';
+                badge.textContent = 'Connecting…';
+            } else {
+                badge.className = 'badge badge-danger';
+                badge.textContent = 'Disconnected';
+            }
+
+            if (errEl) {
+                errEl.style.display = info.last_error ? 'block' : 'none';
+                errEl.textContent = info.last_error || '';
+            }
+        }
+
+        // Load Cloudflare config
+        async function loadCFConfig() {
+            const data = await API.get('/tunnels/cloudflare');
+            if (!data.success) return;
+            document.getElementById('cfToken').textContent = data.data.api_token || 'Not configured';
+            document.getElementById('cfZone').textContent = data.data.zone_name || 'Not configured';
+            document.getElementById('cfPanelDomain').textContent = data.data.panel_domain || 'Not configured';
+        }
+
+        // Load ingress rules
+        async function loadIngressRules() {
+            const data = await API.get('/tunnels/ingress');
+            const body = document.getElementById('ingressBody');
+
+            if (!data.success || !data.data || data.data.length === 0) {
+                body.innerHTML = '<tr><td colspan="5"><div class="empty-state"><p>No ingress rules yet. Add a site or Docker app to auto-create rules.</p></div></td></tr>';
+                return;
+            }
+
+            body.innerHTML = data.data.map(r => {
+                const dSafe = escHtml(r.domain);
+                return `
+                <tr>
+                    <td><span class="domain">${dSafe}</span></td>
+                    <td><span class="target">${escHtml(r.target)}</span></td>
+                    <td><span class="badge badge-info">${escHtml(r.app_type)}</span></td>
+                    <td><span class="badge ${r.enabled ? 'badge-success' : 'badge-danger'}">${r.enabled ? 'Active' : 'Disabled'}</span></td>
+                    <td>
+                        <button type="button" class="btn btn-ghost btn-sm ing-del-btn" data-domain="${dSafe}" aria-label="Remove ingress ${dSafe}"><i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                    </td>
+                </tr>`;
+            }).join('');
+            lucide.createIcons();
+        }
+
+        document.addEventListener('click', (e) => {
+            const btn = e.target.closest('.ing-del-btn');
+            if (btn) removeIngress(btn.dataset.domain);
+        });
+
+        // Add ingress rule
+        async function addIngressRule() {
+            const domain = document.getElementById('ingressDomain').value;
+            const port = parseInt(document.getElementById('ingressPort').value);
+            const appType = document.getElementById('ingressType').value;
+
+            if (!domain || !port) {
+                showToast('Domain and port are required', 'error');
+                return;
+            }
+
+            const data = await API.post('/tunnels/ingress', { domain, port, app_type: appType, app_id: 0 });
+            if (data.success) {
+                showToast('Ingress rule added: ' + domain, 'success');
+                closeModal('addIngressModal');
+                loadIngressRules();
+            } else {
+                showToast(data.error || 'Failed to add rule', 'error');
+            }
+        }
+
+        // Remove ingress rule
+        async function removeIngress(domain) {
+            if (!confirm('Remove ingress rule for ' + domain + '?')) return;
+            const data = await API.delete('/tunnels/ingress/' + domain);
+            if (data.success) {
+                showToast('Removed: ' + domain, 'success');
+                loadIngressRules();
+            } else {
+                showToast(data.error || 'Failed', 'error');
+            }
+        }
+
+        // Service control
+        async function controlService(name, action) {
+            const data = await API.post('/services/' + name + '/' + action, {});
+            if (data.success) {
+                showToast(name + ' ' + action + ' successful', 'success');
+                setTimeout(loadTunnelStatus, 2000);
+            } else {
+                showToast(data.error, 'error');
+            }
+        }
+
+        function showAddIngressModal() {
+            document.getElementById('addIngressModal').classList.add('active');
+        }
+
+        // Toggle Cloudflare config edit form
+        let cfEditing = false;
+        async function toggleCFConfig() {
+            cfEditing = !cfEditing;
+            document.getElementById('cfConfigDisplay').style.display = cfEditing ? 'none' : 'block';
+            document.getElementById('cfConfigEdit').style.display = cfEditing ? 'block' : 'none';
+            document.getElementById('cfEditBtn').textContent = cfEditing ? 'Cancel' : 'Edit';
+
+            if (cfEditing) {
+                // Pre-fill form with current values
+                const data = await API.get('/tunnels/cloudflare');
+                if (data.success && data.data) {
+                    document.getElementById('cfEditToken').value = data.data.api_token || '';
+                    document.getElementById('cfEditAccountId').value = data.data.account_id || '';
+                    document.getElementById('cfEditZoneId').value = data.data.zone_id || '';
+                    document.getElementById('cfEditZoneName').value = data.data.zone_name || '';
+                    document.getElementById('cfEditPanelDomain').value = data.data.panel_domain || '';
+                }
+            }
+        }
+
+        // Save Cloudflare config
+        async function saveCFConfig() {
+            const payload = {
+                api_token: document.getElementById('cfEditToken').value,
+                account_id: document.getElementById('cfEditAccountId').value,
+                zone_id: document.getElementById('cfEditZoneId').value,
+                zone_name: document.getElementById('cfEditZoneName').value,
+                panel_domain: document.getElementById('cfEditPanelDomain').value,
+            };
+
+            const data = await API.put('/tunnels/cloudflare', payload);
+            if (data.success) {
+                showToast('Cloudflare configuration saved', 'success');
+                cfEditing = false;
+                document.getElementById('cfConfigDisplay').style.display = 'block';
+                document.getElementById('cfConfigEdit').style.display = 'none';
+                document.getElementById('cfEditBtn').textContent = 'Edit';
+                loadCFConfig();
+            } else {
+                showToast(data.error || 'Failed to save', 'error');
+            }
+        }
+
+        // Setup tunnels via API
+        async function setupTunnels() {
+            const btn = document.getElementById('setupTunnelsBtn');
+            btn.disabled = true;
+            btn.textContent = 'Setting up...';
+
+            const data = await API.post('/tunnels/setup', {});
+            if (data.success) {
+                showToast('Tunnels created successfully! Services are starting...', 'success');
+                document.getElementById('tunnelSetupBanner').style.display = 'none';
+                setTimeout(loadTunnelStatus, 3000);
+            } else {
+                showToast(data.error || 'Tunnel setup failed', 'error');
+                btn.disabled = false;
+                btn.textContent = 'Setup Tunnels';
+            }
+        }
+
+        // View tunnel logs
+        function viewLogs(type) {
+            showToast('Opening logs for ' + type + ' tunnel...', 'info');
+            window.open('/terminal', '_blank');
+        }
+
+        // Init
+        loadTunnelStatus();
+        loadCFConfig();
+        loadIngressRules();
+        setInterval(loadTunnelStatus, 15000);
+        lucide.createIcons();
+    </script>
+</body>
+
+</html>
+{{end}}

@@ -1,0 +1,194 @@
+{{define "dashboard.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <meta name="description" content="Portix Dashboard — System Overview">
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+
+        <main class="main-content">
+            <div class="page-header">
+                <div>
+                    <h1>Dashboard</h1>
+                    <p>Server overview and system health</p>
+                </div>
+                <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                    <span class="chip-live" id="hostLiveChip">Live</span>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <!-- Telemetry Stat Cards -->
+                <div class="stats-grid" id="statsGrid">
+                    <div class="stat-card">
+                        <div class="stat-card-top">
+                            <span class="stat-label" id="cpuLabel">CPU Scaling</span>
+                            <div class="stat-icon cpu" aria-hidden="true"><i data-lucide="cpu" style="width:17px;height:17px;"></i></div>
+                        </div>
+                        <div class="stat-value" id="cpuValue">--</div>
+                        <div id="cpuSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">Avg clock governor</div>
+                        <div class="stat-bar">
+                            <div class="stat-bar-fill cpu" id="cpuBar" style="width: 0%"></div>
+                        </div>
+                    </div>
+
+                    <div class="stat-card">
+                        <div class="stat-card-top">
+                            <span class="stat-label">Memory Usage</span>
+                            <div class="stat-icon ram" aria-hidden="true"><i data-lucide="memory-stick" style="width:17px;height:17px;"></i></div>
+                        </div>
+                        <div class="stat-value" id="ramValue">--</div>
+                        <div id="ramSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">--</div>
+                        <div class="stat-bar">
+                            <div class="stat-bar-fill ram" id="ramBar" style="width: 0%"></div>
+                        </div>
+                    </div>
+
+                    <div class="stat-card">
+                        <div class="stat-card-top">
+                            <span class="stat-label">Storage Usage</span>
+                            <div class="stat-icon disk" aria-hidden="true"><i data-lucide="hard-drive" style="width:17px;height:17px;"></i></div>
+                        </div>
+                        <div class="stat-value" id="diskValue">--</div>
+                        <div id="diskSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">--</div>
+                        <div class="stat-bar">
+                            <div class="stat-bar-fill disk" id="diskBar" style="width: 0%"></div>
+                        </div>
+                    </div>
+
+                    <div class="stat-card">
+                        <div class="stat-card-top">
+                            <span class="stat-label">Network I/O</span>
+                            <div class="stat-icon network" aria-hidden="true"><i data-lucide="arrow-up-down" style="width:17px;height:17px;"></i></div>
+                        </div>
+                        <div class="stat-value" id="networkValue" style="font-size:1.12rem; padding-top:6px;">--</div>
+                        <div id="netSub" style="font-size:0.75rem; color:var(--text-muted); margin-top:6px;">TrafficStats total</div>
+                        <div class="stat-bar">
+                            <div class="stat-bar-fill network" id="networkBar" style="width: 0%"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- System Info + Services -->
+                <div class="grid-2" style="margin-bottom:20px;">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>System Information</h3>
+                            <span class="badge badge-success live-indicator">Live</span>
+                        </div>
+                        <div class="card-body" style="padding:8px 0;">
+                            <table>
+                                <tr>
+                                    <td style="color:var(--text-muted); width:36%;">Device</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysHostname">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">OS</td>
+                                    <td style="color:var(--text-primary); text-align:right;" id="sysPlatform">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">Kernel</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysKernel">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">Uptime</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysUptime">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">SoC / CPU</td>
+                                    <td style="color:var(--text-primary); text-align:right;" id="sysCPU">--</td>
+                                </tr>
+                                <tr id="sysBatteryRow" style="display:none;">
+                                    <td style="color:var(--text-muted);">Battery / Thermal</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysBattery">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">Load Average</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysLoad">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">RAM</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysRAM">--</td>
+                                </tr>
+                                <tr>
+                                    <td style="color:var(--text-muted);">Swap</td>
+                                    <td class="mono" style="color:var(--text-primary); text-align:right;" id="sysSwap">--</td>
+                                </tr>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header">
+                            <h3>Services</h3>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="loadServices()">
+                                <i data-lucide="refresh-cw" style="width:13px;height:13px;" aria-hidden="true"></i> Refresh
+                            </button>
+                        </div>
+                        <div class="card-body">
+                            <div class="services-grid" id="servicesGrid">
+                                <div class="empty-state" style="padding:20px; grid-column:1/-1;">
+                                    <div class="spinner" style="margin:0 auto;"></div>
+                                    <p style="margin-top:8px;">Loading services...</p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Cloudflare Tunnels -->
+                <div class="card">
+                    <div class="card-header">
+                        <h3><i data-lucide="cable" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i>Cloudflare Tunnels</h3>
+                        <a href="/tunnels" class="btn btn-ghost btn-sm">
+                            Manage <i data-lucide="arrow-right" style="width:13px;height:13px;" aria-hidden="true"></i>
+                        </a>
+                    </div>
+                    <div class="card-body" id="tunnelStatusArea">
+                        <div class="grid-2">
+                            <div class="tunnel-status-card">
+                                <div class="tunnel-header">
+                                    <span class="tunnel-name">
+                                        <i data-lucide="shield" style="width:15px;height:15px;color:var(--accent-primary);" aria-hidden="true"></i>
+                                        Panel Tunnel
+                                    </span>
+                                    <span class="badge" id="panelTunnelBadge">--</span>
+                                </div>
+                                <p style="font-size:0.84rem; color:var(--text-muted);">Routes the control panel UI to your domain</p>
+                            </div>
+                            <div class="tunnel-status-card">
+                                <div class="tunnel-header">
+                                    <span class="tunnel-name">
+                                        <i data-lucide="globe" style="width:15px;height:15px;color:var(--accent-secondary);" aria-hidden="true"></i>
+                                        App Tunnel
+                                    </span>
+                                    <span class="badge" id="appsTunnelBadge">--</span>
+                                </div>
+                                <p style="font-size:0.84rem; color:var(--text-muted);">Routes all hosted sites and containers through Cloudflare</p>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/dashboard.js?v=glass2"></script>
+    <script>lucide.createIcons();</script>
+</body>
+
+</html>
+{{end}}

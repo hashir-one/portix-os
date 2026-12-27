@@ -1,0 +1,452 @@
+{{define "docker_app.html"}}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{.Title}}</title>
+    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .app-tabs { display:flex; gap:6px; flex-wrap:wrap; border-bottom:1px solid var(--border-color); margin-bottom:20px; padding-bottom:10px; }
+        .app-tab { padding:8px 14px; border-radius:var(--radius-sm); border:1px solid transparent; background:transparent; color:var(--text-muted); cursor:pointer; font-size:0.85rem; font-weight:500; display:inline-flex; align-items:center; gap:6px; }
+        .app-tab:hover { color:var(--text-primary); background:var(--glass-subcard); }
+        .app-tab.active { background:rgba(56,189,248,0.14); border-color:rgba(56,189,248,0.34); color:#e0f2fe; }
+        .tab-panel { display:none; }
+        .tab-panel.active { display:block; }
+        .stepper { display:grid; grid-template-columns:repeat(5, 1fr); gap:8px; margin-bottom:12px; }
+        @media (max-width:720px) { .stepper { grid-template-columns:repeat(2, 1fr); } }
+        .step-pill { padding:8px 10px; border-radius:var(--radius-sm); border:1px solid var(--border-color); background:var(--glass-subcard); font-size:0.76rem; font-weight:500; color:var(--text-muted); }
+        .step-pill.active { border-color:var(--border-active); color:#e0f2fe; background:var(--accent-glow); }
+        .step-pill.done { border-color:rgba(52,211,153,0.35); color:#6ee7b7; background:var(--accent-green-glow); }
+        .step-pill.warn { border-color:rgba(251,191,36,0.38); color:#fcd34d; background:var(--accent-amber-glow); }
+        .step-pill.failed { border-color:rgba(248,113,113,0.38); color:#fca5a5; background:var(--accent-red-glow); }
+        .console { background:var(--bg-canvas); border:1px solid var(--border-color); border-radius:var(--radius-md); padding:14px; font-family:var(--font-mono); font-size:0.78rem; color:#cbd5e1; max-height:420px; overflow-y:auto; white-space:pre-wrap; word-break:break-all; line-height:1.65; }
+        .env-row { display:grid; grid-template-columns:1fr 1.4fr auto auto; gap:8px; margin-bottom:8px; align-items:center; }
+        .env-row input { font-family:var(--font-mono); font-size:0.82rem; }
+        .history-item { border:1px solid var(--border-color); border-radius:var(--radius-md); padding:12px 14px; margin-bottom:10px; background:var(--glass-subcard); cursor:pointer; }
+        .history-item:hover { border-color:var(--border-active); }
+        .info-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:14px; }
+        .info-box { padding:16px; border-radius:var(--radius-md); border:1px solid var(--border-color); box-shadow:var(--specular-soft); background:var(--glass-card); backdrop-filter:blur(16px); }
+        .info-box .lbl { font-size:0.74rem; color:var(--text-muted); margin-bottom:4px; text-transform:uppercase; letter-spacing:0.04em; }
+        .info-box .val { font-size:0.96rem; font-weight:600; word-break:break-all; font-variant-numeric:tabular-nums; }
+        .form-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+        @media (max-width:640px) { .form-grid-2 { grid-template-columns:1fr; } }
+    </style>
+</head>
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px;">
+                <div>
+                    <a href="/docker" style="font-size:0.82rem; color:#38bdf8; text-decoration:none; display:inline-flex; align-items:center; gap:4px; margin-bottom:4px;">
+                        <i data-lucide="arrow-left" style="width:14px;height:14px;"></i> All Services
+                    </a>
+                    <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                        <h1 style="margin:0;">{{.AppName}}</h1>
+                        <span class="badge" id="appStateBadge">Loading...</span>
+                    </div>
+                    <p id="appSubtitle" style="margin-top:4px; font-size:0.86rem;"></p>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;" id="headerActions">
+                    <button class="btn btn-primary btn-sm" id="redeployBtn" onclick="triggerRedeploy('redeploy', false)"><i data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Redeploy</button>
+                    <button class="btn btn-ghost btn-sm" id="openSiteBtn" style="display:none;" onclick="openLiveSite()"><i data-lucide="external-link" style="width:14px;height:14px;"></i> Open Site</button>
+                    <button class="btn btn-ghost btn-sm" onclick="ctAction('restart')"><i data-lucide="rotate-cw" style="width:14px;height:14px;"></i> Restart</button>
+                    <button class="btn btn-ghost btn-sm" id="togglePowerBtn" onclick="togglePower()">Stop</button>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <div class="app-tabs">
+                    <button class="app-tab active" data-tab="overview" onclick="switchTab('overview')"><i data-lucide="layout-dashboard" style="width:14px;height:14px;"></i> Overview</button>
+                    <button class="app-tab" data-tab="deployments" onclick="switchTab('deployments')"><i data-lucide="rocket" style="width:14px;height:14px;"></i> Deployments</button>
+                    <button class="app-tab" data-tab="logs" onclick="switchTab('logs')"><i data-lucide="scroll-text" style="width:14px;height:14px;"></i> Runtime Logs</button>
+                    <button class="app-tab" data-tab="env" onclick="switchTab('env')"><i data-lucide="key-round" style="width:14px;height:14px;"></i> Environment</button>
+                    <button class="app-tab" data-tab="settings" onclick="switchTab('settings')"><i data-lucide="settings" style="width:14px;height:14px;"></i> Settings</button>
+                </div>
+
+                <!-- OVERVIEW -->
+                <section class="tab-panel active" id="panel-overview">
+                    <div class="info-grid" id="overviewGrid"></div>
+                    <div class="card" style="margin-top:20px;">
+                        <div class="card-header"><h3>Latest Deployment</h3></div>
+                        <div class="card-body" id="latestDeployCard"><p style="color:var(--text-muted);">No deployments recorded yet.</p></div>
+                    </div>
+                </section>
+
+                <!-- DEPLOYMENTS -->
+                <section class="tab-panel" id="panel-deployments">
+                    <div class="card" style="margin-bottom:20px;" id="liveDeployCard">
+                        <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+                            <div>
+                                <h3 id="liveDeployTitle" style="margin:0;">Deployment Console</h3>
+                                <small id="liveDeployStep" style="color:var(--text-secondary);">Select a deployment or click Redeploy</small>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:10px;">
+                                <span id="liveDeployElapsed" style="font-family:'JetBrains Mono',monospace; color:#38bdf8; font-size:0.86rem;">00:00</span>
+                                <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('liveDeployLog').textContent)">Copy Log</button>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <div class="stepper" id="liveStepper">
+                                <div class="step-pill" id="st-clone">1. Fetch Repo</div>
+                                <div class="step-pill" id="st-build">2. Build Image</div>
+                                <div class="step-pill" id="st-start">3. Swap App</div>
+                                <div class="step-pill" id="st-health">4. Healthcheck</div>
+                                <div class="step-pill" id="st-tunnel">5. Tunnel</div>
+                            </div>
+                            <div class="console" id="liveDeployLog">Waiting for deployment log...</div>
+                        </div>
+                    </div>
+
+                    <div class="card">
+                        <div class="card-header"><h3>Deployment History</h3></div>
+                        <div class="card-body" id="historyList"></div>
+                    </div>
+                </section>
+
+                <!-- RUNTIME LOGS -->
+                <section class="tab-panel" id="panel-logs">
+                    <div class="card">
+                        <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+                            <h3>Container Logs (stdout / stderr)</h3>
+                            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                                <select class="form-control" id="logTailSelect" style="width:auto;" onchange="loadRuntimeLogs()">
+                                    <option value="100">Last 100</option>
+                                    <option value="300" selected>Last 300</option>
+                                    <option value="1000">Last 1000</option>
+                                </select>
+                                <button class="btn btn-ghost btn-sm" id="autoLogBtn" onclick="toggleAutoLog()">Auto-refresh: ON</button>
+                                <button class="btn btn-ghost btn-sm" onclick="loadRuntimeLogs()">Refresh</button>
+                                <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('runtimeLogs').textContent)">Copy</button>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <div class="console" id="runtimeLogs">Loading logs...</div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- ENVIRONMENT -->
+                <section class="tab-panel" id="panel-env">
+                    <div class="card">
+                        <div class="card-header" style="flex-wrap:wrap; gap:8px;">
+                            <h3>Environment Variables</h3>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <button class="btn btn-ghost btn-sm" onclick="document.getElementById('appEnvImport').style.display = document.getElementById('appEnvImport').style.display === 'none' ? 'block' : 'none';">Bulk Import .env</button>
+                                <label class="btn btn-ghost btn-sm" style="cursor:pointer; margin:0;">
+                                    Upload .env
+                                    <input type="file" accept=".env,.txt,text/plain" style="display:none;" onchange="uploadEnv(event)">
+                                </label>
+                                <button class="btn btn-ghost btn-sm" onclick="copyText(envVars.filter(v=>v.key).map(v=>v.key+'='+v.value).join('\n'))">Copy .env</button>
+                                <button class="btn btn-ghost btn-sm" onclick="showSecrets=!showSecrets; renderEnv();">Toggle Secrets</button>
+                                <button class="btn btn-ghost btn-sm" onclick="envVars.push({key:'',value:'',secret:false}); renderEnv();">+ Row</button>
+                            </div>
+                        </div>
+                        <div class="card-body">
+                            <div id="appEnvImport" style="display:none; margin-bottom:14px; padding:12px; border:1px solid rgba(56,189,248,0.35); border-radius:10px;">
+                                <textarea class="form-control" id="appEnvRaw" rows="5" placeholder="KEY=VALUE" style="font-family:'JetBrains Mono',monospace; font-size:0.8rem;"></textarea>
+                                <div id="appEnvWarn" style="font-size:0.78rem; color:#fbbf24; margin-top:6px;"></div>
+                                <div style="display:flex; gap:8px; margin-top:8px;">
+                                    <button class="btn btn-primary btn-sm" onclick="parseIntoEnv('merge')">Merge</button>
+                                    <button class="btn btn-ghost btn-sm" onclick="parseIntoEnv('replace')">Replace All</button>
+                                </div>
+                            </div>
+                            <div id="appEnvRows"></div>
+                            <div style="display:flex; gap:8px; margin-top:14px; flex-wrap:wrap;" id="envSaveBar">
+                                <button class="btn btn-ghost" onclick="saveAppSettings(false)">Save Only</button>
+                                <button class="btn btn-primary" onclick="saveEnvAndRollout()">Save & Restart with New Env</button>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+
+                <!-- SETTINGS -->
+                <section class="tab-panel" id="panel-settings">
+                    <div class="card" style="margin-bottom:20px;">
+                        <div class="card-header"><h3>Service Configuration</h3></div>
+                        <div class="card-body" id="settingsFormWrap">
+                            <div class="form-grid-2">
+                                <div class="form-group"><label>Repository URL</label><input class="form-control" id="sRepo"></div>
+                                <div class="form-group"><label>Branch</label><input class="form-control" id="sBranch"></div>
+                                <div class="form-group"><label>Dockerfile Path</label><input class="form-control" id="sDockerfile"></div>
+                                <div class="form-group"><label>Build Context</label><input class="form-control" id="sContext"></div>
+                                <div class="form-group"><label>Host Port</label><input type="number" class="form-control" id="sHostPort"></div>
+                                <div class="form-group"><label>Internal Port</label><input type="number" class="form-control" id="sInternalPort"></div>
+                                <div class="form-group"><label>Tunnel Domain</label><input class="form-control" id="sDomain"></div>
+                                <div class="form-group"><label>Healthcheck Path</label><input class="form-control" id="sHealth"></div>
+                            </div>
+                            <div class="form-group">
+                                <label>Restart Policy</label>
+                                <select class="form-control" id="sRestart" style="max-width:260px;">
+                                    <option value="unless-stopped">unless-stopped</option>
+                                    <option value="always">always</option>
+                                    <option value="on-failure">on-failure</option>
+                                    <option value="no">no</option>
+                                </select>
+                            </div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                <button class="btn btn-ghost" onclick="saveAppSettings(false)">Save Settings</button>
+                                <button class="btn btn-primary" onclick="saveAppSettings(true)">Save & Redeploy</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="card" style="border-color:rgba(239,68,68,0.35);">
+                        <div class="card-header"><h3 style="color:#f87171;">Danger Zone</h3></div>
+                        <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
+                            <div style="font-size:0.86rem; color:var(--text-secondary);">Removes container, Cloudflare tunnel route, port reservation, cloned repo, and deploy history.</div>
+                            <button class="btn btn-ghost" style="color:#f87171; border-color:rgba(239,68,68,0.4);" onclick="deleteApp()">Delete Service</button>
+                        </div>
+                    </div>
+                </section>
+            </div>
+        </main>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=glass2"></script>
+    <script>
+        const appName = {{.AppName}};
+        let appData = null;
+        let isManaged = false;
+        let envVars = [];
+        let showSecrets = false;
+        let deployPoll = null;
+        let logPoll = null;
+        let autoLog = true;
+
+        function escHtml(s) {
+            return String(s ?? '').replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch]));
+        }
+        function fmtElapsed(sec) {
+            const s = Math.max(0, parseInt(sec || 0, 10));
+            return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+        }
+        function copyText(t) { navigator.clipboard.writeText(t || '').then(() => showToast('Copied!', 'success')); }
+
+        function switchTab(tab) {
+            document.querySelectorAll('.app-tab').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+            document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('active', p.id === 'panel-' + tab));
+            if (tab === 'logs') loadRuntimeLogs();
+            if (tab === 'logs' && autoLog && !logPoll) logPoll = setInterval(loadRuntimeLogs, 4000);
+            if (tab !== 'logs' && logPoll) { clearInterval(logPoll); logPoll = null; }
+        }
+
+        function setStep(key, st, label) {
+            const el = document.getElementById('st-' + key);
+            if (!el) return;
+            el.className = 'step-pill ' + (st || 'pending');
+            const icons = { done:'✓ ', active:'⟳ ', warn:'⚠ ', failed:'✗ ', skipped:'– ', pending:'' };
+            el.textContent = (icons[st] || '') + label;
+        }
+
+        function renderDeploy(d) {
+            if (!d) return;
+            document.getElementById('liveDeployTitle').textContent = `Deploy ${d.id || ''}`;
+            document.getElementById('liveDeployStep').textContent = d.step || d.status || '';
+            document.getElementById('liveDeployElapsed').textContent = fmtElapsed(d.elapsed_sec);
+            const st = d.steps || {};
+            setStep('clone', st.clone, '1. Fetch Repo');
+            setStep('build', st.build, '2. Build Image');
+            setStep('start', st.start, '3. Swap App');
+            setStep('health', st.health, '4. Healthcheck');
+            setStep('tunnel', st.tunnel, '5. Tunnel');
+            const logEl = document.getElementById('liveDeployLog');
+            logEl.textContent = d.log || '(no output yet)';
+            logEl.scrollTop = logEl.scrollHeight;
+        }
+
+        async function loadApp() {
+            const res = await API.get('/docker/apps/' + encodeURIComponent(appName));
+            if (!res.success) {
+                document.getElementById('overviewGrid').innerHTML = `<div class="info-box"><div class="val">${escHtml(res.error || 'App not found')}</div></div>`;
+                return;
+            }
+            appData = res.data.app;
+            isManaged = !!res.data.managed;
+            envVars = (appData.env_vars || []).map(v => ({ key: v.key, value: v.value, secret: !!v.secret }));
+            const live = appData.live_state || appData.status || 'unknown';
+            const badge = document.getElementById('appStateBadge');
+            badge.textContent = live;
+            badge.className = 'badge ' + (live === 'running' ? 'badge-success' : (live === 'deploying' ? 'badge-info' : (live === 'failed' ? 'badge-danger' : '')));
+            badge.style.background = '';
+            document.getElementById('togglePowerBtn').textContent = live === 'running' ? 'Stop' : 'Start';
+            document.getElementById('redeployBtn').style.display = isManaged ? 'inline-flex' : 'none';
+            document.getElementById('openSiteBtn').style.display = appData.tunnel_domain ? 'inline-flex' : 'none';
+            document.getElementById('appSubtitle').innerHTML = (appData.tunnel_domain
+                ? `<a href="https://${escHtml(appData.tunnel_domain)}" target="_blank" rel="noopener noreferrer" style="color:#38bdf8;">https://${escHtml(appData.tunnel_domain)}</a> • `
+                : `<code>http://127.0.0.1:${escHtml(appData.host_port || '?')}</code> • `) + escHtml(appData.image_tag || appData.repo_url || '');
+
+            document.getElementById('overviewGrid').innerHTML = `
+                <div class="info-box"><div class="lbl">Source</div><div class="val">${appData.source_type === 'git' ? escHtml(appData.branch || 'main') + ' @ Git' : 'Docker Image'}</div></div>
+                <div class="info-box"><div class="lbl">Image Tag</div><div class="val" style="font-family:'JetBrains Mono',monospace; font-size:0.84rem;">${escHtml(appData.image_tag || '—')}</div></div>
+                <div class="info-box"><div class="lbl">Ports</div><div class="val">${escHtml(appData.host_port || '—')} → ${escHtml(appData.internal_port || '—')}</div></div>
+                <div class="info-box"><div class="lbl">Container ID</div><div class="val" style="font-family:'JetBrains Mono',monospace; font-size:0.84rem;">${escHtml(appData.active_container_id || '—')}</div></div>
+                <div class="info-box"><div class="lbl">Healthcheck</div><div class="val">${escHtml(appData.health_path || '/')}</div></div>
+                <div class="info-box"><div class="lbl">Env Variables</div><div class="val">${envVars.length}</div></div>`;
+
+            // Settings form
+            document.getElementById('sRepo').value = appData.repo_url || '';
+            document.getElementById('sBranch').value = appData.branch || 'main';
+            document.getElementById('sDockerfile').value = appData.dockerfile_path || 'Dockerfile';
+            document.getElementById('sContext').value = appData.build_context || '.';
+            document.getElementById('sHostPort').value = appData.host_port || '';
+            document.getElementById('sInternalPort').value = appData.internal_port || '';
+            document.getElementById('sDomain').value = appData.tunnel_domain || '';
+            document.getElementById('sHealth').value = appData.health_path || '/';
+            document.getElementById('sRestart').value = appData.restart_policy || 'unless-stopped';
+            if (!isManaged) {
+                document.getElementById('envSaveBar').style.display = 'none';
+            }
+            renderEnv();
+
+            const history = res.data.history || [];
+            if (history.length > 0) {
+                const l = history[0];
+                document.getElementById('latestDeployCard').innerHTML = `<div><strong>${escHtml(l.status)}</strong> — ${escHtml(l.step)} • <code>${escHtml(fmtElapsed(l.elapsed_sec))}</code> • ${escHtml(l.trigger)}</div>`;
+                document.getElementById('historyList').innerHTML = history.map((h, i) => `
+                    <div class="history-item" onclick='renderDeploy(${JSON.stringify(h).replace(/'/g,"&#39;")})'>
+                        <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+                            <span><strong>${escHtml(h.id)}</strong> <span class="badge ${h.status==='done'?'badge-success':h.status==='failed'?'badge-danger':'badge-info'}">${escHtml(h.status)}</span></span>
+                            <span style="font-size:0.78rem; color:var(--text-muted);">${escHtml(h.trigger)} • ${escHtml(fmtElapsed(h.elapsed_sec))} • ${new Date((h.started_at||0)*1000).toLocaleString()}</span>
+                        </div>
+                        <div style="font-size:0.8rem; color:var(--text-secondary); margin-top:4px;">${escHtml(h.step || '')}</div>
+                    </div>`).join('');
+                if (!deployPoll) renderDeploy(history[0]);
+            } else {
+                document.getElementById('historyList').innerHTML = '<p style="color:var(--text-muted);">No deployments recorded yet.</p>';
+            }
+            lucide.createIcons();
+        }
+
+        function renderEnv() {
+            const box = document.getElementById('appEnvRows');
+            if (!envVars.length) {
+                box.innerHTML = '<p style="color:var(--text-muted); font-size:0.84rem;">No environment variables configured.</p>';
+                return;
+            }
+            box.innerHTML = envVars.map((v, i) => `
+                <div class="env-row">
+                    <input class="form-control" value="${escHtml(v.key)}" placeholder="KEY" oninput="envVars[${i}].key=this.value;">
+                    <input class="form-control" type="${(v.secret && !showSecrets)?'password':'text'}" value="${escHtml(v.value)}" placeholder="VALUE" oninput="envVars[${i}].value=this.value;">
+                    <button type="button" class="btn btn-ghost btn-sm" aria-label="Toggle secret mask" onclick="envVars[${i}].secret=!envVars[${i}].secret; renderEnv();"><i data-lucide="${v.secret?'lock':'unlock'}" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                    <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove variable" onclick="envVars.splice(${i},1); renderEnv();"><i data-lucide="x" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                </div>`).join('');
+            lucide.createIcons();
+        }
+
+        async function parseIntoEnv(mode) {
+            const res = await API.post('/docker/env/parse', { raw: document.getElementById('appEnvRaw').value });
+            if (!res.success) { showToast(res.error || 'Parse failed', 'error'); return; }
+            document.getElementById('appEnvWarn').textContent = (res.data.warnings || []).join(' • ');
+            if (mode === 'replace') envVars = res.data.vars || [];
+            else {
+                const m = new Map(envVars.filter(v => v.key.trim()).map(v => [v.key.trim(), v]));
+                (res.data.vars || []).forEach(v => m.set(v.key, v));
+                envVars = Array.from(m.values());
+            }
+            renderEnv();
+            showToast(`Imported ${(res.data.vars || []).length} variable(s)`, 'success');
+        }
+
+        function uploadEnv(e) {
+            const f = e.target.files[0]; if (!f) return;
+            const r = new FileReader();
+            r.onload = () => { document.getElementById('appEnvRaw').value = r.result || ''; document.getElementById('appEnvImport').style.display = 'block'; parseIntoEnv('merge'); };
+            r.readAsText(f); e.target.value = '';
+        }
+
+        async function saveAppSettings(andRedeploy) {
+            if (!isManaged) return;
+            const res = await API.put('/docker/apps/' + encodeURIComponent(appName), {
+                repo_url: document.getElementById('sRepo').value.trim(),
+                branch: document.getElementById('sBranch').value.trim(),
+                dockerfile_path: document.getElementById('sDockerfile').value.trim(),
+                build_context: document.getElementById('sContext').value.trim(),
+                host_port: parseInt(document.getElementById('sHostPort').value, 10) || 0,
+                internal_port: parseInt(document.getElementById('sInternalPort').value, 10) || 0,
+                tunnel_domain: document.getElementById('sDomain').value.trim(),
+                health_path: document.getElementById('sHealth').value.trim(),
+                restart_policy: document.getElementById('sRestart').value,
+                env_vars: envVars.filter(v => v.key.trim()),
+            });
+            if (!res.success) { showToast(res.error || 'Save failed', 'error'); return; }
+            showToast('Saved!', 'success');
+            if (andRedeploy) triggerRedeploy('redeploy', false);
+            else loadApp();
+        }
+
+        async function saveEnvAndRollout() {
+            await saveAppSettings(false);
+            triggerRedeploy('env_update', true);
+        }
+
+        async function triggerRedeploy(trigger, skipBuild) {
+            const res = await API.post('/docker/apps/' + encodeURIComponent(appName) + '/redeploy', { trigger, skip_build: skipBuild });
+            if (!res.success) { showToast(res.error || 'Redeploy failed', 'error'); return; }
+            switchTab('deployments');
+            pollDeploy(res.data.deploy_id);
+        }
+
+        function pollDeploy(deployId) {
+            if (deployPoll) clearInterval(deployPoll);
+            const run = async () => {
+                const res = await API.get('/docker/deploy/' + encodeURIComponent(deployId) + '/status');
+                if (!res.success) return;
+                renderDeploy(res.data);
+                if (res.data.complete) {
+                    clearInterval(deployPoll); deployPoll = null;
+                    showToast(res.data.status === 'done' ? `Deploy complete: ${res.data.step}` : `Deploy failed: ${res.data.step}`, res.data.status === 'done' ? 'success' : 'error');
+                    loadApp();
+                }
+            };
+            run();
+            deployPoll = setInterval(run, 1500);
+        }
+
+        async function loadRuntimeLogs() {
+            const id = (appData && appData.active_container_id) || appName;
+            const tail = document.getElementById('logTailSelect').value;
+            const res = await API.get(`/docker/containers/${encodeURIComponent(id)}/logs?tail=${tail}`);
+            const el = document.getElementById('runtimeLogs');
+            el.textContent = res.success ? (res.data.logs || '(no logs yet)') : ('Error: ' + (res.error || 'unavailable'));
+            el.scrollTop = el.scrollHeight;
+        }
+        function toggleAutoLog() {
+            autoLog = !autoLog;
+            document.getElementById('autoLogBtn').textContent = 'Auto-refresh: ' + (autoLog ? 'ON' : 'OFF');
+            if (autoLog && !logPoll) logPoll = setInterval(loadRuntimeLogs, 4000);
+            if (!autoLog && logPoll) { clearInterval(logPoll); logPoll = null; }
+        }
+        async function ctAction(action) {
+            const id = (appData && appData.active_container_id) || appName;
+            const res = await API.post(`/docker/containers/${encodeURIComponent(id)}/${action}`, {});
+            if (res.success) { showToast(`Container ${action} ok`, 'success'); setTimeout(loadApp, 1000); }
+            else showToast(res.error || `${action} failed`, 'error');
+        }
+        function togglePower() {
+            const live = appData && (appData.live_state || appData.status);
+            ctAction(live === 'running' ? 'stop' : 'start');
+        }
+        function openLiveSite() {
+            if (appData && appData.tunnel_domain) window.open('https://' + appData.tunnel_domain, '_blank', 'noopener,noreferrer');
+        }
+        async function deleteApp() {
+            if (!confirm(`Delete service "${appName}" permanently?`)) return;
+            const res = await API.delete('/docker/apps/' + encodeURIComponent(appName));
+            if (res.success) { showToast('Deleted ' + appName, 'success'); window.location.href = '/docker'; }
+            else showToast(res.error || 'Delete failed', 'error');
+        }
+
+        const qs = new URLSearchParams(location.search);
+        loadApp().then(() => {
+            if (qs.get('tab')) switchTab(qs.get('tab'));
+            if (qs.get('deploy')) pollDeploy(qs.get('deploy'));
+        });
+    </script>
+</body>
+</html>
+{{end}}

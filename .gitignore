@@ -1,0 +1,41 @@
+# Compiled binaries & build outputs
+build/
+dist/
+*.apk
+*.aab
+
+# Prebuilt native libraries (rebuilt via scripts/build-android.ps1 & scripts/build-qemu-android.sh)
+android-app/app/src/main/jniLibs/
+
+# Android / Gradle local files & signing keys
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+*.jks
+*.keystore
+
+# Data & runtime logs
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.img
+
+# Credentials & env (never commit)
+/etc/portix/
+tunnel-*-creds.json
+*.secret
+.env
+.env.*
+!.env.example
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Stray / sub-project files
+web/static/img/l
+/school-erp/
