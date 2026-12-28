@@ -10,6 +10,9 @@ const state = {
   wizIdx: 0,
   localZip: '',
   usbMode: 'installer',
+  usbSource: 'release',
+  pcReleases: [],
+  selectedPCRelTag: '',
   disks: [],
   selectedDisk: null,
   inspection: null,
@@ -65,7 +68,10 @@ function switchTab(id) {
     if (show) { p.classList.remove('enter'); void p.offsetWidth; p.classList.add('enter'); }
   });
   document.querySelectorAll('[role="tab"]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === id ? 'true' : 'false'));
-  if (id === 'usb' && state.disks.length === 0) refreshDisks();
+  if (id === 'usb') {
+    if (state.disks.length === 0) refreshDisks();
+    if (state.pcReleases.length === 0) refreshPCReleases();
+  }
   if (id === 'releases' && state.releases.length === 0) refreshReleases();
   if (id === 'backups') refreshBackups();
 }
@@ -334,10 +340,111 @@ function renderPartitionBar() {
   }
 }
 
+function getActivePCAsset() {
+  const rel = state.pcReleases.find(r => r.tag_name === state.selectedPCRelTag) || state.pcReleases[0];
+  if (!rel) return null;
+  const asset = state.usbMode === 'portable' ? rel.portable_asset : rel.matched_asset;
+  if (!asset) return null;
+  return {
+    rel,
+    asset,
+    sumsURL: rel.sums_asset ? rel.sums_asset.browser_download_url : ''
+  };
+}
+
+function updateUSBReleaseCard() {
+  const sel = document.getElementById('usb-rel-select');
+  const txt = document.getElementById('usb-rel-text');
+  const pill = document.getElementById('usb-rel-pill');
+  const dlBtn = document.getElementById('btn-usb-rel-dl');
+  const isRel = state.usbSource === 'release';
+  document.getElementById('usb-src-release').classList.toggle('hidden', !isRel);
+  document.getElementById('usb-src-local').classList.toggle('hidden', isRel);
+  document.getElementById('usb-src-rel-btn').classList.toggle('active', isRel);
+  document.getElementById('usb-src-loc-btn').classList.toggle('active', !isRel);
+  if (!isRel) {
+    updateUSBButton();
+    return;
+  }
+  const pick = getActivePCAsset();
+  if (!pick) {
+    const want = state.usbMode === 'portable' ? 'Portable OS (.img.xz)' : 'Installer ISO (.iso)';
+    txt.innerHTML = state.pcReleases.length === 0
+      ? `No <span class="mono">pc-x86_64</span> release loaded yet. Click <strong>Refresh</strong> or switch to <strong>Local File</strong>.`
+      : `Selected release has no <strong>${esc(want)}</strong> asset.`;
+    pill.textContent = 'Missing';
+    pill.className = 'pill pill-warning mono';
+    dlBtn.disabled = true;
+    dlBtn.textContent = 'Pre-download';
+    updateUSBButton();
+    return;
+  }
+  const { rel, asset } = pick;
+  if (sel && sel.value !== rel.tag_name) sel.value = rel.tag_name;
+  const kind = state.usbMode === 'portable' ? 'Portable OS' : 'Installer ISO';
+  txt.innerHTML = `<strong>${esc(kind)}:</strong> <span class="mono">${esc(asset.name)}</span> • <span class="tabular">${fmtBytes(asset.size)}</span>`;
+  if (asset.cached && asset.cached_path) {
+    pill.textContent = 'Cached ✓';
+    pill.className = 'pill pill-success mono';
+    dlBtn.disabled = false;
+    dlBtn.textContent = 'Re-inspect';
+    if (document.getElementById('usb-img-path').value !== asset.cached_path) {
+      document.getElementById('usb-img-path').value = asset.cached_path;
+      inspectSelectedImage(asset.cached_path, true);
+    }
+  } else {
+    pill.textContent = 'Remote';
+    pill.className = 'pill pill-primary mono';
+    dlBtn.disabled = false;
+    dlBtn.textContent = 'Pre-download';
+  }
+  updateUSBButton();
+}
+
+async function refreshPCReleases() {
+  if (!api()) return;
+  const sel = document.getElementById('usb-rel-select');
+  const txt = document.getElementById('usb-rel-text');
+  try {
+    sel.innerHTML = `<option value="">Loading PortixOS PC releases…</option>`;
+    const list = (await api().ListProfileReleases('pc-x86_64')) || [];
+    state.pcReleases = list;
+    if (list.length === 0) {
+      sel.innerHTML = `<option value="">No releases found</option>`;
+      state.selectedPCRelTag = '';
+    } else {
+      const def = list.find(r => !String(r.name || '').includes('[Superseded')) || list[0];
+      if (!state.selectedPCRelTag || !list.some(r => r.tag_name === state.selectedPCRelTag)) {
+        state.selectedPCRelTag = def.tag_name;
+      }
+      sel.innerHTML = list.map(r => {
+        const sup = String(r.name || '').includes('[Superseded');
+        const label = r.tag_name + (r.tag_name === def.tag_name ? ' — Latest' : (sup ? ' — Superseded' : ''));
+        return `<option value="${esc(r.tag_name)}">${esc(label)}</option>`;
+      }).join('');
+      sel.value = state.selectedPCRelTag;
+    }
+    updateUSBReleaseCard();
+  } catch (e) {
+    sel.innerHTML = `<option value="">Failed to load releases</option>`;
+    txt.innerHTML = `<span style="color:var(--error);">${esc(e)}</span>`;
+    updateUSBButton();
+  }
+}
+
 function updateUSBButton() {
-  const path = document.getElementById('usb-img-path').value.trim();
   const btn = document.getElementById('btn-usb-burn');
   if (!state.selectedDisk) { btn.disabled = true; btn.textContent = 'No Safe USB Drive Selected'; return; }
+  if (state.usbSource === 'release') {
+    const pick = getActivePCAsset();
+    if (!pick) { btn.disabled = true; btn.textContent = 'Select a PC Release First'; return; }
+    btn.disabled = false;
+    btn.textContent = pick.asset.cached
+      ? `Write to Disk ${state.selectedDisk.number} (${state.selectedDisk.friendly_name})`
+      : `Download & Write to Disk ${state.selectedDisk.number}`;
+    return;
+  }
+  const path = document.getElementById('usb-img-path').value.trim();
   if (!path) { btn.disabled = true; btn.textContent = 'Choose an Image File First'; return; }
   btn.disabled = false;
   btn.textContent = `Write to Disk ${state.selectedDisk.number} (${state.selectedDisk.friendly_name})`;
@@ -370,7 +477,7 @@ async function refreshDisks() {
   }
 }
 
-async function inspectSelectedImage(path) {
+async function inspectSelectedImage(path, keepMode) {
   if (!path || !api()) return;
   try {
     const ins = await api().InspectImage(path);
@@ -383,7 +490,7 @@ async function inspectSelectedImage(path) {
       pill.textContent = 'UEFI:NTFS v1.1'; pill.className = 'pill pill-warning mono'; box.className = 'callout warning flex-between';
     } else if (ins.recommended_mode === 'portable_mbr') {
       pill.textContent = 'Portable MBR'; pill.className = 'pill pill-success mono'; box.className = 'callout success flex-between';
-      setUSBMode('portable');
+      if (!keepMode) setUSBMode('portable');
     } else {
       pill.textContent = ins.compression !== 'none' ? ins.compression.toUpperCase() + ' DD' : 'DD Raw';
       pill.className = 'pill pill-primary mono'; box.className = 'callout primary flex-between';
@@ -400,7 +507,41 @@ function setUSBMode(mode) {
   document.getElementById('usb-mode-inst').classList.toggle('active', mode === 'installer');
   document.getElementById('usb-mode-port').classList.toggle('active', mode === 'portable');
   renderPartitionBar();
+  updateUSBReleaseCard();
 }
+function setUSBSource(src) {
+  state.usbSource = src;
+  updateUSBReleaseCard();
+  if (src === 'release' && state.pcReleases.length === 0) refreshPCReleases();
+}
+document.getElementById('usb-src-rel-btn').addEventListener('click', () => setUSBSource('release'));
+document.getElementById('usb-src-loc-btn').addEventListener('click', () => setUSBSource('local'));
+document.getElementById('usb-rel-select').addEventListener('change', e => {
+  state.selectedPCRelTag = e.target.value;
+  updateUSBReleaseCard();
+});
+document.getElementById('btn-usb-rel-refresh').addEventListener('click', refreshPCReleases);
+document.getElementById('btn-usb-rel-dl').addEventListener('click', async () => {
+  const pick = getActivePCAsset();
+  if (!pick) return;
+  document.getElementById('usb-err').textContent = '';
+  const btn = document.getElementById('btn-usb-rel-dl');
+  btn.disabled = true;
+  try {
+    const p = await api().EnsureReleaseAsset('hashir-one/portix-os', pick.rel.tag_name, pick.asset.name, pick.asset.browser_download_url, pick.sumsURL, 'usb:progress');
+    pick.asset.cached = true;
+    pick.asset.cached_path = p;
+    document.getElementById('usb-img-path').value = p;
+    await inspectSelectedImage(p, true);
+    updateUSBReleaseCard();
+    toast('Ready: ' + pick.asset.name);
+  } catch (e) {
+    document.getElementById('usb-err').textContent = String(e);
+    toast('Download failed: ' + e);
+  } finally {
+    btn.disabled = false;
+  }
+});
 document.getElementById('usb-mode-inst').addEventListener('click', () => setUSBMode('installer'));
 document.getElementById('usb-mode-port').addEventListener('click', () => setUSBMode('portable'));
 document.getElementById('usb-scheme').addEventListener('change', renderPartitionBar);
@@ -417,7 +558,9 @@ const dlgIn = document.getElementById('dlg-input');
 const dlgGo = document.getElementById('dlg-confirm');
 document.getElementById('btn-usb-burn').addEventListener('click', () => {
   if (!state.selectedDisk) return;
-  document.getElementById('dlg-drive').textContent = `Disk ${state.selectedDisk.number} — ${state.selectedDisk.friendly_name} (${fmtBytes(state.selectedDisk.size_bytes)})`;
+  const pick = state.usbSource === 'release' ? getActivePCAsset() : null;
+  const imgNote = pick ? ` — ${pick.asset.name} (${pick.rel.tag_name})` : '';
+  document.getElementById('dlg-drive').textContent = `Disk ${state.selectedDisk.number} — ${state.selectedDisk.friendly_name} (${fmtBytes(state.selectedDisk.size_bytes)})${imgNote}`;
   dlgIn.value = ''; dlgGo.disabled = true; dlg.classList.remove('hidden'); dlgIn.focus();
 });
 document.getElementById('dlg-cancel').addEventListener('click', () => dlg.classList.add('hidden'));
@@ -426,11 +569,22 @@ dlgGo.addEventListener('click', async () => {
   dlg.classList.add('hidden');
   document.getElementById('usb-err').textContent = '';
   try {
+    let imagePath = document.getElementById('usb-img-path').value.trim();
+    if (state.usbSource === 'release') {
+      const pick = getActivePCAsset();
+      if (!pick) throw new Error('No PortixOS PC release selected');
+      imagePath = await api().EnsureReleaseAsset('hashir-one/portix-os', pick.rel.tag_name, pick.asset.name, pick.asset.browser_download_url, pick.sumsURL, 'usb:progress');
+      pick.asset.cached = true;
+      pick.asset.cached_path = imagePath;
+      document.getElementById('usb-img-path').value = imagePath;
+      await inspectSelectedImage(imagePath, true);
+      updateUSBReleaseCard();
+    }
     await api().StartUSBBurn({
       disk_number: state.selectedDisk.number,
       expected_unique_id: state.selectedDisk.unique_id,
       expected_size: state.selectedDisk.size_bytes,
-      image_path: document.getElementById('usb-img-path').value.trim(),
+      image_path: imagePath,
       mode: state.usbMode,
       scheme: document.getElementById('usb-scheme').value,
       clear_mbr_gpt: document.getElementById('chk-clear-gpt').checked,
@@ -521,12 +675,18 @@ function renderReleases() {
     const sumsURL = r.sums_asset ? r.sums_asset.browser_download_url : '';
     for (const a of (r.assets || [])) {
       if (q && !a.name.toLowerCase().includes(q) && !r.tag_name.toLowerCase().includes(q)) continue;
+      const low = a.name.toLowerCase();
+      const isUSBImg = /\.(iso|img|img\.gz|img\.xz)$/i.test(low);
+      const isZip = low.endsWith('-twrp.zip');
+      const useBtn = isUSBImg
+        ? `<button class="btn-link use-usb-asset" data-tag="${esc(r.tag_name)}" data-name="${esc(a.name)}" data-url="${esc(a.browser_download_url)}" data-sums="${esc(sumsURL)}" type="button" style="margin-right:8px;">Use in Burner</button>`
+        : (isZip ? `<button class="btn-link use-mob-asset" data-tag="${esc(r.tag_name)}" data-name="${esc(a.name)}" data-url="${esc(a.browser_download_url)}" data-sums="${esc(sumsURL)}" type="button" style="margin-right:8px;">Use in Mobile</button>` : '');
       rows.push(`<tr>
         <td class="mono">${esc(a.name)}</td>
         <td class="mono" style="color:var(--muted);">${esc(r.tag_name)}</td>
         <td class="right mono tabular">${fmtBytes(a.size)}</td>
         <td><span class="pill ${a.cached ? 'pill-success' : ''}">${a.cached ? 'Cached' : 'Remote'}</span></td>
-        <td class="right"><button class="btn-link dl-asset" data-tag="${esc(r.tag_name)}" data-name="${esc(a.name)}" data-url="${esc(a.browser_download_url)}" data-sums="${esc(sumsURL)}" type="button">${a.cached ? 'Re-verify' : 'Download'}</button></td>
+        <td class="right">${useBtn}<button class="btn-link dl-asset" data-tag="${esc(r.tag_name)}" data-name="${esc(a.name)}" data-url="${esc(a.browser_download_url)}" data-sums="${esc(sumsURL)}" type="button">${a.cached ? 'Re-verify' : 'Download'}</button></td>
       </tr>`);
     }
   }
@@ -538,6 +698,31 @@ function renderReleases() {
       toast('Verified ' + b.dataset.name);
       await refreshReleases();
     } catch (e) { toast('Download failed: ' + e); }
+    finally { document.getElementById('rel-prog-wrap').classList.add('hidden'); }
+  }));
+  document.querySelectorAll('.use-usb-asset').forEach(b => b.addEventListener('click', async () => {
+    document.getElementById('rel-prog-wrap').classList.remove('hidden');
+    try {
+      const p = await api().EnsureReleaseAsset('hashir-one/portix-os', b.dataset.tag, b.dataset.name, b.dataset.url, b.dataset.sums, 'release:progress');
+      setUSBSource('local');
+      document.getElementById('usb-img-path').value = p;
+      setUSBMode(b.dataset.name.toLowerCase().includes('portable') ? 'portable' : 'installer');
+      await inspectSelectedImage(p, true);
+      switchTab('usb');
+      toast('Loaded into USB Burner: ' + b.dataset.name);
+    } catch (e) { toast('Failed: ' + e); }
+    finally { document.getElementById('rel-prog-wrap').classList.add('hidden'); }
+  }));
+  document.querySelectorAll('.use-mob-asset').forEach(b => b.addEventListener('click', async () => {
+    document.getElementById('rel-prog-wrap').classList.remove('hidden');
+    try {
+      const p = await api().EnsureReleaseAsset('hashir-one/portix-os', b.dataset.tag, b.dataset.name, b.dataset.url, b.dataset.sums, 'release:progress');
+      state.localZip = p;
+      document.getElementById('fast-zip-label').innerHTML = `Release ZIP: <span class="mono">${esc(b.dataset.name)}</span> (${esc(b.dataset.tag)})`;
+      switchTab('mobile');
+      renderWizard();
+      toast('Loaded into Flash Mobile: ' + b.dataset.name);
+    } catch (e) { toast('Failed: ' + e); }
     finally { document.getElementById('rel-prog-wrap').classList.add('hidden'); }
   }));
 }

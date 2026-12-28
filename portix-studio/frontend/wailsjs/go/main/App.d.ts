@@ -18,6 +18,8 @@ export function DeleteCustomDevice(arg1:string):Promise<Array<registry.DevicePro
 
 export function DownloadReleaseAsset(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<string>;
 
+export function EnsureReleaseAsset(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string,arg6:string):Promise<string>;
+
 export function ExportTWRPTar(arg1:string):Promise<string>;
 
 export function FlashMobile(arg1:string,arg2:string,arg3:boolean):Promise<void>;
@@ -37,6 +39,8 @@ export function InstallHeimdall():Promise<string>;
 export function ListBackups():Promise<Array<backup.Snapshot>>;
 
 export function ListDevices():Promise<Array<registry.DeviceProfile>>;
+
+export function ListProfileReleases(arg1:string):Promise<Array<release.ReleaseInfo>>;
 
 export function ListReleases(arg1:string):Promise<Array<release.ReleaseInfo>>;
 

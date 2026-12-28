@@ -128,13 +128,16 @@ func MatchAssetGlob(name, glob string) bool {
 	return err == nil && ok
 }
 
-// SelectLatestForProfile returns the newest release containing an asset matching assetGlob or portableGlob.
-func SelectLatestForProfile(releases []ReleaseInfo, tagPrefixes []string, assetGlob, portableGlob string) *ReleaseInfo {
+// FilterForProfile returns all matching releases for tagPrefixes with MatchedAsset/PortableAsset populated.
+func FilterForProfile(releases []ReleaseInfo, tagPrefixes []string, assetGlob, portableGlob string) []ReleaseInfo {
+	out := make([]ReleaseInfo, 0)
 	for i := range releases {
 		r := releases[i]
 		if !MatchTagPrefix(r.TagName, tagPrefixes) {
 			continue
 		}
+		r.MatchedAsset = nil
+		r.PortableAsset = nil
 		for j := range r.Assets {
 			if assetGlob != "" && r.MatchedAsset == nil && MatchAssetGlob(r.Assets[j].Name, assetGlob) {
 				a := r.Assets[j]
@@ -146,10 +149,19 @@ func SelectLatestForProfile(releases []ReleaseInfo, tagPrefixes []string, assetG
 			}
 		}
 		if r.MatchedAsset != nil || r.PortableAsset != nil {
-			return &r
+			out = append(out, r)
 		}
 	}
-	return nil
+	return out
+}
+
+// SelectLatestForProfile returns the newest release containing an asset matching assetGlob or portableGlob.
+func SelectLatestForProfile(releases []ReleaseInfo, tagPrefixes []string, assetGlob, portableGlob string) *ReleaseInfo {
+	matches := FilterForProfile(releases, tagPrefixes, assetGlob, portableGlob)
+	if len(matches) == 0 {
+		return nil
+	}
+	return &matches[0]
 }
 
 // ParseSHA256Sums parses standard sha256sum output ("<64-hex>  <filename>" or "*<filename>").
@@ -286,7 +298,10 @@ func DownloadAndVerify(url, referer, dest, expectedSHA string, progress func(don
 		return got, fmt.Errorf("SHA-256 mismatch: expected %s, got %s", expectedSHA, got)
 	}
 	if err := os.Rename(tmpName, dest); err != nil {
-		return got, err
+		_ = os.Remove(dest)
+		if err2 := os.Rename(tmpName, dest); err2 != nil {
+			return got, err2
+		}
 	}
 	cleanup = false
 	return got, nil
