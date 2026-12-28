@@ -150,12 +150,12 @@ set timeout=3
 set default=0
 menuentry "PortixOS PC ($HOSTNAME)" {
     search --no-floppy --fs-uuid --set=root $UUID_P1
-    linux /vmlinuz-lts root=UUID=$UUID_P2 rootwait rw loglevel=3 vt.global_cursor_default=0
+    linux /vmlinuz-lts root=UUID=$UUID_P2 rootfstype=ext4 rootwait rw modules=sd-mod,ahci,mptspi,vmw_pvscsi,nvme,usb-storage,uas,ext4,vfat,i915,vmwgfx loglevel=3 vt.global_cursor_default=0
     initrd /initramfs-lts
 }
 menuentry "PortixOS PC (Safe Console / Recovery)" {
     search --no-floppy --fs-uuid --set=root $UUID_P1
-    linux /vmlinuz-lts root=UUID=$UUID_P2 rootwait rw single
+    linux /vmlinuz-lts root=UUID=$UUID_P2 rootfstype=ext4 rootwait rw modules=sd-mod,ahci,mptspi,vmw_pvscsi,nvme,usb-storage,uas,ext4,vfat single
     initrd /initramfs-lts
 }
 EOF
