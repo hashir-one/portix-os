@@ -133,6 +133,13 @@ function showToast(message, type = 'success') {
 }
 
 // Modal controls
+function openModal(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.add('active');
+    if (window.lucide) lucide.createIcons({ nodes: [el] });
+}
+
 function closeModal(id) {
     const el = document.getElementById(id);
     if (el) el.classList.remove('active');
