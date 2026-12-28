@@ -14,42 +14,59 @@ const (
 	ioctlStorageEjectMedia     = 0x002D4808
 )
 
-// ClearMBRGPT mirrors Rufus's ClearMBRGPT: deletes existing drive layout, explicitly zeroes
-// the first 2 MiB (MBR + primary GPT) AND the last 2 MiB (backup GPT) to eliminate ghost partitions,
-// then notifies Windows to reload partition geometry.
+// ClearMBRGPT mirrors Rufus's DD-mode pre-wipe: explicitly zeroes the first 2 MiB
+// (MBR + primary GPT) AND the last 2 MiB (backup GPT) in safe 512 KiB chunks to
+// eliminate ghost partitions WITHOUT calling IOCTL_DISK_DELETE_DRIVE_LAYOUT or
+// IOCTL_DISK_UPDATE_PROPERTIES mid-write (which race with VDS/partmgr and can
+// drop USB 3.0 handles with ERROR_DEV_NOT_EXIST on controllers like SanDisk Ultra).
 func ClearMBRGPT(hDisk windows.Handle, diskSize int64, sectorSize int64, logFn func(string)) error {
 	if sectorSize <= 0 {
 		sectorSize = 512
 	}
-	var br uint32
-	_ = windows.DeviceIoControl(hDisk, ioctlDiskDeleteDriveLayout, nil, 0, nil, 0, &br, nil)
+	const wipeLen = int64(2 << 20)   // 2 MiB
+	const chunk = int64(512 << 10)   // 512 KiB safe USB transfer size
+	zeros := make([]byte, chunk)
 
-	const wipeLen = int64(2 << 20) // 2 MiB
-	zeros := make([]byte, wipeLen)
+	writeZeros := func(startOff int64, length int64, label string) error {
+		if _, err := windows.Seek(hDisk, startOff, 0); err != nil {
+			return err
+		}
+		var rem = length
+		for rem > 0 {
+			n := chunk
+			if rem < n {
+				n = rem
+			}
+			var written uint32
+			if err := windows.WriteFile(hDisk, zeros[:n], &written, nil); err != nil {
+				return fmt.Errorf("failed clearing %s at offset %d: %w", label, startOff+(length-rem), err)
+			}
+			rem -= int64(written)
+			if written == 0 {
+				return fmt.Errorf("zero-byte write clearing %s", label)
+			}
+		}
+		return nil
+	}
 
 	// Zero head (LBA 0 .. 2 MiB)
-	if _, err := windows.Seek(hDisk, 0, 0); err != nil {
+	if err := writeZeros(0, wipeLen, "head MBR/GPT sectors"); err != nil {
 		return err
 	}
-	var written uint32
-	if err := windows.WriteFile(hDisk, zeros, &written, nil); err != nil {
-		return fmt.Errorf("failed clearing head MBR/GPT sectors: %w", err)
-	}
 
-	// Zero backup GPT tail (last 2 MiB, sector-aligned)
+	// Zero backup GPT tail (last 2 MiB, sector-aligned; best-effort)
 	if diskSize > wipeLen*2 {
 		tailOff := ((diskSize - wipeLen) / sectorSize) * sectorSize
-		if _, err := windows.Seek(hDisk, tailOff, 0); err == nil {
-			_ = windows.WriteFile(hDisk, zeros, &written, nil)
-		}
+		_ = writeZeros(tailOff, wipeLen, "backup GPT tail")
 	}
 
 	_ = windows.FlushFileBuffers(hDisk)
-	_ = windows.DeviceIoControl(hDisk, ioctlDiskUpdateProperties, nil, 0, nil, 0, &br, nil)
-	_, _ = windows.Seek(hDisk, 0, 0)
+	if _, err := windows.Seek(hDisk, 0, 0); err != nil {
+		return err
+	}
 
 	if logFn != nil {
-		logFn("Cleared layout + head (2 MB) + backup GPT tail (2 MB) + updated disk properties.")
+		logFn("Zeroed head (2 MB) + backup GPT tail (2 MB) in 512 KB chunks (no premature VDS refresh).")
 	}
 	return nil
 }
