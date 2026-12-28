@@ -23,7 +23,7 @@ import (
 )
 
 // StudioVersion is the current Portix Studio build version.
-const StudioVersion = "1.1.0"
+const StudioVersion = "1.1.1"
 
 // Settings stores user preferences under %LOCALAPPDATA%\PortixStudio\settings.json.
 type Settings struct {
@@ -632,7 +632,9 @@ func (a *App) StartUSBBurn(req usb.BurnRequest) error {
 	}
 	a.emitLog(fmt.Sprintf("Launching elevated portix-diskwriter.exe for Disk %d (%s)...", target.Number, target.FriendlyName))
 	err = usb.LaunchElevatedBurn(req, "", func(p usb.BurnProgress) {
-		a.emitProgress("usb:progress", p.Pct, p.Stage, p.MBps)
+		if p.Error == "" {
+			a.emitProgress("usb:progress", p.Pct, p.Stage, p.MBps)
+		}
 		if p.Log != "" {
 			a.emitLog("[usb] " + p.Log)
 		}
