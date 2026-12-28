@@ -100,6 +100,7 @@ rm -rf "$LIVE_RD"
 cat > "$STAGE/boot/grub/grub.cfg" <<EOF
 set timeout=5
 set default=0
+search --no-floppy --set=root --label PORTIX_PC
 
 menuentry "Install PortixOS PC ${VERSION} (Graphical Installer)" {
     linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 quiet portix_live=1
@@ -117,13 +118,47 @@ menuentry "PortixOS PC ${VERSION} (Safe VGA / nomodeset)" {
 }
 EOF
 
-echo "[2/3] Creating hybrid isohybrid ISO (GRUB i386-pc + x86_64-efi)..."
-grub-mkrescue \
-    -o "$REL/$ISO_NAME" \
-    "$STAGE" \
-    -- -volid "PORTIX_PC" 2>&1 | tail -n 15
+echo "[2/3] Creating hybrid isohybrid ISO (MBR 0x80 active Legacy BIOS + UEFI ESP + El Torito)..."
+# Build explicit BIOS El Torito + UEFI removable images so xorriso emits a classic
+# Toshiba-A505-friendly MBR (Slot 1: 0x80 active, type 0xCD; Slot 2: 0xEF EFI ESP)
+# instead of grub-mkrescue's GPT-only protective 0xEE layout (BootFlag=0x00).
+GRUB_BIOS_MODS="biosdisk iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 squash4"
+GRUB_EFI_MODS="iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 efi_gop all_video"
 
-echo "[3/3] Verifying ISO & writing checksum..."
+mkdir -p "$STAGE/EFI/BOOT"
+grub-mkimage -O i386-pc-eltorito -p /boot/grub -o "$STAGE/boot/grub/bios_core.img" $GRUB_BIOS_MODS
+cat /usr/lib/grub/i386-pc/cdboot.img "$STAGE/boot/grub/bios_core.img" > "$STAGE/boot/grub/bios.img"
+rm -f "$STAGE/boot/grub/bios_core.img"
+
+grub-mkimage -O x86_64-efi -p /boot/grub -o "$STAGE/EFI/BOOT/BOOTX64.EFI" $GRUB_EFI_MODS
+EFI_IMG="/tmp/portix-pc-efi.img"
+rm -f "$EFI_IMG"
+truncate -s 4M "$EFI_IMG"
+mkfs.vfat -F 12 -n "PORTIX_EFI" "$EFI_IMG" >/dev/null
+mmd -i "$EFI_IMG" ::/EFI ::/EFI/BOOT
+mcopy -i "$EFI_IMG" "$STAGE/EFI/BOOT/BOOTX64.EFI" ::/EFI/BOOT/BOOTX64.EFI
+
+xorriso -as mkisofs \
+    -iso-level 3 \
+    -full-iso9660-filenames \
+    -volid "PORTIX_PC" \
+    -output "$REL/$ISO_NAME" \
+    -b boot/grub/bios.img \
+        -no-emul-boot -boot-load-size 4 -boot-info-table --grub2-boot-info \
+    --grub2-mbr /usr/lib/grub/i386-pc/boot_hybrid.img \
+    -partition_offset 16 \
+    -iso_mbr_part_type 0xCD \
+    --mbr-force-bootable \
+    -eltorito-alt-boot \
+    -e --interval:appended_partition_2:all:: \
+        -no-emul-boot \
+    -append_partition 2 0xef "$EFI_IMG" \
+    "$STAGE" 2>&1 | tail -n 20
+
+rm -f "$EFI_IMG"
+
+echo "[3/3] Verifying ISO MBR/GPT layout & writing checksum..."
+command -v fdisk >/dev/null 2>&1 && fdisk -l "$REL/$ISO_NAME" || true
 rm -rf "$STAGE"
 ls -lh "$REL/$ISO_NAME"
 (cd "$REL" && sha256sum "$ISO_NAME" >> SHA256SUMS.txt)

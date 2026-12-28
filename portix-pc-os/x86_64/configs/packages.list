@@ -64,12 +64,10 @@ acpi
 powertop
 zram-init
 ethtool
-rfkill
 
 # Curated firmware (covers Toshiba A505 Intel 5100AGN / Realtek RTL8191SE / r8169 + 95% of laptops)
 linux-firmware-intel
 linux-firmware-realtek
-linux-firmware-atheros
 linux-firmware-brcm
 linux-firmware-i915
 
@@ -80,7 +78,6 @@ wpa_supplicant
 iw
 wireless-tools
 avahi
-nss-mdns
 iptables
 iptables-legacy
 ip6tables
