@@ -198,6 +198,10 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 				username, _ := c.Get("username")
 				c.HTML(http.StatusOK, "supervisor.html", pageData("Supervisor — Portix", "supervisor", username))
 			})
+			protected.GET("/store", func(c *gin.Context) {
+				username, _ := c.Get("username")
+				c.HTML(http.StatusOK, "store.html", pageData("App Store — Portix", "store", username))
+			})
 			protected.GET("/cron", func(c *gin.Context) {
 				username, _ := c.Get("username")
 				c.HTML(http.StatusOK, "cron.html", pageData("Cron Jobs — Portix", "cron", username))
@@ -311,6 +315,15 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/supervisor/:name/:action", supHandler.Action)
 		protectedAPI.GET("/supervisor/:name/logs", supHandler.Logs)
 		protectedAPI.DELETE("/supervisor/:name", supHandler.Delete)
+
+		// App Store — Alpine apk packages, PHP versions & extensions (Linux/PortixOS)
+		storeHandler := handlers.NewAppStoreHandler()
+		protectedAPI.GET("/store/catalog", storeHandler.Catalog)
+		protectedAPI.GET("/store/search", storeHandler.Search)
+		protectedAPI.POST("/store/update-index", storeHandler.UpdateIndex)
+		protectedAPI.POST("/store/install", storeHandler.Install)
+		protectedAPI.POST("/store/uninstall", storeHandler.Uninstall)
+		protectedAPI.POST("/store/service/:id/:action", storeHandler.ServiceAction)
 
 		// File Manager
 		protectedAPI.GET("/files/browse", fileHandler.Browse)

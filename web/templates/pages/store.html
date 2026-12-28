@@ -1,0 +1,442 @@
+{{define "store.html"}}
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>{{.Title}}</title>
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob2">
+    <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .store-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fill, minmax(min(290px, 100%), 1fr));
+            gap: 12px;
+        }
+        .store-card {
+            background: var(--glass-card);
+            backdrop-filter: blur(18px) saturate(140%);
+            -webkit-backdrop-filter: blur(18px) saturate(140%);
+            border: 1px solid var(--border-color);
+            box-shadow: var(--specular-top), var(--shadow-sm);
+            border-radius: var(--radius-lg);
+            padding: 16px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+        .store-card.is-installed { border-color: var(--accent-green-border); }
+        .store-card-top {
+            display: flex;
+            align-items: flex-start;
+            justify-content: space-between;
+            gap: 10px;
+        }
+        .store-icon {
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            border: 1px solid var(--accent-primary-border);
+            background: var(--accent-glow);
+            color: var(--accent-primary);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .store-name {
+            font-size: 0.96rem;
+            font-weight: 700;
+            color: var(--text-primary);
+            line-height: 1.25;
+        }
+        .store-pkgs {
+            font-family: var(--font-mono);
+            font-size: 0.72rem;
+            color: var(--text-muted);
+            margin-top: 2px;
+            word-break: break-all;
+        }
+        .store-desc {
+            font-size: 0.82rem;
+            color: var(--text-secondary);
+            line-height: 1.45;
+            flex: 1;
+        }
+        .store-warn {
+            font-size: 0.74rem;
+            color: var(--accent-amber-text);
+            background: var(--accent-amber-glow);
+            border: 1px solid var(--accent-amber-border);
+            border-radius: 8px;
+            padding: 6px 9px;
+        }
+        .store-meta {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+        .store-actions {
+            display: flex;
+            gap: 6px;
+            flex-wrap: wrap;
+            margin-top: 2px;
+        }
+        .store-actions > .btn { flex: 1 1 0; }
+        .store-toolbar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+        }
+        .apk-search-bar {
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            margin-bottom: 14px;
+        }
+        .apk-search-bar input { flex: 1 1 220px; min-width: 0; }
+        @media (max-width: 640px) {
+            #storeTabs { margin: 0 -14px; padding: 0 14px 4px; }
+        }
+    </style>
+</head>
+
+<body>
+    <div class="app-layout">
+        {{template "sidebar" .}}
+        <main class="main-content">
+            <div class="page-header">
+                <div>
+                    <h1>App Store</h1>
+                    <p>Install PHP versions, extensions, Redis, Node.js, Python &amp; any Alpine package with one click</p>
+                </div>
+                <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                    <span class="badge badge-info" id="storeDiskBadge">Disk: --</span>
+                    <span class="badge" id="storeCountBadge">-- pkgs</span>
+                    <button type="button" class="btn btn-ghost btn-sm" id="updateIdxBtn" onclick="updateApkIndex()">
+                        <i data-lucide="refresh-cw" style="width:14px;height:14px;" aria-hidden="true"></i> Update Index
+                    </button>
+                </div>
+            </div>
+
+            <div class="page-body">
+                <!-- Category Tabs -->
+                <div class="store-toolbar">
+                    <div id="storeTabs" class="chip-rail" role="tablist" aria-label="App Store categories">
+                        <button type="button" class="btn btn-sm btn-primary" data-cat="all">All</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="php">PHP Runtimes</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="php-ext">PHP Extensions</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="db">Databases &amp; Cache</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="runtime">Runtimes &amp; Dev</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="tool">Tools</button>
+                        <button type="button" class="btn btn-sm btn-ghost" data-cat="search">Search Alpine</button>
+                    </div>
+                    <div id="extPhpWrap" style="display:flex; align-items:center; gap:8px;">
+                        <label for="extPhpSelect" style="font-size:0.74rem; color:var(--text-muted); font-weight:600; text-transform:uppercase; white-space:nowrap;">Ext target:</label>
+                        <select class="form-control" id="extPhpSelect" style="width:auto; min-width:110px; padding:6px 10px;" onchange="loadCatalog()">
+                            <option value="8.3">PHP 8.3</option>
+                            <option value="8.2">PHP 8.2</option>
+                            <option value="8.4">PHP 8.4</option>
+                        </select>
+                    </div>
+                </div>
+
+                <!-- Curated Catalog View -->
+                <div id="catalogView">
+                    <div class="store-grid" id="storeGrid">
+                        <div class="empty-state" style="grid-column:1/-1;">
+                            <div class="spinner" style="margin:0 auto;"></div>
+                            <p style="margin-top:8px;">Loading App Store catalog...</p>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Alpine APK Search View -->
+                <div id="searchView" style="display:none;">
+                    <div class="card">
+                        <div class="card-header">
+                            <h3><i data-lucide="search" style="width:16px;height:16px;color:var(--accent-primary);" aria-hidden="true"></i> Search Alpine v3.21 Repositories</h3>
+                        </div>
+                        <div class="card-body">
+                            <div class="apk-search-bar">
+                                <input type="search" class="form-control mono" id="apkQuery" placeholder="e.g. php84, caddy, supervisor, sqlite, curl..." onkeydown="if(event.key==='Enter') searchAlpine()">
+                                <button type="button" class="btn btn-primary" onclick="searchAlpine()">Search</button>
+                            </div>
+                            <div id="apkResults" class="store-grid">
+                                <div class="empty-state" style="grid-column:1/-1;">
+                                    <p>Type 2+ characters to search official Alpine Linux packages (<code>apk search</code>).</p>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </main>
+    </div>
+
+    <!-- Package Output Modal -->
+    <div class="modal-overlay" id="storeLogModal">
+        <div class="modal modal-lg" role="dialog" aria-modal="true" aria-labelledby="storeLogTitle">
+            <div class="modal-header">
+                <h3 id="storeLogTitle">Package Operation</h3>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="closeModal('storeLogModal')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div id="storeLogStatus" style="margin-bottom:10px; font-size:0.85rem; color:var(--text-secondary); display:flex; align-items:center; gap:8px;">
+                    <div class="spinner" id="storeLogSpinner" style="width:14px;height:14px;"></div>
+                    <span id="storeLogStatusTxt">Running apk...</span>
+                </div>
+                <pre class="portix-console" id="storeLogOutput" style="padding:14px; max-height:55dvh; font-size:0.78rem; margin:0;"></pre>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-primary" onclick="closeModal('storeLogModal')">Done</button>
+            </div>
+        </div>
+    </div>
+
+    <div class="toast-container" id="toastContainer"></div>
+    <script src="/static/js/api.js"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
+    <script>
+        let catalogItems = [];
+        let activeCat = 'all';
+
+        const catIcons = {
+            php: 'code-2',
+            'php-ext': 'puzzle',
+            db: 'database',
+            runtime: 'cpu',
+            tool: 'wrench'
+        };
+
+        function setCategory(cat) {
+            activeCat = cat;
+            document.querySelectorAll('#storeTabs button[data-cat]').forEach(b => {
+                const on = b.dataset.cat === cat;
+                b.className = 'btn btn-sm ' + (on ? 'btn-primary' : 'btn-ghost');
+            });
+            document.getElementById('catalogView').style.display = cat === 'search' ? 'none' : 'block';
+            document.getElementById('searchView').style.display = cat === 'search' ? 'block' : 'none';
+            document.getElementById('extPhpWrap').style.display = (cat === 'all' || cat === 'php-ext') ? 'flex' : 'none';
+            if (cat !== 'search') renderCatalog();
+        }
+
+        document.getElementById('storeTabs').addEventListener('click', (e) => {
+            const btn = e.target.closest('button[data-cat]');
+            if (btn) setCategory(btn.dataset.cat);
+        });
+
+        async function loadCatalog() {
+            const php = document.getElementById('extPhpSelect').value || '8.3';
+            const res = await API.get('/store/catalog?php=' + encodeURIComponent(php));
+            if (!res.success || !res.data) {
+                document.getElementById('storeGrid').innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><p style="color:var(--accent-red-text);">${escHtml(res.error || 'Failed to load catalog')}</p></div>`;
+                return;
+            }
+            const d = res.data;
+            catalogItems = d.items || [];
+            if (d.disk_free) {
+                document.getElementById('storeDiskBadge').textContent = formatBytes(d.disk_free) + ' free';
+            }
+            document.getElementById('storeCountBadge').textContent = (d.installed_count || 0) + ' installed';
+            renderCatalog();
+        }
+
+        function renderCatalog() {
+            const grid = document.getElementById('storeGrid');
+            const filtered = activeCat === 'all' ? catalogItems : catalogItems.filter(it => it.category === activeCat);
+            if (!filtered.length) {
+                grid.innerHTML = '<div class="empty-state" style="grid-column:1/-1;"><p>No items in this category.</p></div>';
+                return;
+            }
+            grid.innerHTML = filtered.map(it => {
+                const icon = catIcons[it.category] || 'package';
+                const statusBadge = it.installed
+                    ? `<span class="badge badge-success">Installed${it.version ? ' · ' + escHtml(it.version.split('-r')[0]) : ''}</span>`
+                    : `<span class="badge">Available</span>`;
+                const svcBadge = (it.installed && it.service && it.service_status)
+                    ? `<span class="badge ${it.service_status === 'started' ? 'badge-success' : 'badge-warning'}">${escHtml(it.service)}: ${escHtml(it.service_status)}</span>`
+                    : '';
+                const ramBadge = it.ram_note ? `<span class="badge badge-info">${escHtml(it.ram_note)}</span>` : '';
+                const warnHtml = it.warning ? `<div class="store-warn">⚠ ${escHtml(it.warning)}</div>` : '';
+                const idSafe = escHtml(it.id);
+
+                let actions = '';
+                if (!it.installed) {
+                    actions = `<button type="button" class="btn btn-primary btn-sm st-install-btn" data-id="${idSafe}" data-name="${escHtml(it.name)}">Install</button>`;
+                } else {
+                    if (it.service) {
+                        actions += it.service_status === 'started'
+                            ? `<button type="button" class="btn btn-ghost btn-sm st-svc-btn" data-id="${idSafe}" data-act="restart">Restart</button><button type="button" class="btn btn-ghost btn-sm st-svc-btn" data-id="${idSafe}" data-act="stop">Stop</button>`
+                            : `<button type="button" class="btn btn-success btn-sm st-svc-btn" data-id="${idSafe}" data-act="start">Start</button>`;
+                    }
+                    if (!it.protected) {
+                        actions += `<button type="button" class="btn btn-danger btn-sm st-remove-btn" data-id="${idSafe}" data-name="${escHtml(it.name)}">Remove</button>`;
+                    } else {
+                        actions += `<span class="badge" style="align-self:center;">Core</span>`;
+                    }
+                }
+                return `<div class="store-card ${it.installed ? 'is-installed' : ''}">
+                    <div class="store-card-top">
+                        <div style="display:flex;gap:11px;min-width:0;align-items:flex-start;">
+                            <div class="store-icon" aria-hidden="true"><i data-lucide="${icon}" style="width:18px;height:18px;"></i></div>
+                            <div style="min-width:0;">
+                                <div class="store-name">${escHtml(it.name)}</div>
+                                <div class="store-pkgs">${escHtml((it.packages || []).join(' '))}</div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="store-desc">${escHtml(it.description)}</div>
+                    ${warnHtml}
+                    <div class="store-meta">${statusBadge}${svcBadge}${ramBadge}</div>
+                    <div class="store-actions">${actions}</div>
+                </div>`;
+            }).join('');
+            if (window.lucide) lucide.createIcons();
+        }
+
+        function openOpModal(title, statusTxt) {
+            document.getElementById('storeLogTitle').textContent = title;
+            document.getElementById('storeLogStatusTxt').textContent = statusTxt;
+            document.getElementById('storeLogSpinner').style.display = 'inline-block';
+            document.getElementById('storeLogOutput').textContent = 'Running command on server — please wait...';
+            document.getElementById('storeLogModal').classList.add('active');
+        }
+
+        function finishOpModal(ok, statusTxt, output) {
+            document.getElementById('storeLogSpinner').style.display = 'none';
+            document.getElementById('storeLogStatusTxt').textContent = statusTxt;
+            document.getElementById('storeLogStatusTxt').style.color = ok ? 'var(--accent-green-text)' : 'var(--accent-red-text)';
+            document.getElementById('storeLogOutput').textContent = output || (ok ? 'Done.' : 'Failed.');
+        }
+
+        async function updateApkIndex() {
+            const btn = document.getElementById('updateIdxBtn');
+            btn.disabled = true;
+            openOpModal('Update Alpine Index', 'Running apk update...');
+            const res = await API.post('/store/update-index', {});
+            btn.disabled = false;
+            if (res.success) {
+                finishOpModal(true, 'Package index refreshed', res.data?.output || 'OK');
+                showToast('Alpine index updated', 'success');
+            } else {
+                finishOpModal(false, 'Update failed', res.error);
+                showToast(res.error || 'Update failed', 'error');
+            }
+        }
+
+        async function installStoreItem(payload, label) {
+            openOpModal('Install — ' + label, 'Installing via Alpine apk...');
+            const res = await API.post('/store/install', payload);
+            if (res.success) {
+                finishOpModal(true, '✓ Installed ' + label, res.data?.output || 'OK');
+                showToast('Installed ' + label, 'success');
+                loadCatalog();
+                if (activeCat === 'search') searchAlpine();
+            } else {
+                finishOpModal(false, '✗ Install failed', res.error);
+                showToast('Install failed', 'error');
+            }
+        }
+
+        async function removeStoreItem(payload, label) {
+            if (!confirm(`Uninstall "${label}"?`)) return;
+            openOpModal('Remove — ' + label, 'Removing via Alpine apk...');
+            const res = await API.post('/store/uninstall', payload);
+            if (res.success) {
+                finishOpModal(true, '✓ Removed ' + label, res.data?.output || 'OK');
+                showToast('Removed ' + label, 'success');
+                loadCatalog();
+                if (activeCat === 'search') searchAlpine();
+            } else {
+                finishOpModal(false, '✗ Remove failed', res.error);
+                showToast(res.error || 'Remove failed', 'error');
+            }
+        }
+
+        async function searchAlpine() {
+            const q = document.getElementById('apkQuery').value.trim();
+            if (q.length < 2) { showToast('Enter at least 2 characters', 'warning'); return; }
+            const box = document.getElementById('apkResults');
+            box.innerHTML = '<div class="empty-state" style="grid-column:1/-1;"><div class="spinner" style="margin:0 auto;"></div><p style="margin-top:8px;">Searching Alpine packages...</p></div>';
+            const res = await API.get('/store/search?q=' + encodeURIComponent(q));
+            if (!res.success || !res.data) {
+                box.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><p style="color:var(--accent-red-text);">${escHtml(res.error || 'Search failed')}</p></div>`;
+                return;
+            }
+            const rows = res.data.results || [];
+            if (!rows.length) {
+                box.innerHTML = `<div class="empty-state" style="grid-column:1/-1;"><p>No packages matched "${escHtml(q)}". Try clicking Update Index.</p></div>`;
+                return;
+            }
+            box.innerHTML = rows.map(p => {
+                const nSafe = escHtml(p.name);
+                return `<div class="store-card ${p.installed ? 'is-installed' : ''}">
+                    <div class="store-card-top">
+                        <div style="min-width:0;">
+                            <div class="store-name mono" style="font-size:0.88rem;">${nSafe}</div>
+                            <div class="store-pkgs">${escHtml(p.version)}</div>
+                        </div>
+                        <span class="badge ${p.installed ? 'badge-success' : ''}">${p.installed ? 'Installed' : 'Available'}</span>
+                    </div>
+                    <div class="store-desc">${escHtml(p.description || 'Alpine package')}</div>
+                    <div class="store-actions">
+                        ${p.installed
+                            ? (p.protected ? '<span class="badge">Protected</span>' : `<button type="button" class="btn btn-danger btn-sm apk-remove-btn" data-pkg="${nSafe}">Remove</button>`)
+                            : `<button type="button" class="btn btn-primary btn-sm apk-install-btn" data-pkg="${nSafe}">Install</button>`}
+                    </div>
+                </div>`;
+            }).join('');
+        }
+
+        document.addEventListener('click', async (e) => {
+            const inst = e.target.closest('.st-install-btn');
+            if (inst) {
+                installStoreItem({ id: inst.dataset.id, php_version: document.getElementById('extPhpSelect').value }, inst.dataset.name);
+                return;
+            }
+            const rem = e.target.closest('.st-remove-btn');
+            if (rem) {
+                removeStoreItem({ id: rem.dataset.id, php_version: document.getElementById('extPhpSelect').value }, rem.dataset.name);
+                return;
+            }
+            const svc = e.target.closest('.st-svc-btn');
+            if (svc) {
+                svc.disabled = true;
+                const res = await API.post('/store/service/' + encodeURIComponent(svc.dataset.id) + '/' + encodeURIComponent(svc.dataset.act), {});
+                svc.disabled = false;
+                if (res.success) {
+                    showToast(`${res.data.service}: ${res.data.status}`, 'success');
+                    loadCatalog();
+                } else {
+                    showToast(res.error || 'Action failed', 'error');
+                }
+                return;
+            }
+            const apkInst = e.target.closest('.apk-install-btn');
+            if (apkInst) {
+                installStoreItem({ packages: [apkInst.dataset.pkg] }, apkInst.dataset.pkg);
+                return;
+            }
+            const apkRem = e.target.closest('.apk-remove-btn');
+            if (apkRem) {
+                removeStoreItem({ packages: [apkRem.dataset.pkg] }, apkRem.dataset.pkg);
+            }
+        });
+
+        loadCatalog();
+        lucide.createIcons();
+    </script>
+</body>
+
+</html>
+{{end}}

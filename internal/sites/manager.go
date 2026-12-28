@@ -451,6 +451,16 @@ func (m *Manager) UpdatePHPVersion(id int, newVersion string) error {
 	if err != nil {
 		return err
 	}
+	if config.Get().Mode != config.ModeAndroid && newVersion != "static" && newVersion != "proxy" && newVersion != "redirect" {
+		if !phpVerRe.MatchString(newVersion) {
+			return fmt.Errorf("invalid PHP version %q", newVersion)
+		}
+		sock := fmt.Sprintf("/var/run/php/php%s-fpm.sock", newVersion)
+		fi, lErr := os.Lstat(sock)
+		if lErr != nil || fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("PHP %s FPM is not installed/running — install it from App Store first", newVersion)
+		}
+	}
 	_, err = m.ApplySitePreset(id, newVersion, CreateOptions{
 		Preset:       site.Preset,
 		ProxyPort:    site.ProxyPort,
@@ -460,26 +470,37 @@ func (m *Manager) UpdatePHPVersion(id int, newVersion string) error {
 	return err
 }
 
-// GetAvailablePHPVersions returns installed PHP versions.
+// GetAvailablePHPVersions returns genuinely installed PHP versions (ignoring compatibility socket symlinks).
 func GetAvailablePHPVersions() []string {
 	versions := []string{}
-	candidates := []string{"7.4", "8.0", "8.1", "8.2", "8.3", "8.4"}
+	candidates := []string{"7.4", "8.0", "8.1", "8.2", "8.3", "8.4", "8.5"}
 	for _, v := range candidates {
 		short := strings.ReplaceAll(v, ".", "")
-		paths := []string{
-			fmt.Sprintf("/var/run/php/php%s-fpm.sock", v),
+		found := false
+		binPaths := []string{
 			fmt.Sprintf("/usr/bin/php%s", v),
 			fmt.Sprintf("/usr/bin/php%s", short),
+			fmt.Sprintf("/usr/sbin/php-fpm%s", v),
+			fmt.Sprintf("/usr/sbin/php-fpm%s", short),
 		}
-		for _, p := range paths {
-			if _, err := os.Stat(p); err == nil {
-				versions = append(versions, v)
+		for _, p := range binPaths {
+			if fi, err := os.Lstat(p); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+				found = true
 				break
 			}
 		}
+		if !found {
+			sock := fmt.Sprintf("/var/run/php/php%s-fpm.sock", v)
+			if fi, err := os.Lstat(sock); err == nil && fi.Mode()&os.ModeSymlink == 0 {
+				found = true
+			}
+		}
+		if found {
+			versions = append(versions, v)
+		}
 	}
 	if len(versions) == 0 {
-		versions = append(versions, "8.2")
+		versions = append(versions, "8.3")
 	}
 	return versions
 }

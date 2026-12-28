@@ -42,6 +42,10 @@
             <span class="icon" aria-hidden="true"><i data-lucide="layers"></i></span>
             <span>Supervisor</span>
         </a>
+        <a href="/store" class="sidebar-link {{if eq .Active "store"}}active{{end}}">
+            <span class="icon" aria-hidden="true"><i data-lucide="package"></i></span>
+            <span>App Store</span>
+        </a>
         {{end}}
 
         <div class="sidebar-section-title">Network</div>
@@ -155,7 +159,7 @@
         <i data-lucide="folder" aria-hidden="true"></i>
         <span>Files</span>
     </a>
-    <button type="button" id="bottomNavMore" class="bottom-nav-item {{if or (eq .Active "docker") (eq .Active "databases") (eq .Active "supervisor") (eq .Active "tunnels") (eq .Active "firewall") (eq .Active "cron") (eq .Active "backups") (eq .Active "terminal") (eq .Active "android") (eq .Active "settings")}}active{{end}}" onclick="toggleMoreSheet()" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobileMoreSheet">
+    <button type="button" id="bottomNavMore" class="bottom-nav-item {{if or (eq .Active "docker") (eq .Active "databases") (eq .Active "supervisor") (eq .Active "store") (eq .Active "tunnels") (eq .Active "firewall") (eq .Active "cron") (eq .Active "backups") (eq .Active "terminal") (eq .Active "android") (eq .Active "settings")}}active{{end}}" onclick="toggleMoreSheet()" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobileMoreSheet">
         <i data-lucide="layout-grid" aria-hidden="true"></i>
         <span>More</span>
     </button>
@@ -217,6 +221,10 @@
                 <a href="/supervisor" class="more-tile {{if eq .Active "supervisor"}}active{{end}}">
                     <span class="more-tile-icon"><i data-lucide="layers" style="width:16px;height:16px;"></i></span>
                     <span class="more-tile-text"><span class="more-tile-name">Supervisor</span><span class="more-tile-desc">Queue workers</span></span>
+                </a>
+                <a href="/store" class="more-tile {{if eq .Active "store"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="package" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">App Store</span><span class="more-tile-desc">PHP &amp; packages</span></span>
                 </a>
                 {{end}}
                 {{if .IsAndroid}}

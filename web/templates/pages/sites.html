@@ -163,6 +163,7 @@
                         <h3><i data-lucide="boxes"
                                 style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
                             PHP Versions</h3>
+                        <a href="/store" class="btn btn-ghost btn-sm">Install PHP / Extensions →</a>
                     </div>
                     <div class="card-body">
                         <div id="phpVersions" style="display:flex; gap:12px; flex-wrap:wrap;">Loading...</div>
@@ -328,6 +329,14 @@
                     </div>
                     <button type="button" class="btn btn-primary btn-sm" onclick="applySitePreset()">Apply Preset</button>
                 </div>
+                <div id="cfgPhpSwitchRow" style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
+                    <div class="form-group" style="margin:0; min-width:190px; flex:1;">
+                        <label for="cfgPhpVersion">PHP Version</label>
+                        <select class="form-control" id="cfgPhpVersion"></select>
+                    </div>
+                    <button type="button" class="btn btn-success btn-sm" id="switchPhpBtn" onclick="switchSitePHP()">Switch PHP</button>
+                    <a href="/store" class="btn btn-ghost btn-sm">Install 8.2 / 8.4 →</a>
+                </div>
                 <div class="form-group" style="margin-bottom:0;">
                     <label>Nginx Server Block (validated via <code>nginx -t</code> with automatic rollback on error)</label>
                     <textarea id="cfgNginxText" class="form-control mono" spellcheck="false" style="min-height:300px; font-size:0.78rem; line-height:1.5; resize:vertical;"></textarea>
@@ -464,11 +473,27 @@
             document.getElementById('siteProxyGroup').style.display = (p === 'proxy') ? '' : 'none';
             document.getElementById('siteRedirectGroup').style.display = (p === 'redirect') ? '' : 'none';
         }
+        let installedPHPVersions = [];
+
+        function syncCfgPhpDropdown(currentVer) {
+            const sel = document.getElementById('cfgPhpVersion');
+            if (!sel) return;
+            const list = installedPHPVersions.length ? installedPHPVersions : [{ version: '8.3', active: true }];
+            sel.innerHTML = list.map(v =>
+                `<option value="${escHtml(v.version)}" ${v.version === currentVer ? 'selected' : ''}>PHP ${escHtml(v.version)}${v.active ? ' (active)' : ' (stopped)'}</option>`
+            ).join('');
+            if (currentVer && !list.some(v => v.version === currentVer) && !['static','proxy','redirect'].includes(currentVer)) {
+                sel.innerHTML += `<option value="${escHtml(currentVer)}" selected>PHP ${escHtml(currentVer)} (current)</option>`;
+            }
+        }
+
         function onCfgPresetChange() {
             const p = document.getElementById('cfgPreset').value;
             document.getElementById('cfgProxyWrap').style.display = (p === 'proxy') ? '' : 'none';
             document.getElementById('cfgRedirWrap').style.display = (p === 'redirect') ? '' : 'none';
             document.getElementById('cfgRedirCodeWrap').style.display = (p === 'redirect') ? '' : 'none';
+            const phpRow = document.getElementById('cfgPhpSwitchRow');
+            if (phpRow) phpRow.style.display = (p === 'spa' || p === 'proxy' || p === 'redirect') ? 'none' : 'flex';
         }
         async function openSiteConfig(id) {
             document.getElementById('cfgErrorBox').style.display = 'none';
@@ -482,8 +507,27 @@
             document.getElementById('cfgRedirUrl').value = s.redirect_url || '';
             document.getElementById('cfgRedirCode').value = s.redirect_code || 301;
             document.getElementById('cfgNginxText').value = res.data.config || '';
+            syncCfgPhpDropdown(s.php_version || '');
             onCfgPresetChange();
             document.getElementById('siteConfigModal').classList.add('active');
+        }
+        async function switchSitePHP() {
+            const id = Number(document.getElementById('cfgSiteId').value);
+            const ver = document.getElementById('cfgPhpVersion').value;
+            const errBox = document.getElementById('cfgErrorBox');
+            const btn = document.getElementById('switchPhpBtn');
+            errBox.style.display = 'none';
+            btn.disabled = true;
+            const res = await API.put('/sites/' + id + '/php', { version: ver });
+            btn.disabled = false;
+            if (!res.success) {
+                errBox.textContent = res.error || 'PHP switch failed';
+                errBox.style.display = 'block';
+                return;
+            }
+            showToast('Switched site to PHP ' + ver, 'success');
+            loadSites();
+            openSiteConfig(id);
         }
         async function applySitePreset() {
             const id = Number(document.getElementById('cfgSiteId').value);
@@ -527,8 +571,9 @@
                 if (sel) sel.innerHTML = '<option value="8.3">PHP 8.3</option>';
                 return;
             }
+            installedPHPVersions = [...data.data].sort((a, b) => (b.active - a.active) || b.version.localeCompare(a.version, undefined, { numeric: true }));
             if (container) {
-                container.innerHTML = data.data.map(v => `
+                container.innerHTML = installedPHPVersions.map(v => `
                     <div style="background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:8px; padding:12px 16px; min-width:120px;">
                         <div style="font-weight:600;">PHP ${escHtml(v.version)}</div>
                         <div style="font-size:0.8rem; margin-top:4px;">
@@ -538,8 +583,7 @@
                 `).join('');
             }
             if (sel) {
-                const sorted = [...data.data].sort((a, b) => (b.active - a.active) || b.version.localeCompare(a.version, undefined, { numeric: true }));
-                sel.innerHTML = sorted.map(v => `<option value="${escHtml(v.version)}">PHP ${escHtml(v.version)}${v.active ? ' (active)' : ''}</option>`).join('');
+                sel.innerHTML = installedPHPVersions.map(v => `<option value="${escHtml(v.version)}">PHP ${escHtml(v.version)}${v.active ? ' (active)' : ''}</option>`).join('');
             }
         }
 
