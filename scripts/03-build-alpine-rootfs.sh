@@ -185,10 +185,12 @@ start_pre() {
 EOF
 chmod 0755 "$WORK/rootfs/etc/init.d/portix"
 
-# OpenRC services: Cloudflare tunnels
-# Uses explicit PID tracking + --grace-period 5s + TERM/15/KILL/5 so:
-#   1) cloudflared finishes draining QUIC streams cleanly on restart
-#   2) panel and apps tunnels never collide under start-stop-daemon's /proc/exe check
+# OpenRC services: Cloudflare tunnels (supervised with offline DNS backoff)
+install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-tunnel-run.sh "$WORK/rootfs/usr/local/bin/portixos-tunnel-run"
+mkdir -p "$WORK/rootfs/etc/udhcpc/post-bound" "$WORK/rootfs/etc/udhcpc/post-renew"
+install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/udhcpc-portix-dns.sh "$WORK/rootfs/etc/udhcpc/post-bound/99-portixos-dns"
+install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/udhcpc-portix-dns.sh "$WORK/rootfs/etc/udhcpc/post-renew/99-portixos-dns"
+
 for t in panel apps; do
   if [ "$t" = "panel" ]; then
     METRICS="127.0.0.1:20241"
@@ -199,78 +201,28 @@ for t in panel apps; do
 #!/sbin/openrc-run
 name="portix-${t}-tunnel"
 description="Portix Cloudflare Tunnel (${t})"
+supervisor="supervise-daemon"
+command="/usr/local/bin/portixos-tunnel-run"
+command_args="${t} ${METRICS} /etc/portix/portix-${t}.yml"
+output_log="/var/log/portix/portix-${t}-tunnel.log"
+error_log="/var/log/portix/portix-${t}-tunnel.log"
 pidfile="/run/portix-${t}-tunnel.pid"
+respawn_delay=5
+respawn_max=0
+respawn_period=10
 retry="TERM/15/KILL/5"
 
 depend() {
     need net
+    after networking chronyd firewall
 }
 
 start_pre() {
     mkdir -p /var/log/portix /run
-    [ -f /etc/portix/portix-${t}.yml ] || {
-        eerror "/etc/portix/portix-${t}.yml not configured yet"
+    if [ ! -s /etc/portix/portix-${t}.yml ]; then
+        eerror "/etc/portix/portix-${t}.yml missing or empty"
         return 1
-    }
-}
-
-start() {
-    ebegin "Starting portix-${t}-tunnel"
-    if [ -f "/run/portix-${t}-tunnel.pid" ] && kill -0 "\$(cat "/run/portix-${t}-tunnel.pid" 2>/dev/null)" 2>/dev/null; then
-        eend 0
-        return 0
     fi
-    rm -f "/run/portix-${t}-tunnel.pid"
-    nohup /usr/local/bin/cloudflared tunnel --no-autoupdate --grace-period 5s --metrics ${METRICS} --config /etc/portix/portix-${t}.yml run >>/var/log/portix/portix-${t}-tunnel.log 2>&1 </dev/null &
-    PID=\$!
-    echo "\$PID" > "/run/portix-${t}-tunnel.pid"
-    sleep 1
-    if kill -0 "\$PID" 2>/dev/null; then
-        eend 0
-    else
-        rm -f "/run/portix-${t}-tunnel.pid"
-        eend 1 "cloudflared exited immediately — check /var/log/portix/portix-${t}-tunnel.log"
-    fi
-}
-
-stop() {
-    ebegin "Stopping portix-${t}-tunnel"
-    if [ -f "/run/portix-${t}-tunnel.pid" ]; then
-        PID="\$(cat "/run/portix-${t}-tunnel.pid" 2>/dev/null || true)"
-        if [ -n "\$PID" ] && kill -0 "\$PID" 2>/dev/null; then
-            kill -TERM "\$PID" 2>/dev/null || true
-            i=0
-            while kill -0 "\$PID" 2>/dev/null && [ \$i -lt 15 ]; do
-                sleep 1
-                i=\$((i + 1))
-            done
-            if kill -0 "\$PID" 2>/dev/null; then
-                kill -KILL "\$PID" 2>/dev/null || true
-                sleep 1
-            fi
-        fi
-        rm -f "/run/portix-${t}-tunnel.pid"
-    else
-        pkill -TERM -f "cloudflared.*/etc/portix/portix-${t}.yml" 2>/dev/null || true
-        sleep 2
-        pkill -KILL -f "cloudflared.*/etc/portix/portix-${t}.yml" 2>/dev/null || true
-    fi
-    eend 0
-}
-
-status() {
-    if [ -f "/run/portix-${t}-tunnel.pid" ] && kill -0 "\$(cat "/run/portix-${t}-tunnel.pid" 2>/dev/null)" 2>/dev/null; then
-        einfo "status: started"
-        return 0
-    fi
-    MPID="\$(pgrep -f "cloudflared.*/etc/portix/portix-${t}.yml" | head -n1 || true)"
-    if [ -n "\$MPID" ]; then
-        echo "\$MPID" > "/run/portix-${t}-tunnel.pid"
-        einfo "status: started"
-        return 0
-    fi
-    einfo "status: stopped"
-    return 3
 }
 EOF
   chmod 0755 "$WORK/rootfs/etc/init.d/portix-${t}-tunnel"
@@ -356,11 +308,26 @@ ln -sf /etc/init.d/portixos-early "$WORK/rootfs/etc/runlevels/boot/portixos-earl
 [ -f "$WORK/rootfs/etc/inittab" ] && sed -i 's|^tty[1-6]::|#&|' "$WORK/rootfs/etc/inittab"
 [ -f "$WORK/rootfs/etc/init.d/mariadb" ] && sed -i 's/ewaitfile 10 /ewaitfile 30 /' "$WORK/rootfs/etc/init.d/mariadb"
 
-# Silence cloudflared ICMP proxy group warning & tune PHP-FPM83 for 1.8 GB RAM
-mkdir -p "$WORK/rootfs/etc/sysctl.d"
+# Silence cloudflared ICMP proxy warning, raise QUIC UDP buffers, and tune PHP-FPM83 for 1.8 GB RAM
+mkdir -p "$WORK/rootfs/etc/sysctl.d" "$WORK/rootfs/etc/logrotate.d"
 cat > "$WORK/rootfs/etc/sysctl.d/99-portix.conf" <<'EOF'
 net.ipv4.ping_group_range = 0 65535
 net.ipv4.ip_forward = 1
+net.core.rmem_max = 7500000
+net.core.rmem_default = 262144
+net.core.wmem_max = 7500000
+EOF
+cat > "$WORK/rootfs/etc/logrotate.d/portixos" <<'EOF'
+/var/log/portix/*.log /var/log/nginx/*.log /var/log/php83/*.log /var/log/php84/*.log /var/log/portixos*.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    maxsize 10M
+    copytruncate
+}
 EOF
 if [ -f "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" ]; then
   sed -i 's/^pm.max_children = .*/pm.max_children = 10/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"

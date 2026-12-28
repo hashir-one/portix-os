@@ -34,89 +34,9 @@ elif [ -f "$BACKUP/efs-wifi/.mac.info" ]; then
   cp -a "$BACKUP/efs-wifi/." "$ROOTFS/efs/wifi/"
 fi
 
-# Improve 00-portixos-init.start: also mount /sys/kernel/debug if present, log boot diagnostics to /var/log/portixos-boot.log,
-# and try bringing wlan0 up even before wpa_supplicant.conf exists (so mx140 firmware load can be verified via dmesg!)
-cat > "$ROOTFS/etc/local.d/00-portixos-init.start" <<'EOF'
-#!/bin/sh
-# PortixOS hardware & network bring-up for Samsung SM-G570F (on5xelte)
-LOG="/var/log/portixos-boot.log"
-exec >>"$LOG" 2>&1
-echo "=== PortixOS boot $(date) ==="
-
-# 1. Mount debugfs (useful for SCSC/thermal debugging)
-[ -d /sys/kernel/debug ] && (mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true)
-
-# 2. Ensure cgroup v1 hierarchy is mounted for native containers
-if [ -d /sys/fs/cgroup ]; then
-  mountpoint -q /sys/fs/cgroup || mount -t tmpfs -o mode=755 cgroup_root /sys/fs/cgroup
-  for sub in cpu cpuacct memory devices freezer blkio cpuset net_cls net_prio pids; do
-    if grep -qw "$sub" /proc/cgroups 2>/dev/null; then
-      mkdir -p "/sys/fs/cgroup/$sub"
-      mountpoint -q "/sys/fs/cgroup/$sub" || mount -t cgroup -o "$sub" "$sub" "/sys/fs/cgroup/$sub" 2>/dev/null || true
-    fi
-  done
-fi
-
-# 3. Enable 1 GiB zram swap for 2 GB LPDDR3 RAM
-if [ -b /dev/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then
-  [ -f /sys/block/zram0/comp_algorithm ] && echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || true
-  echo 1073741824 > /sys/block/zram0/disksize 2>/dev/null || true
-  mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
-fi
-
-# 4. USB-Ethernet gadget (RNDIS) -> 172.16.42.1/24 + DHCP server
-if [ -d /sys/class/android_usb/android0 ]; then
-  echo 0 > /sys/class/android_usb/android0/enable 2>/dev/null || true
-  echo 04e8 > /sys/class/android_usb/android0/idVendor 2>/dev/null || true
-  echo 6863 > /sys/class/android_usb/android0/idProduct 2>/dev/null || true
-  echo rndis > /sys/class/android_usb/android0/functions 2>/dev/null || true
-  echo 1 > /sys/class/android_usb/android0/enable 2>/dev/null || true
-  sleep 1
-fi
-for i in 1 2 3 4 5; do
-  ip link show usb0 >/dev/null 2>&1 && break
-  ip link show rndis0 >/dev/null 2>&1 && break
-  sleep 1
-done
-USBIF=""
-ip link show usb0 >/dev/null 2>&1 && USBIF="usb0"
-[ -z "$USBIF" ] && ip link show rndis0 >/dev/null 2>&1 && USBIF="rndis0"
-echo "USB gadget interface: ${USBIF:-none}"
-if [ -n "$USBIF" ]; then
-  ip addr flush dev "$USBIF" 2>/dev/null || true
-  ip addr add 172.16.42.1/24 dev "$USBIF" 2>/dev/null || true
-  ip link set "$USBIF" up 2>/dev/null || true
-  cat > /etc/udhcpd-usb.conf <<DCFG
-start 172.16.42.2
-end 172.16.42.20
-interface $USBIF
-opt dns 1.1.1.1 8.8.8.8
-opt subnet 255.255.255.0
-opt lease 86400
-DCFG
-  pgrep -f udhcpd-usb.conf >/dev/null 2>&1 || udhcpd -S /etc/udhcpd-usb.conf 2>/dev/null || true
-fi
-
-# 5. Wi-Fi (Samsung S.LSI Maxwell mx140 SCSC)
-if [ -f /etc/portix/wpa_supplicant.conf ] && ip link show wlan0 >/dev/null 2>&1; then
-  ip link set wlan0 up 2>/dev/null || true
-  pgrep -x wpa_supplicant >/dev/null 2>&1 || wpa_supplicant -B -i wlan0 -c /etc/portix/wpa_supplicant.conf 2>/dev/null || true
-  pgrep -f "udhcpc.*wlan0" >/dev/null 2>&1 || udhcpc -b -i wlan0 -p /run/udhcpc.wlan0.pid 2>/dev/null || true
-fi
-
-# 6. Turn off display backlight to cut heat & power
-for bl in /sys/class/backlight/*/brightness; do
-  [ -w "$bl" ] && echo 0 > "$bl" 2>/dev/null || true
-done
-for blp in /sys/class/backlight/*/bl_power; do
-  [ -w "$blp" ] && echo 4 > "$blp" 2>/dev/null || true
-done
-
-# 7. IPv4 forwarding for containers & NAT
-sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
-echo "=== Interfaces ==="
-ip addr show
-EOF
+# Keep 00-portixos-init.start in sync with scripts/00-portixos-init.start (early hardware + Wi-Fi live in portixos-early)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cp -f "$SCRIPT_DIR/00-portixos-init.start" "$ROOTFS/etc/local.d/00-portixos-init.start"
 chmod 0755 "$ROOTFS/etc/local.d/00-portixos-init.start"
 
 # Enable Docker manual helper note & allow SSH + Portix on usb0/rndis0/wlan0

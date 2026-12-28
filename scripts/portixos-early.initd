@@ -105,8 +105,12 @@ DCFG
     stage 74 "Connecting Wi-Fi (mx140)..."
     if [ -f /etc/portix/wpa_supplicant.conf ] && ip link show wlan0 >/dev/null 2>&1; then
         ip link set wlan0 up 2>/dev/null || true
+        command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
         pgrep -x wpa_supplicant >/dev/null 2>&1 || wpa_supplicant -B -i wlan0 -c /etc/portix/wpa_supplicant.conf 2>/dev/null || true
         pgrep -f "udhcpc.*wlan0" >/dev/null 2>&1 || udhcpc -b -i wlan0 -p /run/udhcpc.wlan0.pid 2>/dev/null || true
+        if [ -x /etc/wpa_supplicant/wpa_cli.sh ] && command -v wpa_cli >/dev/null 2>&1; then
+            pgrep -f "wpa_cli.*wlan0" >/dev/null 2>&1 || wpa_cli -B -i wlan0 -a /etc/wpa_supplicant/wpa_cli.sh 2>/dev/null || true
+        fi
     fi
 
     stage 88 "Enabling IPv4 forwarding..."
