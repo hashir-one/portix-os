@@ -22,6 +22,10 @@ export function DownloadReleaseAsset(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['DownloadReleaseAsset'](arg1, arg2, arg3, arg4, arg5);
 }
 
+export function EnsureReleaseAsset(arg1, arg2, arg3, arg4, arg5, arg6) {
+  return window['go']['main']['App']['EnsureReleaseAsset'](arg1, arg2, arg3, arg4, arg5, arg6);
+}
+
 export function ExportTWRPTar(arg1) {
   return window['go']['main']['App']['ExportTWRPTar'](arg1);
 }
@@ -60,6 +64,10 @@ export function ListBackups() {
 
 export function ListDevices() {
   return window['go']['main']['App']['ListDevices']();
+}
+
+export function ListProfileReleases(arg1) {
+  return window['go']['main']['App']['ListProfileReleases'](arg1);
 }
 
 export function ListReleases(arg1) {

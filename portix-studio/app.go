@@ -23,7 +23,7 @@ import (
 )
 
 // StudioVersion is the current Portix Studio build version.
-const StudioVersion = "1.0.0"
+const StudioVersion = "1.1.0"
 
 // Settings stores user preferences under %LOCALAPPDATA%\PortixStudio\settings.json.
 type Settings struct {
@@ -499,6 +499,71 @@ func (a *App) FlashMobile(deviceID, localZip string, autoReboot bool) error {
 // ListReleases fetches recent releases for repo (default hashir-one/portix-os).
 func (a *App) ListReleases(repo string) ([]release.ReleaseInfo, error) {
 	return release.FetchReleases(repo)
+}
+
+// ListProfileReleases returns all releases matching a device profile's tag prefixes and asset globs.
+func (a *App) ListProfileReleases(deviceID string) ([]release.ReleaseInfo, error) {
+	if deviceID == "" {
+		deviceID = "pc-x86_64"
+	}
+	prof, err := a.getProfile(deviceID)
+	if err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(prof.Repo) == "" {
+		return nil, fmt.Errorf("device profile %q has no release repository", deviceID)
+	}
+	all, err := release.FetchReleases(prof.Repo)
+	if err != nil {
+		return nil, err
+	}
+	return release.FilterForProfile(all, prof.TagPrefixes, prof.AssetGlob, prof.PortableAssetGlob), nil
+}
+
+// EnsureReleaseAsset returns a SHA-256 verified cached path, downloading only if missing or invalid.
+func (a *App) EnsureReleaseAsset(repo, tag, assetName, downloadURL, sumsURL, progressChannel string) (string, error) {
+	if !a.tryLockBusy() {
+		return "", fmt.Errorf("another operation is running")
+	}
+	defer a.unlockBusy()
+	if strings.TrimSpace(progressChannel) == "" {
+		progressChannel = "release:progress"
+	}
+	expectedSHA := ""
+	if sumsURL != "" {
+		if sums, err := release.FetchSHA256Sums(sumsURL); err == nil {
+			expectedSHA = sums[assetName]
+		}
+	}
+	dest := release.AssetCachePath(repo, tag, assetName)
+	if st, err := os.Stat(dest); err == nil && !st.IsDir() {
+		if a.GetSettings().VerifySHA256 && expectedSHA != "" {
+			a.emitProgress(progressChannel, 10, "Verifying cached "+assetName+"…", 0)
+			if got, ok, verr := release.VerifyFileSHA256(dest, expectedSHA); verr == nil && ok {
+				a.emitLog(fmt.Sprintf("Using verified cached %s (sha256: %s…)", assetName, got[:12]))
+				a.emitProgress(progressChannel, 100, "Cached & verified: "+assetName, 0)
+				return dest, nil
+			}
+			a.emitLog("Cached " + assetName + " failed SHA-256 — re-downloading…")
+			_ = os.Remove(dest)
+		} else {
+			a.emitLog("Using cached " + assetName)
+			a.emitProgress(progressChannel, 100, "Cached: "+assetName, 0)
+			return dest, nil
+		}
+	}
+	a.emitLog("Downloading " + assetName + " (" + tag + ")…")
+	got, err := release.DownloadAndVerify(downloadURL, "", dest, expectedSHA, func(done, total int64) {
+		if total > 0 {
+			a.emitProgress(progressChannel, int((done*100)/total), fmt.Sprintf("Downloading %s (%d/%d MB)", assetName, done>>20, total>>20), 0)
+		}
+	})
+	if err != nil {
+		return "", err
+	}
+	a.emitLog(fmt.Sprintf("Verified %s (sha256: %s…)", assetName, got[:12]))
+	a.emitProgress(progressChannel, 100, "Verified: "+assetName, 0)
+	return dest, nil
 }
 
 // DownloadReleaseAsset downloads & SHA-256 verifies one asset into local cache.
