@@ -115,7 +115,8 @@ jobs:
 
       - name: Generate combined SHA256SUMS.txt
         run: |
-          sudo chmod -R a+rX repo/portix-pc-os/x86_64/out/release
+          sudo chown -R "$(id -u):$(id -g)" repo/portix-pc-os/x86_64/out/release
+          chmod -R a+rX repo/portix-pc-os/x86_64/out/release
           cd repo/portix-pc-os/x86_64/out/release
           rm -f SHA256SUMS.txt
           sha256sum portix-os-pc-x86_64-*.iso portix-os-pc-x86_64-portable-*.img.xz > SHA256SUMS.txt
