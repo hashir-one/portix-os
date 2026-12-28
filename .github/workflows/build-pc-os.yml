@@ -63,7 +63,7 @@ jobs:
       - name: Build Alpine 3.21 LTS x86_64 rootfs (01-build-rootfs.sh)
         run: |
           chmod +x repo/portix-pc-os/x86_64/scripts/*.sh repo/portix-pc-os/x86_64/scripts/*.initd
-          sudo bash repo/portix-pc-os/x86_64/scripts/01-build-rootfs.sh
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-pc-os/x86_64/scripts/01-build-rootfs.sh
 
       - name: Build Mode 1 Installer ISO (02-build-iso.sh)
         run: |

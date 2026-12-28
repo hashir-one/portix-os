@@ -287,10 +287,10 @@ cat > "$RF/etc/motd" <<'EOF'
  Web Panel: http://portix.local:8443  |  Repo: github.com/hashir-one/portix-os
 
 EOF
-cat > "$RF/etc/portixos-release" <<'EOF'
+cat > "$RF/etc/portixos-release" <<EOF
 NAME="PortixOS PC"
 VARIANT="pc-x86_64"
-VERSION="0.1.0"
+VERSION="${VERSION:-0.1.0}"
 AUTHOR="Muhammed Hashir M (Hashir)"
 WEBSITE="https://hashir.one"
 REPO="https://github.com/hashir-one/portix-os"

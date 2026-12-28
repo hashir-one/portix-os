@@ -38,10 +38,11 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
 mkdir -p /media/live /ro /rw /newroot
 
-# Load storage/fs/GPU drivers quickly for BIOS CD/USB & UEFI boot
-for m in ahci libahci sd_mod sr_mod usb-storage uas virtio_blk virtio_pci isofs squashfs overlay loop vfat ext4; do
+# Load storage/fs/GPU drivers quickly for BIOS CD/USB, VMware SCSI, & UEFI boot
+for m in ahci libahci sd_mod sr_mod mptspi mptsas mpt3sas vmw_pvscsi usb-storage uas virtio_blk virtio_pci isofs squashfs overlay loop vfat ext4 vmwgfx; do
     modprobe "$m" 2>/dev/null || true
 done
+echo "PortixOS PC Live: searching for live/portix-pc-rootfs.squashfs..."
 
 # Wait up to 12s for ISO medium (CD or USB pendrive labeled PORTIX_PC)
 FOUND=""
@@ -103,17 +104,17 @@ set default=0
 search --no-floppy --set=root --label PORTIX_PC
 
 menuentry "Install PortixOS PC ${VERSION} (Graphical Installer)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 quiet portix_live=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 portix_live=1
     initrd /boot/initramfs-live
 }
 
 menuentry "Try PortixOS PC ${VERSION} Live (RAM Mode)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 quiet portix_live=1 portix_try=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 portix_live=1 portix_try=1
     initrd /boot/initramfs-live
 }
 
 menuentry "PortixOS PC ${VERSION} (Safe VGA / nomodeset)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci nomodeset portix_live=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci nomodeset loglevel=3 portix_live=1
     initrd /boot/initramfs-live
 }
 EOF
@@ -122,13 +123,23 @@ echo "[2/3] Creating hybrid isohybrid ISO (MBR 0x80 active Legacy BIOS + UEFI ES
 # Build explicit BIOS El Torito + UEFI removable images so xorriso emits a classic
 # Toshiba-A505-friendly MBR (Slot 1: 0x80 active, type 0xCD; Slot 2: 0xEF EFI ESP)
 # instead of grub-mkrescue's GPT-only protective 0xEE layout (BootFlag=0x00).
-GRUB_BIOS_MODS="biosdisk iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 squash4"
-GRUB_EFI_MODS="iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 efi_gop all_video"
+# IMPORTANT: `grub-mkimage -O i386-pc-eltorito` ALREADY prepends the 2048-byte cdboot.img!
+# Do NOT concatenate cdboot.img again (doubling it hangs BIOS boot with a blinking cursor!).
+GRUB_BIOS_MODS="biosdisk iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 squash4 gzio"
+GRUB_EFI_MODS="iso9660 part_msdos part_gpt search search_fs_uuid search_label normal configfile linux ls echo test true fat ext2 efi_gop all_video gzio"
 
 mkdir -p "$STAGE/EFI/BOOT"
-grub-mkimage -O i386-pc-eltorito -p /boot/grub -o "$STAGE/boot/grub/bios_core.img" $GRUB_BIOS_MODS
-cat /usr/lib/grub/i386-pc/cdboot.img "$STAGE/boot/grub/bios_core.img" > "$STAGE/boot/grub/bios.img"
-rm -f "$STAGE/boot/grub/bios_core.img"
+grub-mkimage -O i386-pc-eltorito -p /boot/grub -o "$STAGE/boot/grub/bios.img" $GRUB_BIOS_MODS
+
+# Regression guard: verify cdboot.img appears ONLY once (at offset 0, NOT doubled at offset 2048)
+HEAD_0="$(dd if="$STAGE/boot/grub/bios.img" bs=1 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+HEAD_2K="$(dd if="$STAGE/boot/grub/bios.img" bs=1 skip=2048 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+CDBOOT_0="$(dd if=/usr/lib/grub/i386-pc/cdboot.img bs=1 count=8 2>/dev/null | od -An -tx1 | tr -d ' \n')"
+if [ "$HEAD_0" != "$CDBOOT_0" ] || [ "$HEAD_2K" = "$CDBOOT_0" ]; then
+    echo "ERROR: invalid bios.img header (head0=$HEAD_0 head2k=$HEAD_2K cdboot=$CDBOOT_0)" >&2
+    exit 1
+fi
+echo "[OK] Verified single cdboot.img prefix in bios.img (head2k=$HEAD_2K)"
 
 grub-mkimage -O x86_64-efi -p /boot/grub -o "$STAGE/EFI/BOOT/BOOTX64.EFI" $GRUB_EFI_MODS
 EFI_IMG="/tmp/portix-pc-efi.img"
