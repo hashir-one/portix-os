@@ -455,6 +455,193 @@ func ListNICs() []NICInfo {
 	return out
 }
 
+// WifiNet describes a discovered Wi-Fi access point for the Network step.
+type WifiNet struct {
+	SSID      string
+	SignalDBm int
+	Secured   bool
+}
+
+// FindWifiIface detects the first wireless interface (wlan*, wlp*).
+func FindWifiIface() string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	for _, i := range ifaces {
+		if strings.HasPrefix(i.Name, "wl") {
+			return i.Name
+		}
+	}
+	return ""
+}
+
+// ScanWifiNetworks scans nearby SSIDs via `iw dev <iface> scan` (non-fatal if no Wi-Fi card).
+func ScanWifiNetworks() []WifiNet {
+	iface := FindWifiIface()
+	if iface == "" {
+		return nil
+	}
+	out, err := exec.Command("iw", "dev", iface, "scan").Output()
+	if err != nil {
+		return nil
+	}
+	seen := map[string]WifiNet{}
+	var cur WifiNet
+	flush := func() {
+		if cur.SSID == "" {
+			return
+		}
+		if prev, ok := seen[cur.SSID]; !ok || cur.SignalDBm > prev.SignalDBm {
+			seen[cur.SSID] = cur
+		}
+		cur = WifiNet{}
+	}
+	for _, raw := range strings.Split(string(out), "\n") {
+		ln := strings.TrimSpace(raw)
+		if strings.HasPrefix(ln, "BSS ") {
+			flush()
+		} else if strings.HasPrefix(ln, "SSID: ") {
+			cur.SSID = strings.TrimSpace(strings.TrimPrefix(ln, "SSID: "))
+		} else if strings.HasPrefix(ln, "signal: ") {
+			f := strings.Fields(strings.TrimPrefix(ln, "signal: "))
+			if len(f) > 0 {
+				if v, err := strconv.ParseFloat(f[0], 64); err == nil {
+					cur.SignalDBm = int(v)
+				}
+			}
+		} else if strings.Contains(ln, "RSN:") || strings.Contains(ln, "WPA:") {
+			cur.Secured = true
+		}
+	}
+	flush()
+	var list []WifiNet
+	for _, v := range seen {
+		list = append(list, v)
+	}
+	return list
+}
+
+// ConnectWifi writes wpa_supplicant.conf safely via wpa_passphrase and triggers dhcpcd.
+func ConnectWifi(ssid, psk string) error {
+	iface := FindWifiIface()
+	if iface == "" {
+		return fmt.Errorf("no wireless adapter found")
+	}
+	_ = os.MkdirAll("/etc/wpa_supplicant", 0700)
+	var conf []byte
+	if psk == "" {
+		conf = []byte(fmt.Sprintf("network={\n  ssid=%q\n  key_mgmt=NONE\n}\n", ssid))
+	} else {
+		out, err := exec.Command("wpa_passphrase", ssid, psk).Output()
+		if err != nil {
+			return fmt.Errorf("wpa_passphrase failed: %w", err)
+		}
+		conf = out
+	}
+	if err := os.WriteFile("/etc/wpa_supplicant/wpa_supplicant.conf", conf, 0600); err != nil {
+		return err
+	}
+	_ = exec.Command("killall", "wpa_supplicant").Run()
+	_ = exec.Command("wpa_supplicant", "-B", "-i", iface, "-c", "/etc/wpa_supplicant/wpa_supplicant.conf").Run()
+	_ = exec.Command("dhcpcd", "-n", iface).Run()
+	return nil
+}
+
+// PasswordStrength scores a password from 0..4 ("Empty" | "Weak" | "Fair" | "Good" | "Strong").
+func PasswordStrength(pw string) (score int, label string) {
+	if pw == "" {
+		return 0, "Default ('portixos')"
+	}
+	if len(pw) >= 6 {
+		score++
+	}
+	if len(pw) >= 10 {
+		score++
+	}
+	hasUp, hasNum, hasSym := false, false, false
+	for _, r := range pw {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUp = true
+		case r >= '0' && r <= '9':
+			hasNum = true
+		case r < 'a' || r > 'z':
+			hasSym = true
+		}
+	}
+	if hasUp && hasNum {
+		score++
+	}
+	if hasSym && len(pw) >= 8 {
+		score++
+	}
+	switch score {
+	case 0, 1:
+		return 1, "Weak"
+	case 2:
+		return 2, "Fair"
+	case 3:
+		return 3, "Good"
+	default:
+		return 4, "Strong"
+	}
+}
+
+// ReadLogTailSource returns the tail of a specific PortixOS log source.
+func ReadLogTailSource(source string, maxLines int) []string {
+	var path string
+	switch source {
+	case "nginx":
+		path = "/var/log/nginx/error.log"
+	case "panel-tunnel":
+		path = "/var/log/portix/tunnel-panel.log"
+	case "apps-tunnel":
+		path = "/var/log/portix/tunnel-apps.log"
+	case "system":
+		path = "/var/log/messages"
+	default:
+		path = "/var/log/portix/portix.log"
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return []string{"[INF] Waiting for " + source + " logs..."}
+	}
+	var lines []string
+	for _, ln := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if t := strings.TrimSpace(ln); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	if len(lines) == 0 {
+		return []string{"[INF] " + source + " log is empty."}
+	}
+	return lines
+}
+
+// ServiceAction runs start/stop/restart on an allowlisted OpenRC service.
+func ServiceAction(name, action string) error {
+	allowed := false
+	for _, s := range coreServices {
+		if s == name {
+			allowed = true
+			break
+		}
+	}
+	if !allowed {
+		return fmt.Errorf("disallowed service: %s", name)
+	}
+	switch action {
+	case "start", "stop", "restart":
+		return exec.Command("rc-service", name, action).Run()
+	default:
+		return fmt.Errorf("disallowed action: %s", action)
+	}
+}
+
 // SetPowerMode writes /etc/portix/power-mode ("eco" | "balanced" | "turbo" | "auto").
 func SetPowerMode(mode string) {
 	_ = os.MkdirAll("/etc/portix", 0755)

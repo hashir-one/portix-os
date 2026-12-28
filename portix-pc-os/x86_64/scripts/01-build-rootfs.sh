@@ -203,6 +203,13 @@ cat > "$RF/etc/local.d/02-portixos-firewall.start" <<'EOF'
 EOF
 chmod 0755 "$RF/etc/local.d/02-portixos-firewall.start"
 
+# Signal mobile-ported boot animation when all default OpenRC services finish
+cat > "$RF/etc/local.d/99-portixos-ready.start" <<'EOF'
+#!/bin/sh
+echo "100|System ready" > /run/portixos-boot-stage
+EOF
+chmod 0755 "$RF/etc/local.d/99-portixos-ready.start"
+
 # Native overlay2 Docker on x86_64!
 cat > "$RF/etc/docker/daemon.json" <<'EOF'
 {

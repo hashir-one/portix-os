@@ -9,6 +9,8 @@ SCHEME="mbr" # mbr (BIOS + UEFI, Toshiba A505 default!) | gpt (UEFI only)
 HOSTNAME="portix-pc"
 LID="server"
 TZ="Asia/Kolkata"
+PROFILE="full"
+KEYMAP="us"
 PW_FILE=""
 ENABLE_FW="1"
 SQUASH="/run/live/portix-pc-rootfs.squashfs"
@@ -20,6 +22,8 @@ while [ $# -gt 0 ]; do
         --hostname) HOSTNAME="$2"; shift 2 ;;
         --lid) LID="$2"; shift 2 ;;
         --tz) TZ="$2"; shift 2 ;;
+        --profile) PROFILE="$2"; shift 2 ;;
+        --keymap) KEYMAP="$2"; shift 2 ;;
         --password-file) PW_FILE="$2"; shift 2 ;;
         --no-firewall) ENABLE_FW="0"; shift 1 ;;
         --squash) SQUASH="$2"; shift 2 ;;
@@ -126,6 +130,16 @@ if [ -n "$PW_FILE" ] && [ -f "$PW_FILE" ]; then
 fi
 if [ "$ENABLE_FW" = "0" ]; then
     rm -f "$TGT/etc/local.d/02-portixos-firewall.start"
+fi
+if [ "$PROFILE" = "minimal" ]; then
+    for svc in docker mariadb nginx php-fpm83; do
+        rm -f "$TGT/etc/runlevels/default/$svc"
+    done
+fi
+echo "$KEYMAP" > "$TGT/etc/portix/keymap"
+if [ "$KEYMAP" = "gb" ]; then
+    mkdir -p "$TGT/etc/conf.d"
+    echo 'KEYMAP="uk"' > "$TGT/etc/conf.d/loadkmap" 2>/dev/null || true
 fi
 UUID_P1="$(blkid -s UUID -o value "$P1")"
 UUID_P2="$(blkid -s UUID -o value "$P2")"

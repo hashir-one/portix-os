@@ -30,9 +30,12 @@ func main() {
 			st.MemTotalMB = snap.MemTotalMB
 			st.CurX, st.CurY = *width-210, *height-82
 			st.ShowCursor = true
-			if *step == 5 {
+			if *step == 7 {
 				st.Pct = 62
-				st.Stage = "Copying PortixOS PC system & Docker stack..."
+				st.DispPct = 62
+				st.Installing = true
+				st.SlideIdx = 0
+				st.Stage = "Extracting PortixOS PC system & Docker stack..."
 				st.ShowDetails = true
 				st.Logs = []string{"[  8%] Unmounting /dev/sda...", "[ 16%] Created MBR layout (BOOT 512M + PORTIX_ROOT ext4)", "[ 28%] Formatting FAT32 BOOT & ext4 PORTIX_ROOT...", "[ 50%] Extracting rootfs squashfs..."}
 			}
@@ -40,7 +43,7 @@ func main() {
 		case "setup":
 			RenderWizard(fb, NewWizardState(), snap)
 		case "bootanim":
-			RenderBootFrame(fb, 0.72, "Enabling laptop lid-close protection & multi-NIC firewall...", "PortixOS PC")
+			RenderBootFrame(fb, 0.72, "Starting Docker overlay2, Nginx, PHP 8.3 & Portix Panel...", "PortixOS PC")
 		default:
 			RenderHUD(fb, snap, 0, *width/2, *height/2, true)
 		}
