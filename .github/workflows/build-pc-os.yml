@@ -67,11 +67,11 @@ jobs:
 
       - name: Build Mode 1 Installer ISO (02-build-iso.sh)
         run: |
-          VERSION="${{ inputs.version }}" sudo -E bash repo/portix-pc-os/x86_64/scripts/02-build-iso.sh
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-pc-os/x86_64/scripts/02-build-iso.sh
 
       - name: Build Mode 2 Portable Persistent USB .img.xz (03-build-portable-img.sh)
         run: |
-          VERSION="${{ inputs.version }}" sudo -E bash repo/portix-pc-os/x86_64/scripts/03-build-portable-img.sh
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-pc-os/x86_64/scripts/03-build-portable-img.sh
 
       - name: Verify both images with Portix Studio's real InspectImage()
         run: |
@@ -92,19 +92,21 @@ jobs:
           	img := filepath.Join(rel, "portix-os-pc-x86_64-portable-"+ver+".img.xz")
           	insISO, err := InspectImage(iso)
           	if err != nil {
-          		t.Fatalf("ISO inspect failed: %v", err)
-          	}
-          	t.Logf("ISO: %+v", insISO)
-          	if !insISO.IsIsohybrid || !insISO.HasMBR || !insISO.HasActiveMBR {
-          		t.Fatalf("ISO failed hybrid/MBR check: %+v", insISO)
+          		t.Errorf("ISO inspect failed: %v", err)
+          	} else {
+          		t.Logf("ISO: %+v", insISO)
+          		if !insISO.IsIsohybrid || !insISO.HasMBR || !insISO.HasActiveMBR || !insISO.HasElTorito {
+          			t.Errorf("ISO failed hybrid/MBR check: %+v", insISO)
+          		}
           	}
           	insImg, err := InspectImage(img)
           	if err != nil {
-          		t.Fatalf("Portable img.xz inspect failed: %v", err)
-          	}
-          	t.Logf("PORTABLE: %+v", insImg)
-          	if !insImg.IsPortableDual || !insImg.HasMBR || !insImg.HasActiveMBR || insImg.Compression != "xz" {
-          		t.Fatalf("Portable image failed dual MBR check: %+v", insImg)
+          		t.Errorf("Portable img.xz inspect failed: %v", err)
+          	} else {
+          		t.Logf("PORTABLE: %+v", insImg)
+          		if !insImg.IsPortableDual || !insImg.HasMBR || !insImg.HasActiveMBR || insImg.Compression != "xz" {
+          			t.Errorf("Portable image failed dual MBR check: %+v", insImg)
+          		}
           	}
           }
           EOF
