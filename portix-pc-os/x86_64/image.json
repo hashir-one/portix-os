@@ -1,0 +1,27 @@
+{
+  "id": "pc-x86_64",
+  "arch": "x86_64",
+  "status": "scaffold",
+  "release_tag_prefix": "pc-x86_64-v",
+  "boot_support": {
+    "legacy_bios_mbr": true,
+    "active_boot_flag": "0x80",
+    "alignment_lba": 2048,
+    "uefi_x64": true,
+    "efi_path": "\\EFI\\BOOT\\BOOTX64.EFI"
+  },
+  "artifacts": {
+    "installer_iso": {
+      "pattern": "portix-os-pc-x86_64-*.iso",
+      "mode": "isohybrid_dd_or_mbr",
+      "description": "Bootable Installer ISO (Legacy BIOS + UEFI) for installing onto internal drives."
+    },
+    "portable_img": {
+      "pattern": "portix-os-pc-x86_64-portable-*.img.xz",
+      "mode": "portable_persistent_mbr",
+      "partition_1": { "label": "BOOT", "fs": "fat32", "size_mb": 512, "active": true, "seed_file": "portix-seed.env" },
+      "partition_2": { "label": "PORTIX_DATA", "fs": "ext4", "auto_expand_on_first_boot": true },
+      "description": "Run PortixOS directly from a USB pendrive with full persistence across reboots."
+    }
+  }
+}

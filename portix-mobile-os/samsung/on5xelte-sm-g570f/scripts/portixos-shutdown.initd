@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+name="portixos-shutdown"
+description="PortixOS Graceful Shutdown Splash & Reverse-Order Service Stop"
+
+depend() {
+    before killprocs savecache mount-ro
+    keyword -prefix
+}
+
+start() {
+    ebegin "Running PortixOS graceful shutdown sequence"
+    if [ -x /usr/local/bin/portixos-shutdown ]; then
+        /usr/local/bin/portixos-shutdown poweroff noexec
+    fi
+    eend 0
+}

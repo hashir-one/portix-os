@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-28",
+  "catalog_name": "PortixOS Official Device Catalog",
+  "maintainer": "Muhammed Hashir M (https://hashir.one)",
+  "devices": [
+    {
+      "id": "on5xelte",
+      "name": "Samsung Galaxy J5 Prime",
+      "subtitle": "SM-G570F / on5xelte • Exynos 7570 • Alpine Linux aarch64",
+      "category": "mobile",
+      "status": "stable",
+      "folder": "portix-mobile-os/samsung/on5xelte-sm-g570f",
+      "repo": "hashir-one/portix-os",
+      "tag_prefixes": ["mobile-on5xelte-v", "v"],
+      "asset_glob": "*on5xelte*-twrp.zip",
+      "checksum_asset": "SHA256SUMS.txt",
+      "flash_method": "twrp_adb",
+      "matchers": ["on5x", "g570f", "g570"],
+      "exclude_matchers": ["g570m", "g570y", "g5700"],
+      "min_data_mb": 1024,
+      "min_battery_pct": 50,
+      "partitions": {
+        "efs": "/dev/block/mmcblk0p3",
+        "boot": "/dev/block/mmcblk0p10",
+        "recovery": "/dev/block/mmcblk0p11",
+        "system": "/dev/block/mmcblk0p20",
+        "userdata": "/dev/block/mmcblk0p24"
+      },
+      "rescue_url": "http://172.16.42.1:8443",
+      "twrp": {
+        "filename": "twrp-3.4.0-0-on5xelte.img",
+        "url": "https://dl.twrp.me/on5xelte/twrp-3.4.0-0-on5xelte.img",
+        "referer": "https://dl.twrp.me/on5xelte/twrp-3.4.0-0-on5xelte.img.html",
+        "sha256": "8818f533fec64557c0657c00908cc30b1170b94c2bc6b38f2e3eb51c89ee9c6f",
+        "download_mode_vid": "04e8",
+        "download_mode_pid": "685d",
+        "recovery_partition": "RECOVERY"
+      },
+      "notes": "Zero-root clean install supported via Download Mode (Heimdall MIT or bring-your-own Odin3 .tar fallback). Proprietary mx140.bin Wi-Fi firmware is copied automatically from the phone's /system partition."
+    },
+    {
+      "id": "pc-x86_64",
+      "name": "PortixOS PC",
+      "subtitle": "x86_64 • Installer ISO & Portable Persistent USB (Legacy BIOS/MBR + UEFI)",
+      "category": "pc",
+      "status": "preview",
+      "folder": "portix-pc-os/x86_64",
+      "repo": "hashir-one/portix-os",
+      "tag_prefixes": ["pc-x86_64-v", "pc-v"],
+      "asset_glob": "*pc-x86_64*.iso",
+      "portable_asset_glob": "*pc-x86_64*portable*.img*",
+      "checksum_asset": "SHA256SUMS.txt",
+      "flash_method": "usb_dual",
+      "min_disk_gb": 4,
+      "notes": "Supports both Mode 1 (Installer USB) and Mode 2 (Portable Persistent OS). Default MBR + active 0x80 boot flag works on old Legacy BIOS PCs and modern UEFI systems."
+    },
+    {
+      "id": "generic-usb",
+      "name": "Generic ISO / IMG Burner",
+      "subtitle": "Any local hybrid Linux, Debian, Alpine, Proxmox, or SBC image",
+      "category": "pc",
+      "status": "ready",
+      "folder": "",
+      "repo": "",
+      "flash_method": "usb_dual",
+      "min_disk_gb": 1,
+      "notes": "Local-file Rufus-grade writer with MBR/GPT inspection, Restart Manager lock reporting, head+tail ClearMBRGPT, aligned writes, and SHA-256 read-back verification."
+    },
+    {
+      "id": "arm-sbc",
+      "name": "Raspberry Pi / ARM SBC",
+      "subtitle": "Planned arm64 SD Card & USB boot images",
+      "category": "sbc",
+      "status": "coming_soon",
+      "folder": "portix-pc-os/arm64",
+      "repo": "hashir-one/portix-os",
+      "tag_prefixes": ["sbc-v"],
+      "asset_glob": "*sbc*.img*",
+      "checksum_asset": "SHA256SUMS.txt",
+      "flash_method": "usb_dual",
+      "min_disk_gb": 4,
+      "notes": "Planned future target. Add its manifest entry and release tag to enable automatically in Portix Studio."
+    }
+  ]
+}

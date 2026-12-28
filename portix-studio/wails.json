@@ -1,0 +1,21 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "PortixStudio",
+  "outputfilename": "PortixStudio-windows-amd64",
+  "frontend:dir": "./frontend",
+  "frontend:install": "",
+  "frontend:build": "",
+  "frontend:dev:watcher": "",
+  "frontend:dev:serverUrl": "",
+  "author": {
+    "name": "Muhammed Hashir M (hashir.one)",
+    "email": "hi@hashir.one"
+  },
+  "info": {
+    "companyName": "Hashir (hashir.one)",
+    "productName": "Portix Studio",
+    "productVersion": "1.0.0",
+    "copyright": "Copyright © 2026 Muhammed Hashir M",
+    "comments": "Universal PortixOS Flasher & Rufus-grade USB Burner (SM-G570F + PC x86_64)"
+  }
+}

@@ -1,0 +1,134 @@
+#!/sbin/openrc-run
+name="portixos-early"
+description="PortixOS early hardware, cgroups, zram, USB RNDIS, Wi-Fi & boot animation"
+
+depend() {
+    need devfs procfs sysfs
+    after modules sysctl
+    keyword -shutdown
+}
+
+stage() {
+    mkdir -p /run
+    printf '%s|%s\n' "$1" "$2" > /run/portixos-boot-stage
+}
+
+start() {
+    ebegin "Initializing PortixOS hardware & boot splash"
+    LOG="/var/log/portixos-boot.log"
+    exec >>"$LOG" 2>&1
+    echo "=== PortixOS early boot $(date) ==="
+
+    stage 12 "Starting PortixOS hardware services..."
+    [ -d /sys/kernel/debug ] && (mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true)
+
+    # Ensure runtime dirs exist BEFORE default runlevel services start!
+    mkdir -p /var/run/php /run/nginx /var/log/nginx /run/mysqld /var/lib/mysql /etc/portix/workers /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp
+    chown www-data:www-data /var/run/php /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
+    chmod 0775 /var/run/php
+    chmod 0770 /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
+    chown mysql:mysql /run/mysqld /var/lib/mysql 2>/dev/null || true
+
+    # First-boot MariaDB system tables init (so public release tarballs never ship stale DB UUIDs)
+    if [ -x /etc/init.d/mariadb ] && [ ! -d /var/lib/mysql/mysql ]; then
+        stage 18 "Initializing MariaDB system tables..."
+        /etc/init.d/mariadb setup || true
+    fi
+
+    # First-boot random phpMyAdmin blowfish_secret (never hardcoded in public release)
+    if [ -f /etc/phpmyadmin/config.inc.php ] && grep -q "blowfish_secret'\] = '';" /etc/phpmyadmin/config.inc.php; then
+        _sec="$(head -c 24 /dev/urandom | base64 | tr -d '/+=\n' | cut -c1-32)"
+        sed -i "s|\['blowfish_secret'\] = '';|['blowfish_secret'] = '${_sec}';|" /etc/phpmyadmin/config.inc.php
+    fi
+
+    # Clear any stale shutdown lock from previous boot
+    rm -rf /run/portixos-shutdown.lock /run/portixos-shutdown-stage
+
+    # Launch boot animation immediately -> transitions smoothly into HUD / Setup Wizard
+    if [ -x /usr/local/bin/portixos-ui ] && [ -c /dev/fb0 ] && ! pidof portixos-ui >/dev/null 2>&1; then
+        nohup /usr/local/bin/portixos-ui --mode auto >>/var/log/portixos-ui.log 2>&1 </dev/null &
+        echo $! > /run/portixos-ui.pid
+    fi
+
+    stage 28 "Mounting cgroup v1 controllers..."
+    if [ -d /sys/fs/cgroup ]; then
+        mountpoint -q /sys/fs/cgroup || mount -t tmpfs -o mode=755 cgroup_root /sys/fs/cgroup 2>/dev/null || true
+        for sub in cpu cpuacct memory devices freezer blkio cpuset net_cls net_prio pids; do
+            if grep -qw "$sub" /proc/cgroups 2>/dev/null; then
+                mkdir -p "/sys/fs/cgroup/$sub"
+                mountpoint -q "/sys/fs/cgroup/$sub" || mount -t cgroup -o "$sub" "$sub" "/sys/fs/cgroup/$sub" 2>/dev/null || true
+            fi
+        done
+    fi
+
+    stage 44 "Activating 1 GiB zram swap (LZO)..."
+    if [ -b /dev/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then
+        echo lzo > /sys/block/zram0/comp_algorithm 2>/dev/null || true
+        echo 1073741824 > /sys/block/zram0/disksize 2>/dev/null || true
+        mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
+    fi
+
+    stage 60 "Bringing up USB-Ethernet gadget (rndis0)..."
+    if [ -d /sys/class/android_usb/android0 ]; then
+        echo 0 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+        # Set valid non-zero f_rndis MAC + WCEIS so Windows gets a real MAC instead of 00-00-00-00-00-00
+        # (all-zero client MAC makes BusyBox udhcpd reject DHCPDISCOVER with 'OFFER abandoned').
+        [ -w /sys/class/android_usb/android0/f_rndis/ethaddr ] && echo 02:50:4f:52:54:02 > /sys/class/android_usb/android0/f_rndis/ethaddr 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/wceis ] && echo 1 > /sys/class/android_usb/android0/f_rndis/wceis 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/vendorID ] && echo 04e8 > /sys/class/android_usb/android0/f_rndis/vendorID 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/manufacturer ] && echo Samsung > /sys/class/android_usb/android0/f_rndis/manufacturer 2>/dev/null || true
+        echo 04e8 > /sys/class/android_usb/android0/idVendor 2>/dev/null || true
+        echo 6863 > /sys/class/android_usb/android0/idProduct 2>/dev/null || true
+        echo rndis > /sys/class/android_usb/android0/functions 2>/dev/null || true
+        echo 1 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+        sleep 1
+    fi
+    USBIF=""
+    for i in 1 2 3 4 5; do
+        ip link show rndis0 >/dev/null 2>&1 && { USBIF="rndis0"; break; }
+        ip link show usb0 >/dev/null 2>&1 && { USBIF="usb0"; break; }
+        sleep 1
+    done
+    if [ -n "$USBIF" ]; then
+        ip addr flush dev "$USBIF" 2>/dev/null || true
+        ip link set dev "$USBIF" address 02:50:4f:52:54:01 2>/dev/null || true
+        ip addr add 172.16.42.1/24 dev "$USBIF" 2>/dev/null || true
+        ip link set "$USBIF" up 2>/dev/null || true
+        if command -v udhcpd >/dev/null 2>&1; then
+            rm -f /run/udhcpd.leases
+            touch /run/udhcpd.leases
+            cat > /etc/udhcpd-usb.conf <<DCFG
+start 172.16.42.2
+end 172.16.42.250
+max_leases 249
+interface $USBIF
+lease_file /run/udhcpd.leases
+auto_time 60
+decline_time 60
+conflict_time 60
+offer_time 60
+opt subnet 255.255.255.0
+opt lease 3600
+DCFG
+            pgrep -f udhcpd-usb.conf >/dev/null 2>&1 || udhcpd -S -a 0 /etc/udhcpd-usb.conf 2>/dev/null || true
+        fi
+    fi
+
+    stage 74 "Connecting Wi-Fi (mx140)..."
+    if [ -f /etc/portix/wpa_supplicant.conf ] && ip link show wlan0 >/dev/null 2>&1; then
+        ip link set wlan0 up 2>/dev/null || true
+        command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
+        pgrep -x wpa_supplicant >/dev/null 2>&1 || wpa_supplicant -B -i wlan0 -c /etc/portix/wpa_supplicant.conf 2>/dev/null || true
+        pgrep -f "udhcpc.*wlan0" >/dev/null 2>&1 || udhcpc -b -i wlan0 -p /run/udhcpc.wlan0.pid 2>/dev/null || true
+        if [ -x /etc/wpa_supplicant/wpa_cli.sh ] && command -v wpa_cli >/dev/null 2>&1; then
+            pgrep -f "wpa_cli.*wlan0" >/dev/null 2>&1 || wpa_cli -B -i wlan0 -a /etc/wpa_supplicant/wpa_cli.sh 2>/dev/null || true
+        fi
+    fi
+
+    stage 88 "Enabling IPv4 forwarding..."
+    sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1 || true
+
+    # Wait briefly for IPv4 so tunnels/networking start cleanly; final 100% is written by local.d after default services
+    stage 92 "Starting server stack..."
+    eend 0
+}
