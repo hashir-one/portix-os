@@ -69,6 +69,9 @@ kernel/fs/overlayfs/*.ko*
 kernel/fs/isofs/*.ko*
 kernel/fs/squashfs/*.ko*
 kernel/drivers/block/loop.ko*
+kernel/drivers/message/fusion/*.ko*
+kernel/drivers/scsi/vmw_pvscsi.ko*
+kernel/drivers/gpu/drm/vmwgfx/*.ko*
 EOF
 cat > "$RF/etc/mkinitfs/mkinitfs.conf" <<'EOF'
 features="ata base cdrom ext4 keymap kms mmc nvme portix-live raid scsi squashfs usb virtio vfat"

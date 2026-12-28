@@ -90,12 +90,21 @@ start() {
     /usr/local/bin/portixos-lid 2>/dev/null || true
     command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
 
-    # 7. Start graphical framebuffer HUD/Setup on tty1 (falls back cleanly to text if no fb0)
-    if [ -x /usr/local/bin/portixos-pc-ui ] && [ -e /dev/fb0 ]; then
-        if [ -f /etc/portix/.live-iso ]; then
-            setsid /usr/local/bin/portixos-pc-ui --mode=installer </dev/null >/var/log/portix/ui.log 2>&1 &
+    # 7. Start graphical framebuffer HUD/Setup on tty1 (wait briefly for KMS/vmwgfx/i915 fb0)
+    if [ -x /usr/local/bin/portixos-pc-ui ]; then
+        i=0
+        while [ ! -e /dev/fb0 ] && [ "$i" -lt 8 ]; do
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ -e /dev/fb0 ]; then
+            if [ -f /etc/portix/.live-iso ]; then
+                setsid /usr/local/bin/portixos-pc-ui --mode=installer </dev/null >/var/log/portix/ui.log 2>&1 &
+            else
+                setsid /usr/local/bin/portixos-pc-ui --mode=auto </dev/null >/var/log/portix/ui.log 2>&1 &
+            fi
         else
-            setsid /usr/local/bin/portixos-pc-ui --mode=auto </dev/null >/var/log/portix/ui.log 2>&1 &
+            echo "[portixos-pc-early] /dev/fb0 not present after 8s; leaving text console active" >/var/log/portix/ui.log
         fi
     fi
 
