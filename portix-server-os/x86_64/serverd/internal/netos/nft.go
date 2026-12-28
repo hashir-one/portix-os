@@ -45,7 +45,8 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	sb.WriteString("    type filter hook input priority filter - 5; policy drop;\n")
 	sb.WriteString("    iif \"lo\" accept\n")
 	sb.WriteString("    ct state established,related accept\n")
-	sb.WriteString("    iifname { \"docker0\", \"br-*\" } accept\n")
+	sb.WriteString("    iifname \"docker0\" accept\n")
+	sb.WriteString("    iifname \"br-*\" accept\n")
 	if cfg.ICMPRateLimit {
 		sb.WriteString("    ip protocol icmp limit rate 15/second accept\n")
 		sb.WriteString("    ip6 nexthdr ipv6-icmp limit rate 15/second accept\n")
@@ -63,9 +64,9 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 		fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept\n", cfg.LANIFace)
 		fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport 53 accept\n", cfg.LANIFace)
 	}
-	// Permanent RFC1918 management access so admin is never locked out of SSH/Console!
-	sb.WriteString("    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 22, 8443 } accept\n")
-	sb.WriteString("    ip6 saddr fe80::/10 tcp dport { 22, 8443 } accept\n")
+	// Permanent RFC1918 management + LAN hosting access so admin is never locked out of SSH/Console/Web!
+	sb.WriteString("    ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 22, 80, 443, 8443 } accept\n")
+	sb.WriteString("    ip6 saddr fe80::/10 tcp dport { 22, 80, 443, 8443 } accept\n")
 
 	for _, r := range b.ACLRules {
 		if !r.Enabled || r.Chain != "INPUT" || r.Locked {
@@ -82,8 +83,10 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	sb.WriteString("  chain forward {\n")
 	sb.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
 	sb.WriteString("    ct state established,related accept\n")
-	sb.WriteString("    iifname { \"docker0\", \"br-*\" } accept\n")
-	sb.WriteString("    oifname { \"docker0\", \"br-*\" } accept\n")
+	sb.WriteString("    iifname \"docker0\" accept\n")
+	sb.WriteString("    iifname \"br-*\" accept\n")
+	sb.WriteString("    oifname \"docker0\" accept\n")
+	sb.WriteString("    oifname \"br-*\" accept\n")
 
 	if isGW {
 		if cfg.BogonFilter && safeIFaceRe.MatchString(cfg.WANIFace) {

@@ -42,16 +42,24 @@ fi
 [ -f "$SQUASH" ] || die "Live rootfs squashfs not found: $SQUASH"
 
 # Hard guard: never overwrite active live/boot media
-for mp in /run/live/medium /lib/live/mount/medium /; do
+for mp in /run/live/medium /lib/live/mount/medium / /boot; do
     SRC="$(findmnt -n -o SOURCE "$mp" 2>/dev/null || true)"
     case "$SRC" in
         "${DISK}"*) die "REFUSED: $DISK is the active boot media ($mp)!" ;;
     esac
 done
 
-emit 8 "Unmounting existing partitions on $DISK..."
 TGT="/mnt/portix-install"
-umount -lf "$TGT/boot" "$TGT" 2>/dev/null || true
+cleanup_mounts() {
+    for d in run sys proc dev boot; do
+        umount -lf "$TGT/$d" 2>/dev/null || true
+    done
+    umount -lf "$TGT" 2>/dev/null || true
+}
+trap cleanup_mounts EXIT
+
+emit 8 "Unmounting existing partitions on $DISK..."
+cleanup_mounts
 for mp in $(lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -v '^$'); do
     umount -lf "$mp" 2>/dev/null || true
 done
@@ -59,6 +67,8 @@ swapoff -a 2>/dev/null || true
 sleep 1
 
 emit 16 "Creating $SCHEME partition table on $DISK..."
+command -v wipefs >/dev/null 2>&1 && wipefs -a "$DISK" >/dev/null 2>&1 || true
+command -v sgdisk >/dev/null 2>&1 && sgdisk -Z "$DISK" >/dev/null 2>&1 || true
 dd if=/dev/zero of="$DISK" bs=1M count=2 status=none 2>/dev/null || true
 if [ "$SCHEME" = "gpt" ]; then
     parted -s "$DISK" mklabel gpt
@@ -82,6 +92,14 @@ case "$DISK" in
     *nvme*|*mmcblk*) P1="${DISK}p${B_IDX}"; P2="${DISK}p${R_IDX}" ;;
     *) P1="${DISK}${B_IDX}"; P2="${DISK}${R_IDX}" ;;
 esac
+
+for _ in 1 2 3 4 5; do
+    [ -b "$P1" ] && [ -b "$P2" ] && break
+    partprobe "$DISK" 2>/dev/null || true
+    udevadm settle 2>/dev/null || true
+    sleep 1
+done
+[ -b "$P1" ] && [ -b "$P2" ] || die "Partitions $P1 / $P2 did not appear after partitioning"
 
 emit 26 "Formatting BOOT (FAT32) & PORTIX_ROOT (ext4)..."
 mkfs.vfat -F 32 -n BOOT "$P1" >/dev/null
@@ -163,7 +181,7 @@ for d in run sys proc dev; do umount "$TGT/$d" 2>/dev/null || true; done
 
 emit 96 "Flushing buffers to disk..."
 sync
-umount "$TGT/boot" 2>/dev/null || true
-umount "$TGT" 2>/dev/null || true
+cleanup_mounts
+trap - EXIT
 
 emit 100 "Installation complete! Remove installer media and restart."

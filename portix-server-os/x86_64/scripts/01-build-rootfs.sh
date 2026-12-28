@@ -289,10 +289,20 @@ chroot "$RF" systemctl enable \
     acpid.service fail2ban.service zramswap.service cron.service \
     docker.service nginx.service mariadb.service || true
 
+# Disable systemd-logind automatic lid suspend so acpid + portix-lid owns server/ignore/suspend policy
+mkdir -p "$RF/etc/systemd/logind.conf.d"
+cat > "$RF/etc/systemd/logind.conf.d/99-portix-lid.conf" <<'EOF'
+[Login]
+HandleLidSwitch=ignore
+HandleLidSwitchExternalPower=ignore
+HandleLidSwitchDocked=ignore
+EOF
+
 # Allow portix-ui to read ONLY the kiosk token when created (0640 root:portix-ui)
-# Disable standalone dnsmasq service (portixosd manages /etc/dnsmasq.d/portix-server.conf directly)
+# Disable standalone dnsmasq/hostapd (managed by portixosd) and getty@tty1 (prevents race with greetd on vt1)
 chroot "$RF" systemctl disable dnsmasq.service 2>/dev/null || true
 chroot "$RF" systemctl disable hostapd.service 2>/dev/null || true
+chroot "$RF" systemctl disable getty@tty1.service 2>/dev/null || true
 chroot "$RF" systemctl set-default graphical.target || true
 
 # Branding

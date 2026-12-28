@@ -23,9 +23,11 @@ if [ -f /etc/portix/.live-iso ]; then
     TARGET_URL="http://127.0.0.1:8443/installer?kiosk=${TOKEN}"
 fi
 
-# Wait briefly for portixosd to bind :8443 so user never sees a connection error page
+LOG_FILE="${HOME:-/tmp}/portix-kiosk.log"
+
+# Wait up to 24s for portixosd to bind :8443 so slow CPUs never show a connection error page
 i=0
-while [ "$i" -lt 25 ]; do
+while [ "$i" -lt 60 ]; do
     if curl -fsS -m 1 http://127.0.0.1:8443/api/health >/dev/null 2>&1; then
         break
     fi
@@ -34,11 +36,12 @@ while [ "$i" -lt 25 ]; do
 done
 
 run_pixman() {
+    echo "[portix-kiosk] launching cage+cog with pixman software rendering" >> "$LOG_FILE" 2>/dev/null || true
     export WLR_RENDERER=pixman
     export LIBGL_ALWAYS_SOFTWARE=1
     export WEBKIT_DISABLE_COMPOSITING_MODE=1
     export WEBKIT_DISABLE_DMABUF_RENDERER=1
-    exec cage -s -- cog --platform=wl "$TARGET_URL"
+    exec cage -s -- cog --platform=wl "$TARGET_URL" >> "$LOG_FILE" 2>&1
 }
 
 if grep -q 'portix_pixman=1' /proc/cmdline 2>/dev/null || [ -f "$PIXMAN_FLAG" ]; then
@@ -46,7 +49,7 @@ if grep -q 'portix_pixman=1' /proc/cmdline 2>/dev/null || [ -f "$PIXMAN_FLAG" ];
 fi
 
 START_TS="$(date +%s)"
-cage -s -- cog --platform=wl "$TARGET_URL" || true
+cage -s -- cog --platform=wl "$TARGET_URL" >> "$LOG_FILE" 2>&1 || true
 END_TS="$(date +%s)"
 
 # If hardware GLES compositor exited within 6 seconds (e.g., VMware no-3D or GMA 4500MHD), retry with pixman!

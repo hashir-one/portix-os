@@ -131,7 +131,7 @@ func ApplyTrafficShaping(cfg store.Config, devices []store.Device, demo bool) er
 	var firstErr error
 	for _, c := range cmds {
 		out, err := exec.Command("tc", c...).CombinedOutput()
-		if err != nil && c[0] != "qdisc" && c[1] != "del" {
+		if err != nil && !(c[0] == "qdisc" && c[1] == "del") {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("tc %s: %s", strings.Join(c, " "), strings.TrimSpace(string(out)))
 			}

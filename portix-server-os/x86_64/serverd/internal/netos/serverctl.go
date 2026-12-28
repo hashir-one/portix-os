@@ -210,6 +210,9 @@ func ListDisks(demo bool) []DiskInfo {
 	}
 	bootSrc, _ := exec.Command("findmnt", "-n", "-o", "SOURCE", "/run/live/medium").Output()
 	if len(strings.TrimSpace(string(bootSrc))) == 0 {
+		bootSrc, _ = exec.Command("findmnt", "-n", "-o", "SOURCE", "/lib/live/mount/medium").Output()
+	}
+	if len(strings.TrimSpace(string(bootSrc))) == 0 {
 		bootSrc, _ = exec.Command("findmnt", "-n", "-o", "SOURCE", "/").Output()
 	}
 	bs := strings.TrimSpace(string(bootSrc))

@@ -87,6 +87,9 @@ func TestNftIsolationAndAntiLockout(t *testing.T) {
 			t.Fatalf("missing %q in nft ruleset:\n%s", must, out)
 		}
 	}
+	if strings.Contains(out, `{ "docker0", "br-*" }`) {
+		t.Fatalf("wildcard inside anonymous nft set breaks Debian 12 nftables:\n%s", out)
+	}
 }
 
 func TestTCShaperAndDnsmasq(t *testing.T) {

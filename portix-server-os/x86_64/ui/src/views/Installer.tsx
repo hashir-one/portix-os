@@ -46,8 +46,18 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
 
   const startInstall = async () => {
     setErr('');
+    setDone(false);
+    setLogs([]);
+    setPct(0);
+    setStage('Starting installer...');
     setStep(5);
-    await api.post('/api/installer/start', { disk: selectedDisk, scheme, hostname, password, timezone, profile, lid, gw_mode: gwMode });
+    try {
+      await api.post('/api/installer/start', { disk: selectedDisk, scheme, hostname, password, timezone, profile, lid, gw_mode: gwMode });
+    } catch (e) {
+      setErr(String(e));
+      setStage('Failed to start');
+      setDone(true);
+    }
   };
 
   return (
@@ -260,7 +270,12 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
               <button type="button" disabled={!selectedDisk} onClick={startInstall} className="rounded-[4px] bg-bad px-5 py-2 text-xs font-medium text-white">Erase & Install</button>
             )}
             {step === 5 && done && (
-              <button type="button" onClick={onDone} className="btn-cobalt h-9 px-5 text-xs">Open Console</button>
+              <div className="flex items-center gap-2">
+                {!err && (
+                  <button type="button" onClick={() => void api.post('/api/server/power', { key: 'reboot', value: '' })} className="btn-cobalt h-9 px-5 text-xs">Reboot Now</button>
+                )}
+                <button type="button" onClick={onDone} className="btn-ghost h-9 px-4 text-xs">Open Console</button>
+              </div>
             )}
           </div>
         </main>

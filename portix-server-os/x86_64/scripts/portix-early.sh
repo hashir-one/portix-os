@@ -20,7 +20,8 @@ if [ ! -s /run/portixos-kiosk.token ]; then
     chmod 0640 /run/portixos-kiosk.token
 fi
 
-# 1. Import FAT32 BOOT partition portix-seed.env (written by Portix Studio or user)
+# 1. Import FAT32 BOOT partition portix-seed.env (written by Portix Studio or user; never on Live ISO!)
+if [ ! -f /etc/portix/.live-iso ]; then
 BOOT_DEV="$(blkid -L BOOT 2>/dev/null || true)"
 if [ -n "$BOOT_DEV" ] && mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; then
     if [ -f /mnt/boot/portix-seed.env ] && [ ! -f /etc/portix/.seed-applied ]; then
@@ -59,6 +60,7 @@ if [ -n "$BOOT_DEV" ] && mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; 
         sed -i 's/^PORTIX_WIFI_PSK=.*/PORTIX_WIFI_PSK=""/; s/^PORTIX_WIFI_PSK2=.*/PORTIX_WIFI_PSK2=""/; s/^PORTIX_ROOT_PASS=.*/PORTIX_ROOT_PASS=""/' /mnt/boot/portix-seed.env 2>/dev/null || true
     fi
     umount /mnt/boot 2>/dev/null || true
+fi
 fi
 
 # 2. Portable USB P2 auto-expand on first boot

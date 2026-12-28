@@ -26,7 +26,7 @@ func main() {
 
 	ver := os.Getenv("PORTIX_VERSION")
 	if ver == "" {
-		ver = "1.0.0-alpha.1"
+		ver = "1.0.0-alpha.2"
 	}
 
 	st, err := store.Open(*dbPath)

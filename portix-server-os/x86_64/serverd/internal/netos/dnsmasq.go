@@ -107,6 +107,7 @@ func ApplyDnsmasq(b store.ConfigBundle, demo bool) error {
 		return nil
 	}
 	_ = os.MkdirAll("/etc/dnsmasq.d", 0755)
+	_ = os.MkdirAll("/var/lib/misc", 0755)
 	confPath := "/etc/dnsmasq.d/portix-server.conf"
 	if err := os.WriteFile(confPath, []byte(RenderDnsmasqConfig(b)), 0644); err != nil {
 		return err

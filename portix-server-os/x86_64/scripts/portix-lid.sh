@@ -42,7 +42,7 @@ case "$POLICY" in
         ;;
     *)
         if [ "$STATE" = "closed" ]; then
-            set_backlight 0 1
+            set_backlight 0 4
         else
             set_backlight "$SAVED_BL" 0
         fi

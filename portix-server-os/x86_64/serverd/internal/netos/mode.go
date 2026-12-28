@@ -126,7 +126,7 @@ func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 				if _, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil {
 					_ = exec.Command("ip", "addr", "replace", cfg.LANCIDR, "dev", cfg.LANIFace).Run()
 				}
-				if ip := net.ParseIP(cfg.UpstreamGW); ip != nil {
+				if ip := net.ParseIP(cfg.UpstreamGW); ip != nil && safeIFaceRe.MatchString(cfg.WANIFace) {
 					_ = exec.Command("ip", "route", "replace", "default", "via", ip.String(), "dev", cfg.WANIFace).Run()
 				}
 			}
