@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Portix Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <svg width="24" height="24" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+          <rect width="28" height="28" rx="7" fill="var(--primary)" />
+          <path d="M9.5 20V8.5h5.2c2.8 0 4.3 1.4 4.3 3.7 0 2.3-1.5 3.7-4.3 3.7h-2.5V20H9.5zm2.7-6.3h2.3c1.2 0 1.9-.5 1.9-1.5s-.7-1.5-1.9-1.5h-2.3v3z" fill="var(--primary-fg)" />
+        </svg>
+        <span class="brand-title">Portix Studio</span>
+        <span class="brand-sub mono">hashir-one/portix-os</span>
+      </div>
+      <div class="topbar-right">
+        <button id="header-mob-pill" class="pill pill-warning" style="cursor:pointer" type="button">
+          <span class="pill-dot"></span>
+          <span id="header-mob-text">Checking device…</span>
+        </button>
+        <button id="btn-toggle-log" class="btn" type="button">Log <span id="log-count" class="mono tabular">(0)</span></button>
+      </div>
+    </header>
+
+    <div class="body-row">
+      <!-- Navigation Rail -->
+      <aside class="nav-rail">
+        <nav class="nav-list" role="tablist" aria-label="Main navigation">
+          <button role="tab" class="nav-btn" data-tab="mobile" aria-selected="true" type="button">
+            <span>Flash Mobile</span><span class="nav-key mono">1</span>
+          </button>
+          <button role="tab" class="nav-btn" data-tab="usb" aria-selected="false" type="button">
+            <span>Burn PC USB</span><span class="nav-key mono">2</span>
+          </button>
+          <button role="tab" class="nav-btn" data-tab="devices" aria-selected="false" type="button">
+            <span>Devices</span><span class="nav-key mono">3</span>
+          </button>
+          <button role="tab" class="nav-btn" data-tab="releases" aria-selected="false" type="button">
+            <span>Releases</span><span class="nav-key mono">4</span>
+          </button>
+          <button role="tab" class="nav-btn" data-tab="backups" aria-selected="false" type="button">
+            <span>Backups</span><span class="nav-key mono">5</span>
+          </button>
+          <button role="tab" class="nav-btn" data-tab="settings" aria-selected="false" type="button">
+            <span>Settings</span><span class="nav-key mono">6</span>
+          </button>
+        </nav>
+        <div class="rail-footer">
+          <div class="rail-kv"><span>Version</span><strong id="rail-ver" class="mono tabular">1.0.0</strong></div>
+          <div class="rail-kv"><span>Catalog</span><strong id="rail-cat">embedded</strong></div>
+          <div class="rail-kv"><span>By Hashir</span><button class="btn-link" type="button" data-open-url="https://hashir.one">hashir.one</button></div>
+        </div>
+      </aside>
+
+      <!-- Main Column -->
+      <div class="main-col">
+        <main class="workspace">
+          <!-- 1. FLASH MOBILE -->
+          <section id="tab-mobile" class="tab-panel enter">
+            <div class="page-head">
+              <div>
+                <h1 id="mob-title">Flash Mobile</h1>
+                <p id="mob-subtitle">Samsung Galaxy J5 Prime (SM-G570F / on5xelte) — zero root or Magisk required.</p>
+              </div>
+              <div class="flex-row">
+                <div class="segmented" role="group" aria-label="Mobile install mode">
+                  <button id="mob-mode-clean" class="seg-btn active" type="button">Clean Unrooted</button>
+                  <button id="mob-mode-fast" class="seg-btn" type="button">Fast Upgrade</button>
+                </div>
+                <button id="btn-mob-refresh" class="btn" type="button">Refresh</button>
+              </div>
+            </div>
+
+            <!-- Live Mobile Summary Strip -->
+            <div class="grid-4">
+              <div class="stat-tile"><div class="stat-label">Connection</div><div id="mob-st-conn" class="stat-val">Probing…</div></div>
+              <div class="stat-tile"><div class="stat-label">Model Guard</div><div id="mob-st-model" class="stat-val mono">—</div></div>
+              <div class="stat-tile"><div class="stat-label">Battery</div><div id="mob-st-batt" class="stat-val mono tabular">—</div></div>
+              <div class="stat-tile"><div class="stat-label">/data Storage</div><div id="mob-st-data" class="stat-val mono tabular">—</div></div>
+            </div>
+
+            <!-- Clean Unrooted 6-Step Wizard -->
+            <div id="clean-wizard" style="display:flex;flex-direction:column;gap:14px;">
+              <div class="card" style="padding:12px 16px;">
+                <ol id="wiz-stepper" class="stepper"></ol>
+              </div>
+              <div id="wiz-card" class="card"></div>
+              <div class="flex-between">
+                <button id="wiz-prev" class="btn" type="button">Back</button>
+                <div class="flex-row">
+                  <span id="mob-err-clean" class="error-inline"></span>
+                  <button id="wiz-next" class="btn btn-primary" type="button">Continue</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Fast Upgrade Mode -->
+            <div id="fast-panel" class="card hidden" style="display:flex;flex-direction:column;gap:14px;">
+              <div class="flex-between" style="padding-bottom:12px;border-bottom:1px solid var(--card-border);">
+                <div>
+                  <strong style="font-size:14px;">Direct TWRP Install / Upgrade</strong>
+                  <div id="fast-note" style="font-size:12px;color:var(--muted);margin-top:2px;">Connect SM-G570F in TWRP recovery mode.</div>
+                </div>
+                <div class="flex-row">
+                  <button id="btn-mob-adb-dl" class="btn hidden" type="button">Download ADB</button>
+                  <button id="btn-mob-reboot-twrp" class="btn" type="button">Reboot → TWRP</button>
+                  <button id="btn-mob-pick-zip" class="btn" type="button">Local ZIP…</button>
+                </div>
+              </div>
+              <div id="fast-zip-label" class="callout">Source: <strong>Latest verified GitHub Release</strong> (<span class="mono">hashir-one/portix-os</span>)</div>
+              <div class="flex-row" style="gap:18px;">
+                <label class="check-row"><input id="chk-mob-reboot" type="checkbox" checked /> Auto-reboot into PortixOS after flash</label>
+                <button id="btn-fast-backup" class="btn" type="button">Backup EFS / BOOT / RECOVERY</button>
+                <button id="btn-fast-flash" class="btn btn-primary" type="button">Flash Latest Release</button>
+              </div>
+            </div>
+
+            <!-- Shared Progress -->
+            <div class="card" style="padding:12px 16px;display:flex;flex-direction:column;gap:6px;">
+              <div class="flex-between" style="font-size:12px;">
+                <span id="mob-prog-stage" style="color:var(--muted);">Ready</span>
+                <span id="mob-prog-pct" class="mono tabular">0%</span>
+              </div>
+              <div class="progress-track"><div id="mob-prog-bar" class="progress-fill"></div></div>
+            </div>
+          </section>
+
+          <!-- 2. BURN PC USB -->
+          <section id="tab-usb" class="tab-panel hidden">
+            <div class="page-head">
+              <div>
+                <h1>Burn PC USB</h1>
+                <p>Rufus-grade Windows IOCTL engine — supports Legacy BIOS / MBR PCs and modern UEFI.</p>
+              </div>
+              <div class="flex-row">
+                <div class="segmented" role="group" aria-label="USB mode">
+                  <button id="usb-mode-inst" class="seg-btn active" type="button">Installer USB</button>
+                  <button id="usb-mode-port" class="seg-btn" type="button">Portable OS</button>
+                </div>
+                <button id="btn-usb-rescan" class="btn" type="button">Rescan Drives</button>
+              </div>
+            </div>
+
+            <div class="usb-grid">
+              <div class="card" style="display:flex;flex-direction:column;gap:14px;">
+                <div class="grid-2">
+                  <div class="field">
+                    <label>Image File (.iso, .img, .img.gz, .img.xz)</label>
+                    <div class="flex-row">
+                      <input id="usb-img-path" class="input mono" type="text" placeholder="Choose an ISO or IMG file…" style="flex:1;" />
+                      <button id="btn-usb-pick" class="btn" type="button">Browse…</button>
+                    </div>
+                  </div>
+                  <div class="field">
+                    <label for="usb-scheme">Target System / Scheme</label>
+                    <select id="usb-scheme">
+                      <option value="mbr">MBR — Legacy BIOS + UEFI-CSM</option>
+                      <option value="hybrid">Auto / Hybrid (Keep isohybrid)</option>
+                      <option value="gpt">GPT — UEFI Only (&gt; 2 TB)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="usb-inspect-box" class="callout flex-between">
+                  <span id="usb-inspect-text">Select a local image to inspect MBR / GPT / isohybrid / Windows ISO headers.</span>
+                  <span id="usb-inspect-pill" class="pill pill-primary mono">Ready</span>
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:6px;">
+                  <div class="flex-between" style="font-size:11.5px;color:var(--muted);">
+                    <span>Resulting Pendrive Layout</span>
+                    <span id="usb-layout-meta" class="mono">MBR Active 0x80 • LBA 2048</span>
+                  </div>
+                  <div id="usb-part-bar" class="part-bar"></div>
+                </div>
+
+                <div id="usb-seed-box" class="hidden" style="display:flex;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid var(--card-border);">
+                  <div style="font-size:12px;font-weight:600;">Portable First-Boot Seed (written to FAT32 BOOT partition)</div>
+                  <div class="grid-3">
+                    <div class="field"><label for="seed-host">Hostname</label><input id="seed-host" class="input mono" value="portix-usb" /></div>
+                    <div class="field"><label for="seed-ssid">Wi-Fi SSID (optional)</label><input id="seed-ssid" class="input" placeholder="Network name" /></div>
+                    <div class="field"><label for="seed-psk">Wi-Fi Password</label><input id="seed-psk" class="input" type="password" placeholder="Optional" /></div>
+                  </div>
+                </div>
+
+                <div class="grid-2" style="padding-top:10px;border-top:1px solid var(--card-border);">
+                  <label class="check-row"><input id="chk-clear-gpt" type="checkbox" checked /> Clear head + backup GPT (2 MB each)</label>
+                  <label class="check-row"><input id="chk-old-bios" type="checkbox" checked /> Old-BIOS quirk fix (2006–2012 PCs)</label>
+                  <label class="check-row"><input id="chk-verify-usb" type="checkbox" checked /> SHA-256 read-back verification</label>
+                  <label class="check-row"><input id="chk-badblock" type="checkbox" /> Quick fake/bad-block check</label>
+                  <label class="check-row"><input id="chk-eject" type="checkbox" checked /> Safely eject USB after flush</label>
+                </div>
+              </div>
+
+              <div class="card" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px;">
+                <div style="display:flex;flex-direction:column;gap:8px;">
+                  <div class="flex-between">
+                    <strong style="font-size:13.5px;">Target USB Drive</strong>
+                    <span class="pill pill-success">Internal Disks Locked</span>
+                  </div>
+                  <div id="usb-allowed-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+                  <div id="usb-blocked-list" style="display:flex;flex-direction:column;gap:5px;padding-top:8px;border-top:1px solid var(--card-border);"></div>
+                </div>
+
+                <div style="display:flex;flex-direction:column;gap:10px;padding-top:10px;border-top:1px solid var(--card-border);">
+                  <div class="flex-between" style="font-size:12px;">
+                    <span id="usb-prog-stage" style="color:var(--muted);">Idle — UAC requested on write only</span>
+                    <span id="usb-prog-pct" class="mono tabular">0%</span>
+                  </div>
+                  <div class="progress-track"><div id="usb-prog-bar" class="progress-fill"></div></div>
+                  <span id="usb-err" class="error-inline"></span>
+                  <button id="btn-usb-burn" class="btn btn-primary" type="button" disabled style="width:100%;padding:9px;">Select Image &amp; USB Drive</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 3. DEVICES -->
+          <section id="tab-devices" class="tab-panel hidden">
+            <div class="page-head">
+              <div>
+                <h1>Device Registry</h1>
+                <p>Synced from <span class="mono">devices.json</span> — add future phones or PC ISOs without rebuilding.</p>
+              </div>
+              <div class="flex-row">
+                <button id="btn-dev-sync" class="btn" type="button">Sync Catalog</button>
+                <button id="btn-dev-add-open" class="btn btn-primary" type="button">Add Device</button>
+              </div>
+            </div>
+
+            <div class="segmented" id="dev-filter">
+              <button class="seg-btn active" data-cat="all" type="button">All</button>
+              <button class="seg-btn" data-cat="mobile" type="button">Mobile</button>
+              <button class="seg-btn" data-cat="pc" type="button">PC / ISO</button>
+              <button class="seg-btn" data-cat="sbc" type="button">ARM / SBC</button>
+            </div>
+
+            <div id="dev-add-card" class="card hidden" style="display:flex;flex-direction:column;gap:12px;">
+              <div class="grid-4">
+                <div class="field"><label for="new-id">ID (slug)</label><input id="new-id" class="input mono" placeholder="e.g. a50" /></div>
+                <div class="field"><label for="new-name">Display Name</label><input id="new-name" class="input" placeholder="e.g. Galaxy A50" /></div>
+                <div class="field"><label for="new-repo">GitHub Repo</label><input id="new-repo" class="input mono" value="hashir-one/portix-os" /></div>
+                <div class="field"><label for="new-cat">Category</label>
+                  <select id="new-cat"><option value="mobile">Mobile (TWRP/ADB)</option><option value="pc">PC (BIOS/MBR + UEFI)</option><option value="sbc">ARM / SBC</option></select>
+                </div>
+              </div>
+              <div class="grid-2">
+                <div class="field"><label for="new-glob">Asset Glob</label><input id="new-glob" class="input mono" placeholder="e.g. *a50*-twrp.zip" /></div>
+                <div class="field"><label for="new-match">Model Matchers (comma-separated)</label><input id="new-match" class="input mono" placeholder="e.g. a50, a505" /></div>
+              </div>
+              <div class="flex-between">
+                <span id="dev-add-err" class="error-inline"></span>
+                <div class="flex-row">
+                  <button id="btn-dev-add-cancel" class="btn" type="button">Cancel</button>
+                  <button id="btn-dev-add-save" class="btn btn-primary" type="button">Save Profile</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="dev-grid" class="grid-3"></div>
+          </section>
+
+          <!-- 4. RELEASES -->
+          <section id="tab-releases" class="tab-panel hidden">
+            <div class="page-head">
+              <div>
+                <h1>Releases &amp; Downloads</h1>
+                <p>Live assets from <span class="mono">hashir-one/portix-os</span> — SHA-256 verified before caching.</p>
+              </div>
+              <div class="flex-row">
+                <input id="rel-search" class="input" type="search" placeholder="Filter assets…" style="width:200px;" />
+                <button id="btn-rel-refresh" class="btn" type="button">Refresh</button>
+              </div>
+            </div>
+
+            <div class="card" style="padding:0;overflow:hidden;">
+              <table>
+                <thead>
+                  <tr><th>Asset</th><th>Tag</th><th class="right">Size</th><th>Cache</th><th class="right">Action</th></tr>
+                </thead>
+                <tbody id="rel-tbody"><tr><td colspan="5" style="color:var(--muted);">Loading releases…</td></tr></tbody>
+              </table>
+            </div>
+            <div id="rel-prog-wrap" class="card hidden" style="padding:10px 14px;display:flex;flex-direction:column;gap:5px;">
+              <div class="flex-between" style="font-size:12px;"><span id="rel-prog-stage">Downloading…</span><span id="rel-prog-pct" class="mono tabular">0%</span></div>
+              <div class="progress-track"><div id="rel-prog-bar" class="progress-fill"></div></div>
+            </div>
+          </section>
+
+          <!-- 5. BACKUPS -->
+          <section id="tab-backups" class="tab-panel hidden">
+            <div class="page-head">
+              <div>
+                <h1>Partition Backups</h1>
+                <p>Pre-flash <span class="mono">EFS</span>, <span class="mono">BOOT</span>, and <span class="mono">RECOVERY</span> snapshots stored safely on this PC.</p>
+              </div>
+              <div class="flex-row">
+                <button id="btn-bk-refresh" class="btn" type="button">Refresh</button>
+                <button id="btn-bk-open" class="btn" type="button">Open Backup Folder</button>
+              </div>
+            </div>
+            <div class="card" style="padding:0;overflow:hidden;">
+              <table>
+                <thead>
+                  <tr><th>Snapshot</th><th>Files</th><th class="right">Size</th><th>Integrity</th><th class="right">Action</th></tr>
+                </thead>
+                <tbody id="bk-tbody"><tr><td colspan="5" style="color:var(--muted);">No backups yet.</td></tr></tbody>
+              </table>
+            </div>
+            <div id="restore-guide" class="card hidden" style="display:flex;flex-direction:column;gap:8px;">
+              <strong style="font-size:13px;">Zero-Brick Stock Rollback Commands (inside TWRP)</strong>
+              <pre class="tree mono">adb push boot.img /tmp/boot.img
+adb shell dd if=/tmp/boot.img of=/dev/block/mmcblk0p10 bs=4096 conv=fsync
+adb push recovery.img /tmp/recovery.img
+adb shell dd if=/tmp/recovery.img of=/dev/block/mmcblk0p11 bs=4096 conv=fsync</pre>
+            </div>
+          </section>
+
+          <!-- 6. SETTINGS -->
+          <section id="tab-settings" class="tab-panel hidden">
+            <div class="page-head">
+              <div>
+                <h1>Settings &amp; Layout</h1>
+                <p>Manage remote catalog URL, tool paths, and branch-wise repository map.</p>
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="card" style="display:flex;flex-direction:column;gap:12px;">
+                <div class="field">
+                  <label for="set-cat-url">Remote Device Catalog URL</label>
+                  <input id="set-cat-url" class="input mono" />
+                </div>
+                <label class="check-row"><input id="set-verify" type="checkbox" checked /> Always verify SHA-256 checksums</label>
+                <label class="check-row"><input id="set-autocheck" type="checkbox" checked /> Check for updates on startup</label>
+                <div class="flex-between">
+                  <span id="set-msg" style="font-size:12px;color:var(--success);"></span>
+                  <button id="btn-set-save" class="btn btn-primary" type="button">Save Settings</button>
+                </div>
+              </div>
+              <div class="card" style="display:flex;flex-direction:column;gap:8px;font-size:12px;">
+                <strong>Detected Local Tools</strong>
+                <div class="callout mono" id="tool-adb">ADB: —</div>
+                <div class="callout mono" id="tool-heimdall">Heimdall: —</div>
+                <div class="callout mono" id="tool-writer">DiskWriter: —</div>
+                <div class="callout mono" id="tool-cache">Cache: —</div>
+              </div>
+            </div>
+          </section>
+        </main>
+
+        <!-- Collapsible Activity Log -->
+        <div id="log-drawer" class="log-drawer hidden">
+          <div class="log-head">
+            <strong>Activity &amp; IOCTL Log</strong>
+            <button id="btn-log-clear" class="btn-link" type="button">Clear</button>
+          </div>
+          <pre id="global-log" class="log-pre mono"></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Destructive USB Confirm Modal -->
+  <div id="burn-modal" class="modal-backdrop hidden">
+    <div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="dlg-title">
+      <h3 id="dlg-title">Erase USB Drive &amp; Write Image?</h3>
+      <p>Every partition on <strong id="dlg-drive" class="mono"></strong> will be permanently erased. Portix Studio will launch <span class="mono">portix-diskwriter.exe</span> via Windows UAC.</p>
+      <div class="field">
+        <label for="dlg-input">Type <strong class="mono">FLASH</strong> to confirm</label>
+        <input id="dlg-input" class="input mono" autocomplete="off" placeholder="FLASH" style="text-transform:uppercase;" />
+      </div>
+      <div class="flex-row" style="justify-content:flex-end;">
+        <button id="dlg-cancel" class="btn" type="button">Cancel</button>
+        <button id="dlg-confirm" class="btn btn-primary" type="button" disabled>Erase &amp; Write</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="app.js"></script>
+</body>
+</html>
