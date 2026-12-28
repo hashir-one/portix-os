@@ -254,7 +254,7 @@ func (h *TunnelHandler) UpdateCloudflareConfig(c *gin.Context) {
 		return
 	}
 
-	// Update app config
+	// Update app config and live tunnel manager client so token/zone rotations take effect immediately.
 	h.cfg.Update(func(cfg *config.Config) {
 		cfg.CloudflareAPIToken = token
 		cfg.CloudflareAccountID = accountID
@@ -262,6 +262,9 @@ func (h *TunnelHandler) UpdateCloudflareConfig(c *gin.Context) {
 		cfg.CloudflareZoneName = zoneName
 		cfg.PanelDomain = panelDomain
 	})
+	if h.manager != nil {
+		h.manager.SyncFromSetup(tunnel.NewCloudflareClient(token, accountID, zoneID, zoneName), "", "")
+	}
 
 	httputil.Success(c, gin.H{"message": "cloudflare config updated", "token_preserved": tokenUnchanged})
 }
@@ -327,19 +330,27 @@ func (h *TunnelHandler) SetupTunnels(c *gin.Context) {
 	// Create a fresh Cloudflare client
 	cf := tunnel.NewCloudflareClient(apiToken, accountID, zoneID, zoneName)
 
-	// Create a temporary manager for setup
-	dataDir := h.cfg.DataDir
-	if dataDir == "" {
-		dataDir = config.Get().DataDir
+	// Use the live singleton manager when available so mutexes and cached state stay consistent.
+	mgr := h.manager
+	if mgr == nil {
+		dataDir := h.cfg.DataDir
+		if dataDir == "" {
+			dataDir = config.Get().DataDir
+		}
+		mgr = tunnel.NewManager(cf, dataDir, "", "")
+	} else {
+		mgr.SyncFromSetup(cf, "", "")
 	}
-	setupMgr := tunnel.NewManager(cf, dataDir, "", "")
 
 	log.Printf("[tunnel] Setting up tunnels for domain: %s", panelDomain)
-	result, setupErr := setupMgr.SetupTunnels(panelDomain)
+	result, setupErr := mgr.SetupTunnels(panelDomain)
 	if setupErr != nil {
 		log.Printf("[tunnel] Tunnel setup failed: %v", setupErr)
 		httputil.Error(c, http.StatusInternalServerError, "Tunnel setup failed: "+setupErr.Error())
 		return
+	}
+	if h.manager != nil {
+		h.manager.SyncFromSetup(cf, result.PanelTunnelID, result.AppsTunnelID)
 	}
 
 	// Update config with tunnel IDs

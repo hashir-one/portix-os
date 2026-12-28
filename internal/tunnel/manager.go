@@ -1,9 +1,11 @@
 package tunnel
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -20,14 +22,85 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+type cachedTunnelEntry struct {
+	info      *Tunnel
+	err       error
+	fetchedAt time.Time
+}
+
 // Manager orchestrates the App Tunnel (Tunnel #2) lifecycle
 type Manager struct {
-	mu             sync.RWMutex
-	cf             *CloudflareClient
-	configDir      string
-	tunnelID       string
-	tunnelSecret   string
-	panelTunnelID  string
+	mu            sync.RWMutex
+	cf            *CloudflareClient
+	configDir     string
+	tunnelID      string
+	tunnelSecret  string
+	panelTunnelID string
+
+	cacheMu    sync.Mutex
+	tunnelInfo map[string]cachedTunnelEntry
+}
+
+// Hooks replaceable in unit tests.
+var (
+	internetProbeFunc = defaultInternetProbe
+	readyProbeFunc    = checkTunnelReadyHTTP
+)
+
+func defaultInternetProbe() bool {
+	targets := []string{"1.1.1.1:443", "8.8.8.8:53", "api.cloudflare.com:443"}
+	for _, addr := range targets {
+		d := net.Dialer{Timeout: 2 * time.Second}
+		conn, err := d.DialContext(context.Background(), "tcp", addr)
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
+}
+
+// isOpenRC detects Alpine/PortixOS OpenRC hosts so we never write dead systemd unit files.
+func isOpenRC() bool {
+	if _, err := os.Stat("/sbin/openrc-run"); err == nil {
+		return true
+	}
+	if _, err := os.Stat("/run/systemd/system"); err != nil {
+		if _, lpErr := exec.LookPath("rc-service"); lpErr == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// pauseFilePath returns the transient pause marker path for a tunnel service.
+// Using /run keeps manual pauses active until explicit Start/Restart or next reboot.
+func pauseFilePath(svcName string) string {
+	if st, err := os.Stat("/run"); err == nil && st.IsDir() {
+		return filepath.Join("/run", svcName+".paused")
+	}
+	if cfg := config.Get(); cfg != nil && cfg.DataDir != "" {
+		return filepath.Join(cfg.DataDir, svcName+".paused")
+	}
+	return filepath.Join(os.TempDir(), svcName+".paused")
+}
+
+// SetTunnelPaused marks or clears a user-requested pause on a tunnel service.
+func SetTunnelPaused(svcName string, paused bool) error {
+	p := pauseFilePath(svcName)
+	if !paused {
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(p, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0600)
+}
+
+// IsTunnelPaused reports whether the user explicitly stopped this tunnel service.
+func IsTunnelPaused(svcName string) bool {
+	_, err := os.Stat(pauseFilePath(svcName))
+	return err == nil
 }
 
 // IngressRule defines a single ingress routing rule
@@ -52,11 +125,62 @@ type TunnelConfig struct {
 // NewManager creates a new tunnel manager
 func NewManager(cf *CloudflareClient, configDir, tunnelID, tunnelSecret string) *Manager {
 	return &Manager{
-		cf:            cf,
-		configDir:     configDir,
-		tunnelID:      tunnelID,
-		tunnelSecret:  tunnelSecret,
+		cf:           cf,
+		configDir:    configDir,
+		tunnelID:     tunnelID,
+		tunnelSecret: tunnelSecret,
+		tunnelInfo:   make(map[string]cachedTunnelEntry),
 	}
+}
+
+// SyncFromSetup refreshes the live singleton manager after SetupTunnels or credential changes.
+func (m *Manager) SyncFromSetup(cf *CloudflareClient, panelTunnelID, appsTunnelID string) {
+	m.mu.Lock()
+	if cf != nil {
+		m.cf = cf
+	}
+	if panelTunnelID != "" {
+		m.panelTunnelID = panelTunnelID
+	}
+	if appsTunnelID != "" {
+		m.tunnelID = appsTunnelID
+	}
+	m.mu.Unlock()
+	m.InvalidateCache()
+}
+
+// InvalidateCache clears cached Cloudflare tunnel metadata so the next status poll refreshes live.
+func (m *Manager) InvalidateCache() {
+	m.cacheMu.Lock()
+	m.tunnelInfo = make(map[string]cachedTunnelEntry)
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) getCachedTunnelInfo(cf *CloudflareClient, tunnelID string) (*Tunnel, error) {
+	if cf == nil || tunnelID == "" {
+		return nil, nil
+	}
+	m.cacheMu.Lock()
+	if m.tunnelInfo == nil {
+		m.tunnelInfo = make(map[string]cachedTunnelEntry)
+	}
+	if ent, ok := m.tunnelInfo[tunnelID]; ok {
+		ttl := 60 * time.Second
+		if ent.err != nil {
+			ttl = 15 * time.Second
+		}
+		if time.Since(ent.fetchedAt) < ttl {
+			m.cacheMu.Unlock()
+			return ent.info, ent.err
+		}
+	}
+	m.cacheMu.Unlock()
+
+	info, err := cf.GetTunnelFast(tunnelID)
+	m.cacheMu.Lock()
+	m.tunnelInfo[tunnelID] = cachedTunnelEntry{info: info, err: err, fetchedAt: time.Now()}
+	m.cacheMu.Unlock()
+	return info, err
 }
 
 // AllocatePort allocates a port for a hosted app via the global port manager
@@ -118,7 +242,7 @@ func (m *Manager) AddIngressRule(domain string, port int, appType string, appID 
 	if reason, bad := nonHTTPPorts[port]; bad {
 		return fmt.Errorf("port %d is not HTTP-compatible (%s). Cloudflare tunnels only forward HTTP/HTTPS traffic", port, reason)
 	}
-	return m.addIngressRuleTarget(domain, fmt.Sprintf("http://localhost:%d", port), appType, appID)
+	return m.addIngressRuleTarget(domain, fmt.Sprintf("http://127.0.0.1:%d", port), appType, appID)
 }
 
 // AddRawIngressRule registers a non-HTTP ingress rule (used exclusively by the SSH Tunnel manager).
@@ -346,11 +470,11 @@ func (m *Manager) regenerateConfig() error {
 	yamlStr = strings.ReplaceAll(yamlStr, "\r", "\n")
 
 	configPath := filepath.Join(m.configDir, "portix-apps.yml")
-	if err := os.WriteFile(configPath, []byte(yamlStr), 0600); err != nil {
+	if err := writeFileAtomic(configPath, []byte(yamlStr), 0600); err != nil {
 		return fmt.Errorf("failed to write tunnel config: %w", err)
 	}
 
-	log.Printf("[tunnel] Regenerated %s: tunnel=%s, %d ingress rules, creds=%s", configPath, m.tunnelID, enabledCount, credsFile)
+	log.Printf("[tunnel] Regenerated %s: tunnel=%s, %d ingress rules, creds=%s", configPath, effectiveID, enabledCount, credsFile)
 	return nil
 }
 
@@ -367,27 +491,67 @@ func metricsAddrForTunnel(svcName string) string {
 	}
 }
 
+func effectiveTunnelProtocol() string {
+	switch p := strings.ToLower(strings.TrimSpace(os.Getenv("PORTIX_TUNNEL_PROTOCOL"))); p {
+	case "http2", "quic", "auto":
+		return p
+	}
+	if cfg := config.Get(); cfg != nil && cfg.Mode == config.ModeAndroid {
+		return "http2"
+	}
+	// On PortixOS/Linux default to auto (QUIC primary with automatic HTTP/2 fallback).
+	return "auto"
+}
+
 func cloudflaredRunArgs(svcName, cfgPath string) []string {
-	return []string{
+	args := []string{
 		"tunnel",
+		"--no-autoupdate",
+		"--grace-period", "5s",
 		"--metrics", metricsAddrForTunnel(svcName),
 		"--config", cfgPath,
-		"--protocol", "http2",
-		"--no-autoupdate",
-		"run",
 	}
+	if proto := effectiveTunnelProtocol(); proto == "http2" || proto == "quic" {
+		args = append(args, "--protocol", proto)
+	}
+	args = append(args, "run")
+	return args
 }
 
 // checkTunnelReadyHTTP probes cloudflared's official /ready endpoint (returns 200 when connected).
 func checkTunnelReadyHTTP(svcName string) bool {
+	ok, _ := probeTunnelReady(svcName)
+	return ok
+}
+
+func probeTunnelReady(svcName string) (bool, int) {
 	url := "http://" + metricsAddrForTunnel(svcName) + "/ready"
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Get(url)
 	if err != nil {
-		return false
+		return false, 0
 	}
-	_ = resp.Body.Close()
-	return resp.StatusCode == http.StatusOK
+	defer resp.Body.Close()
+	var payload struct {
+		Status           int `json:"status"`
+		ReadyConnections int `json:"readyConnections"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&payload)
+	if resp.StatusCode == http.StatusOK {
+		return true, payload.ReadyConnections
+	}
+	return false, payload.ReadyConnections
+}
+
+func waitForTunnelReady(svcName string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if readyProbeFunc(svcName) {
+			return true
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return false
 }
 
 // RegisterAndStartExistingTunnels registers panel/apps cloudflared specs with ProcessSupervisor
@@ -419,10 +583,14 @@ func (m *Manager) RegisterAndStartExistingTunnels(cloudflaredBin string, extraEn
 	}
 }
 
-// reloadTunnel gracefully restarts the cloudflared service for app tunnel
+// reloadTunnel gracefully restarts the cloudflared service for app tunnel and verifies readiness.
 func (m *Manager) reloadTunnel() error {
+	_ = SetTunnelPaused("portix-apps-tunnel", false)
 	if err := svc.Default().Restart("portix-apps-tunnel"); err != nil {
 		return fmt.Errorf("failed to restart apps tunnel: %w", err)
+	}
+	if !waitForTunnelReady("portix-apps-tunnel", 15*time.Second) {
+		return fmt.Errorf("apps tunnel restarted but /ready did not return 200 within 15s (check network or tunnel logs)")
 	}
 	return nil
 }
@@ -440,77 +608,133 @@ func (m *Manager) CreateDNSForDomain(domain string) error {
 	return err
 }
 
-// GetTunnelStatus returns the status of both tunnels including health diagnostics
+// GetTunnelStatus returns the status of both tunnels including local /ready health diagnostics
+// without holding m.mu across external Cloudflare API calls.
 func (m *Manager) GetTunnelStatus() (*TunnelStatus, error) {
 	m.mu.Lock()
 	m.ensureConfigured()
+	cf := m.cf
+	appsTunnelID := m.tunnelID
+	panelTunnelID := m.panelTunnelID
+	configDir := m.configDir
 	m.mu.Unlock()
 
-	// Use RLock for reads
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-
-	_, panelStatus := svc.Default().IsActive("portix-panel-tunnel")
-	_, appsStatus := svc.Default().IsActive("portix-apps-tunnel")
-
-	// Check journal for connection errors (last 30 lines is enough)
-	panelErr := checkTunnelServiceHealth("portix-panel-tunnel")
-	appsErr := checkTunnelServiceHealth("portix-apps-tunnel")
-
-	// Try to get CF tunnel info to verify IDs actually exist
-	var panelInfo, appsInfo *Tunnel
-	if m.cf != nil {
-		var panelTunnelID string
-		database.DB().QueryRow("SELECT COALESCE(tunnel_panel_id,'') FROM cloudflare_config WHERE id=1").Scan(&panelTunnelID)
-		if panelTunnelID != "" {
-			if t, err := m.cf.GetTunnel(panelTunnelID); err != nil {
-				// CF returns an error — the tunnel ID doesn't exist
-				if panelErr == "" {
-					panelErr = "Tunnel ID not found in Cloudflare — click Repair to recreate"
-				}
-			} else {
-				panelInfo = t
-			}
-		}
-		if m.tunnelID != "" {
-			if t, err := m.cf.GetTunnel(m.tunnelID); err != nil {
-				if appsErr == "" {
-					appsErr = "Tunnel ID not found in Cloudflare — click Repair to recreate"
-				}
-			} else {
-				appsInfo = t
-			}
-		}
+	if configDir == "" && config.Get() != nil {
+		configDir = config.Get().DataDir
+	}
+	if panelTunnelID == "" && database.DB() != nil {
+		_ = database.DB().QueryRow("SELECT COALESCE(tunnel_panel_id,'') FROM cloudflare_config WHERE id=1").Scan(&panelTunnelID)
 	}
 
+	panel := m.buildTunnelInfo("portix-panel-tunnel", filepath.Join(configDir, "portix-panel.yml"), panelTunnelID, cf)
+	apps := m.buildTunnelInfo("portix-apps-tunnel", filepath.Join(configDir, "portix-apps.yml"), appsTunnelID, cf)
+
 	return &TunnelStatus{
-		PanelTunnel: TunnelInfo{
-			ServiceStatus:  panelStatus,
-			Running:        panelStatus == "active",
-			Healthy:        panelStatus == "active" && panelErr == "" && panelInfo != nil,
-			LastError:       panelErr,
-			CloudflareInfo: panelInfo,
-		},
-		AppsTunnel: TunnelInfo{
-			ServiceStatus:  appsStatus,
-			Running:        appsStatus == "active",
-			Healthy:        appsStatus == "active" && appsErr == "" && appsInfo != nil,
-			LastError:       appsErr,
-			CloudflareInfo: appsInfo,
-		},
+		PanelTunnel: panel,
+		AppsTunnel:  apps,
 	}, nil
 }
 
-// checkTunnelServiceHealth reads the journal for this service and returns the last error message,
-// or empty string if everything looks healthy.
-func checkTunnelServiceHealth(serviceName string) string {
-	// In supervisor mode, prefer cloudflared's official /ready probe and only fail on fatal auth/config errors.
-	if svc.Default().Mode() == "supervisor" {
-		if active, _ := svc.Default().IsActive(serviceName); active && checkTunnelReadyHTTP(serviceName) {
-			return ""
+func (m *Manager) buildTunnelInfo(svcName, cfgPath, tunnelID string, cf *CloudflareClient) TunnelInfo {
+	configured := false
+	if st, err := os.Stat(cfgPath); err == nil && st.Size() > 0 {
+		configured = true
+	}
+	paused := IsTunnelPaused(svcName)
+	active, status := svc.Default().IsActive(svcName)
+	ready, readyConns := false, 0
+	if active {
+		ready, readyConns = probeTunnelReady(svcName)
+	}
+
+	info := TunnelInfo{
+		ServiceStatus:    status,
+		Running:          active,
+		Ready:            ready,
+		ReadyConnections: readyConns,
+		Paused:           paused,
+		Configured:       configured,
+		TunnelID:         tunnelID,
+	}
+
+	if !configured {
+		info.State = "unconfigured"
+		info.LastError = ""
+		return info
+	}
+	if paused {
+		info.State = "paused"
+		return info
+	}
+
+	// Only check fatal log errors if /ready is not 200 (never let stale logs override a live ready tunnel).
+	var localErr string
+	if !ready {
+		localErr = checkTunnelServiceHealth(svcName)
+	}
+
+	var apiErr error
+	var cfInfo *Tunnel
+	if cf != nil && tunnelID != "" {
+		cfInfo, apiErr = m.getCachedTunnelInfo(cf, tunnelID)
+		info.CloudflareInfo = cfInfo
+	}
+
+	clockOK := time.Now().Year() >= 2024
+	switch {
+	case ready && localErr == "":
+		info.Healthy = true
+		info.State = "connected"
+		if apiErr != nil {
+			if IsNotFoundError(apiErr) {
+				info.Healthy = false
+				info.NeedsRepair = true
+				info.State = "needs_repair"
+				info.LastError = "Tunnel ID was deleted in Cloudflare — click Repair to recreate."
+			} else if IsAuthError(apiErr) {
+				info.CFWarning = "Cloudflare API token rejected (401/403) — update your token in Cloudflare Configuration. Local tunnel is still serving traffic."
+			} else if IsNetworkError(apiErr) {
+				info.CFWarning = "Cloudflare control-plane API unreachable right now — tunnel is still connected."
+			} else {
+				info.CFWarning = apiErr.Error()
+			}
+		}
+	case !clockOK:
+		info.State = "clock_unsynced"
+		info.LastError = "System clock is not synced yet — waiting for NTP before TLS connection."
+	case localErr != "":
+		info.State = "needs_repair"
+		info.NeedsRepair = true
+		info.LastError = localErr
+	case apiErr != nil && IsNotFoundError(apiErr):
+		info.State = "needs_repair"
+		info.NeedsRepair = true
+		info.LastError = "Tunnel ID not found in Cloudflare (404) — click Repair to recreate."
+	case apiErr != nil && IsAuthError(apiErr):
+		info.State = "error"
+		info.LastError = "Cloudflare API token rejected (401/403) — update your token in Cloudflare Configuration."
+	case !active:
+		info.State = "stopped"
+		info.LastError = "Tunnel service is not running."
+	case apiErr != nil && IsNetworkError(apiErr):
+		info.State = "offline"
+		info.LastError = "Network offline or Cloudflare unreachable — tunnel will auto-reconnect when internet returns."
+	default:
+		info.State = "connecting"
+		if apiErr != nil {
+			info.CFWarning = apiErr.Error()
 		}
 	}
-	out, err := svc.Default().TailLogs(serviceName, 20)
+	return info
+}
+
+// checkTunnelServiceHealth probes /ready in ALL modes (OpenRC, systemd, supervisor)
+// and only inspects log lines since the latest "Starting tunnel" marker.
+func checkTunnelServiceHealth(serviceName string) string {
+	if active, _ := svc.Default().IsActive(serviceName); active && readyProbeFunc(serviceName) {
+		return ""
+	}
+	out, err := svc.Default().TailLogs(serviceName, 60)
 	if err != nil {
 		return ""
 	}
@@ -519,13 +743,21 @@ func checkTunnelServiceHealth(serviceName string) string {
 
 func parseFatalTunnelError(logOutput string) string {
 	lines := strings.Split(logOutput, "\n")
+	// Only inspect lines from the latest tunnel start so old errors never poison health after recovery.
+	startIdx := 0
 	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], "Starting tunnel") {
+			startIdx = i
+			break
+		}
+	}
+	for i := len(lines) - 1; i >= startIdx; i-- {
 		line := lines[i]
 		switch {
 		case strings.Contains(line, "Tunnel not found"):
-			return "Tunnel not found — credentials are stale. Click Repair Tunnels."
+			return "Tunnel not found — credentials are stale. Use Repair on this tunnel."
 		case strings.Contains(line, "Unauthorized"):
-			return "Unauthorized — API token or tunnel secret is invalid. Click Repair Tunnels."
+			return "Unauthorized — tunnel secret or token is invalid. Use Repair on this tunnel."
 		case strings.Contains(line, "failed to sufficiently increase receive buffer size"),
 			strings.Contains(line, "client disconnected"),
 			strings.Contains(line, "Failed to initialize DNS local resolver"),
@@ -547,11 +779,19 @@ type TunnelStatus struct {
 
 // TunnelInfo holds individual tunnel status
 type TunnelInfo struct {
-	ServiceStatus  string  `json:"service_status"`
-	Running        bool    `json:"running"`
-	Healthy        bool    `json:"healthy"` // true = running AND no connection errors
-	LastError      string  `json:"last_error,omitempty"` // last cloudflared error if any
-	CloudflareInfo *Tunnel `json:"cloudflare_info,omitempty"`
+	ServiceStatus    string  `json:"service_status"`
+	Running          bool    `json:"running"`
+	Ready            bool    `json:"ready"`
+	ReadyConnections int     `json:"ready_connections"`
+	Healthy          bool    `json:"healthy"` // true = running AND /ready == 200 AND no fatal error
+	Paused           bool    `json:"paused,omitempty"`
+	Configured       bool    `json:"configured"`
+	NeedsRepair      bool    `json:"needs_repair,omitempty"`
+	State            string  `json:"state"`
+	TunnelID         string  `json:"tunnel_id,omitempty"`
+	CFWarning        string  `json:"cf_warning,omitempty"`
+	LastError        string  `json:"last_error,omitempty"` // actionable error if any
+	CloudflareInfo   *Tunnel `json:"cloudflare_info,omitempty"`
 }
 
 // SetupResult holds the result of the automated tunnel setup
@@ -576,49 +816,46 @@ func (m *Manager) SetupTunnels(panelDomain string) (*SetupResult, error) {
 	}
 	log.Println("[tunnel] API token verified ✓")
 
-	// 2. Find or create Panel Tunnel (#1)
-	panelTunnel, panelSecret, err := m.findOrCreateTunnel("portix-panel")
+	// 2. Create-first safe provisioning for Panel Tunnel (#1)
+	panelTunnel, panelSecret, oldPanelIDs, err := m.createReplacementTunnel("portix-panel")
 	if err != nil {
 		return nil, fmt.Errorf("failed to provision panel tunnel: %w", err)
 	}
 	log.Printf("[tunnel] Panel tunnel ready: %s (ID: %s)", panelTunnel.Name, panelTunnel.ID)
 
-	// 3. Find or create Apps Tunnel (#2)
-	appsTunnel, appsSecret, err := m.findOrCreateTunnel("portix-apps")
+	// 3. Create-first safe provisioning for Apps Tunnel (#2)
+	appsTunnel, appsSecret, oldAppsIDs, err := m.createReplacementTunnel("portix-apps")
 	if err != nil {
+		_ = m.cf.DeleteTunnel(panelTunnel.ID)
 		return nil, fmt.Errorf("failed to provision apps tunnel: %w", err)
 	}
 	log.Printf("[tunnel] Apps tunnel ready: %s (ID: %s)", appsTunnel.Name, appsTunnel.ID)
 
-	// 4. Write credential files (only for newly created tunnels — secret is empty for reused ones)
+	// 4. Write credential files atomically
 	if panelSecret != "" {
 		if err := m.writeCredentials(panelTunnel.ID, panelSecret, "portix-panel-creds.json"); err != nil {
 			return nil, fmt.Errorf("failed to write panel tunnel credentials: %w", err)
 		}
-	} else {
-		log.Println("[tunnel] Reusing existing panel tunnel — skipping credential overwrite")
 	}
 	if appsSecret != "" {
 		if err := m.writeCredentials(appsTunnel.ID, appsSecret, "portix-apps-creds.json"); err != nil {
 			return nil, fmt.Errorf("failed to write apps tunnel credentials: %w", err)
 		}
-	} else {
-		log.Println("[tunnel] Reusing existing apps tunnel — skipping credential overwrite")
 	}
 	log.Println("[tunnel] Credentials handled ✓")
 
-	// 5. Write cloudflared config for panel tunnel
+	// 5. Write cloudflared config for panel tunnel atomically
 	panelConfig := TunnelConfig{
 		Tunnel:          panelTunnel.ID,
 		CredentialsFile: filepath.Join(m.configDir, "portix-panel-creds.json"),
 		Ingress: []IngressRule{
-			{Hostname: panelDomain, Service: "http://localhost:8443"},
+			{Hostname: panelDomain, Service: "http://127.0.0.1:8443"},
 			{Service: "http_status:404"},
 		},
 	}
 	panelConfigData, _ := yaml.Marshal(panelConfig)
 	panelConfigPath := filepath.Join(m.configDir, "portix-panel.yml")
-	if err := os.WriteFile(panelConfigPath, panelConfigData, 0600); err != nil {
+	if err := writeFileAtomic(panelConfigPath, panelConfigData, 0600); err != nil {
 		return nil, fmt.Errorf("failed to write panel tunnel config: %w", err)
 	}
 
@@ -636,7 +873,7 @@ func (m *Manager) SetupTunnels(panelDomain string) (*SetupResult, error) {
 			Ingress:         []IngressRule{{Service: "http_status:404"}},
 		}
 		appsConfigData, _ := yaml.Marshal(appsConfig)
-		if werr := os.WriteFile(appsConfigPath, appsConfigData, 0600); werr != nil {
+		if werr := writeFileAtomic(appsConfigPath, appsConfigData, 0600); werr != nil {
 			return nil, fmt.Errorf("failed to write apps tunnel config: %w", werr)
 		}
 	}
@@ -702,24 +939,31 @@ func (m *Manager) SetupTunnels(panelDomain string) (*SetupResult, error) {
 		}
 	}
 
-	// 10. Reload systemd (Linux only) and start tunnels
+	// 10. Reload systemd (only on real systemd hosts) and start/restart tunnels
 	if svc.Default().Mode() != "supervisor" {
-		if err := exec.Command("systemctl", "daemon-reload").Run(); err != nil {
-			log.Printf("[tunnel] Warning: systemctl daemon-reload failed: %v", err)
+		if !isOpenRC() {
+			if err := exec.Command("systemctl", "daemon-reload").Run(); err != nil {
+				log.Printf("[tunnel] Warning: systemctl daemon-reload failed: %v", err)
+			}
 		}
 		if err := exec.Command("systemctl", "enable", "portix-panel-tunnel").Run(); err != nil {
-			log.Printf("[tunnel] Warning: systemctl enable portix-panel-tunnel failed: %v", err)
+			log.Printf("[tunnel] Warning: enable portix-panel-tunnel failed: %v", err)
 		}
 		if err := exec.Command("systemctl", "enable", "portix-apps-tunnel").Run(); err != nil {
-			log.Printf("[tunnel] Warning: systemctl enable portix-apps-tunnel failed: %v", err)
+			log.Printf("[tunnel] Warning: enable portix-apps-tunnel failed: %v", err)
 		}
 	}
-	if err := svc.Default().Start("portix-panel-tunnel"); err != nil {
-		log.Printf("[tunnel] Warning: start portix-panel-tunnel failed: %v", err)
+	_ = SetTunnelPaused("portix-panel-tunnel", false)
+	_ = SetTunnelPaused("portix-apps-tunnel", false)
+	if err := svc.Default().Restart("portix-panel-tunnel"); err != nil {
+		log.Printf("[tunnel] Warning: restart portix-panel-tunnel failed: %v", err)
 	}
-	if err := svc.Default().Start("portix-apps-tunnel"); err != nil {
-		log.Printf("[tunnel] Warning: start portix-apps-tunnel failed: %v", err)
+	if err := svc.Default().Restart("portix-apps-tunnel"); err != nil {
+		log.Printf("[tunnel] Warning: restart portix-apps-tunnel failed: %v", err)
 	}
+	m.InvalidateCache()
+	m.cleanupOldTunnels(oldPanelIDs)
+	m.cleanupOldTunnels(oldAppsIDs)
 	log.Println("[tunnel] Tunnels started ✓")
 
 	return &SetupResult{
@@ -729,7 +973,7 @@ func (m *Manager) SetupTunnels(panelDomain string) (*SetupResult, error) {
 	}, nil
 }
 
-// writeCredentials writes a cloudflared tunnel credentials JSON file
+// writeCredentials writes a cloudflared tunnel credentials JSON file atomically.
 func (m *Manager) writeCredentials(tunnelID, secret, filename string) error {
 	creds := map[string]string{
 		"AccountTag":   m.cf.accountID,
@@ -742,75 +986,66 @@ func (m *Manager) writeCredentials(tunnelID, secret, filename string) error {
 		return err
 	}
 
-	return os.WriteFile(filepath.Join(m.configDir, filename), data, 0600)
+	return writeFileAtomic(filepath.Join(m.configDir, filename), data, 0600)
 }
 
-// updateSystemdService updates a systemd service file to use the correct cloudflared config
+// updateSystemdService updates a systemd unit file on genuine systemd hosts only.
+// On OpenRC/PortixOS hosts this is a no-op so dead files are never written to /etc/systemd/system.
 func (m *Manager) updateSystemdService(serviceName, configPath string) {
+	if isOpenRC() {
+		return
+	}
 	serviceContent := fmt.Sprintf("[Unit]\nDescription=Cloudflare Tunnel - %s\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nType=simple\nExecStart=/usr/bin/cloudflared tunnel --config %s run\nRestart=always\nRestartSec=5\nKillMode=process\n\n[Install]\nWantedBy=multi-user.target\n", serviceName, configPath)
 
-	// Ensure Unix line endings (important when code is compiled from Windows)
 	serviceContent = strings.ReplaceAll(serviceContent, "\r\n", "\n")
 	serviceContent = strings.ReplaceAll(serviceContent, "\r", "\n")
 
 	servicePath := fmt.Sprintf("/etc/systemd/system/%s.service", serviceName)
-	os.WriteFile(servicePath, []byte(serviceContent), 0644)
+	_ = writeFileAtomic(servicePath, []byte(serviceContent), 0644)
 }
 
-// findOrCreateTunnel deletes any existing Cloudflare tunnel with baseName and creates a fresh one.
-// This guarantees that the credential file on disk always matches what Cloudflare expects —
-// avoiding "Tunnel not found" errors caused by stale/rotated secrets.
-func (m *Manager) findOrCreateTunnel(baseName string) (*Tunnel, string, error) {
-	// Stop any running tunnel service first so cloudflared releases the tunnel connection
-	svcName := map[string]string{
-		"portix-panel": "portix-panel-tunnel",
-		"portix-apps":  "portix-apps-tunnel",
-	}[baseName]
-	if svcName != "" {
-		_ = svc.Default().Stop(svcName)
-		log.Printf("[tunnel] findOrCreateTunnel: stopped %s", svcName)
-	}
-
-	// List all active tunnels and delete any with the same base name
+// createReplacementTunnel creates a brand-new tunnel BEFORE touching or deleting any existing tunnel.
+// It fails fast if ListTunnels fails (offline/API error) so duplicate tunnels are never created blindly.
+// Returned oldIDs should only be deleted AFTER new creds, YAML, DNS, and service restart succeed.
+func (m *Manager) createReplacementTunnel(baseName string) (*Tunnel, string, []string, error) {
 	tunnels, err := m.cf.ListTunnels()
 	if err != nil {
-		log.Printf("[tunnel] findOrCreateTunnel: could not list tunnels (%v) — proceeding with creation", err)
-	} else {
-		for _, t := range tunnels {
-			if t.Name == baseName {
-				log.Printf("[tunnel] findOrCreateTunnel: deleting stale tunnel '%s' (id=%s)", baseName, t.ID)
-				if delErr := m.cf.DeleteTunnel(t.ID); delErr != nil {
-					// If delete fails (e.g. tunnel has active connections), log and proceed anyway
-					log.Printf("[tunnel] findOrCreateTunnel: delete failed for %s (%v) — will try timestamp-name instead", t.ID, delErr)
-					// Fall through to suffix creation
-					suffixedName := fmt.Sprintf("%s-%d", baseName, time.Now().Unix())
-					tunnel, secret, err := m.cf.CreateTunnel(suffixedName)
-					if err != nil {
-						return nil, "", fmt.Errorf("failed to create tunnel '%s': %w", suffixedName, err)
-					}
-					log.Printf("[tunnel] findOrCreateTunnel: created '%s' (id=%s)", suffixedName, tunnel.ID)
-					return tunnel, secret, nil
-				}
-				log.Printf("[tunnel] findOrCreateTunnel: deleted stale '%s' ✓", baseName)
-				break
-			}
+		return nil, "", nil, fmt.Errorf("cannot list existing Cloudflare tunnels before replacement: %w", err)
+	}
+
+	var oldIDs []string
+	nameTaken := false
+	for _, t := range tunnels {
+		if t.Name == baseName {
+			nameTaken = true
+			oldIDs = append(oldIDs, t.ID)
 		}
 	}
 
-	// Create a fresh tunnel with the base name
-	tunnel, secret, err := m.cf.CreateTunnel(baseName)
+	createName := baseName
+	if nameTaken {
+		createName = fmt.Sprintf("%s-%d", baseName, time.Now().Unix())
+	}
+
+	tunnel, secret, err := m.cf.CreateTunnel(createName)
 	if err != nil {
-		// Name collision from a recently-deleted tunnel (Cloudflare may cache names briefly)
-		suffixedName := fmt.Sprintf("%s-%d", baseName, time.Now().Unix())
-		log.Printf("[tunnel] findOrCreateTunnel: '%s' failed (%v) — retrying as '%s'", baseName, err, suffixedName)
-		tunnel, secret, err = m.cf.CreateTunnel(suffixedName)
-		if err != nil {
-			return nil, "", fmt.Errorf("failed to create tunnel (tried '%s' and '%s'): %w", baseName, suffixedName, err)
+		return nil, "", nil, fmt.Errorf("failed to create replacement tunnel '%s': %w", createName, err)
+	}
+	log.Printf("[tunnel] createReplacementTunnel: created '%s' (id=%s); %d old tunnel(s) queued for post-switch cleanup", createName, tunnel.ID, len(oldIDs))
+	return tunnel, secret, oldIDs, nil
+}
+
+func (m *Manager) cleanupOldTunnels(oldIDs []string) {
+	for _, id := range oldIDs {
+		if id == "" {
+			continue
+		}
+		if err := m.cf.DeleteTunnel(id); err != nil {
+			log.Printf("[tunnel] Warning: post-switch cleanup could not delete old tunnel %s: %v", id, err)
+		} else {
+			log.Printf("[tunnel] Cleaned up superseded tunnel %s ✓", id)
 		}
 	}
-
-	log.Printf("[tunnel] findOrCreateTunnel: created fresh tunnel '%s' (id=%s)", tunnel.Name, tunnel.ID)
-	return tunnel, secret, nil
 }
 
 // GetPanelTunnelID returns the panel tunnel ID
@@ -850,39 +1085,41 @@ func (m *Manager) RepairTunnel(which string) error {
 
 	log.Printf("[tunnel] RepairTunnel: repairing %s tunnel", which)
 
-	// 1. Find or create tunnel
-	tun, secret, err := m.findOrCreateTunnel(baseName)
+	// 1. Create replacement tunnel FIRST so any API failure leaves the live tunnel intact
+	tun, secret, oldIDs, err := m.createReplacementTunnel(baseName)
 	if err != nil {
 		return fmt.Errorf("failed to create %s tunnel: %w", which, err)
 	}
 
-	// 2. Write credentials
+	// 2. Write credentials atomically
 	if secret != "" {
 		if err := m.writeCredentials(tun.ID, secret, credsFile); err != nil {
+			_ = m.cf.DeleteTunnel(tun.ID)
 			return fmt.Errorf("failed to write %s tunnel credentials: %w", which, err)
 		}
 	}
 
-	// 3. Write config
+	// 3. Write config atomically
 	if which == "panel" {
 		m.panelTunnelID = tun.ID
 		// Read panel domain from DB
 		var panelDomain string
 		database.DB().QueryRow("SELECT COALESCE(panel_domain,'') FROM cloudflare_config WHERE id=1").Scan(&panelDomain)
 		if panelDomain == "" {
+			_ = m.cf.DeleteTunnel(tun.ID)
 			return fmt.Errorf("panel_domain is not configured — set it in Tunnels → Cloudflare Configuration first")
 		}
 		panelConfig := TunnelConfig{
 			Tunnel:          tun.ID,
 			CredentialsFile: filepath.Join(m.configDir, credsFile),
 			Ingress: []IngressRule{
-				{Hostname: panelDomain, Service: "http://localhost:8443"},
+				{Hostname: panelDomain, Service: "http://127.0.0.1:8443"},
 				{Service: "http_status:404"},
 			},
 		}
 		data, _ := yaml.Marshal(panelConfig)
 		configPath := filepath.Join(m.configDir, configFile)
-		if err := os.WriteFile(configPath, data, 0600); err != nil {
+		if err := writeFileAtomic(configPath, data, 0600); err != nil {
 			return fmt.Errorf("failed to write panel tunnel config: %w", err)
 		}
 		m.updateSystemdService(svcName, configPath)
@@ -924,7 +1161,7 @@ func (m *Manager) RepairTunnel(which string) error {
 		}
 	}
 
-	// 4. Reload and restart
+	// 4. Reload (if systemd) and restart onto the new credentials/config
 	if svc.Default().Mode() == "supervisor" {
 		configPath := filepath.Join(m.configDir, configFile)
 		svc.Default().Register(svc.ServiceSpec{
@@ -933,12 +1170,18 @@ func (m *Manager) RepairTunnel(which string) error {
 			Args:    cloudflaredRunArgs(svcName, configPath),
 			Env:     netfix.ChildEnv(),
 		})
-	} else {
+	} else if !isOpenRC() {
 		exec.Command("systemctl", "daemon-reload").Run()
 	}
+	_ = SetTunnelPaused(svcName, false)
 	if err := svc.Default().Restart(svcName); err != nil {
 		return fmt.Errorf("failed to restart %s: %w", svcName, err)
 	}
+	m.InvalidateCache()
+	_ = waitForTunnelReady(svcName, 15*time.Second)
+
+	// Only remove superseded tunnel(s) after the replacement is live
+	m.cleanupOldTunnels(oldIDs)
 
 	log.Printf("[tunnel] RepairTunnel: %s tunnel repaired successfully (ID: %s)", which, tun.ID)
 	return nil

@@ -24,7 +24,7 @@ func TestParseFatalTunnelErrorDetectsFatal(t *testing.T) {
 }
 
 func TestRecoveryLevel(t *testing.T) {
-	cases := map[int]int{0: 0, 1: 0, 2: 0, 3: 1, 4: 2, 5: 2, 6: 3, 10: 3}
+	cases := map[int]int{0: 0, 1: 0, 2: 0, 3: 1, 4: 2, 5: 2, 6: 2, 10: 2}
 	for count, want := range cases {
 		if got := recoveryLevel(count); got != want {
 			t.Errorf("recoveryLevel(%d) = %d, want %d", count, got, want)

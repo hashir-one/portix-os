@@ -475,6 +475,7 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 	}
 
 	// Auto-tunnel if domain specified
+	var tunnelWarning string
 	if req.TunnelDomain != "" && h.tunnelMgr != nil && len(hostPorts) > 0 {
 		hostPort := hostPorts[0]
 		database.DB().Exec(
@@ -484,17 +485,22 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 
 		if err := h.tunnelMgr.AddIngressRule(req.TunnelDomain, hostPort, "docker", 0); err != nil {
 			log.Printf("[docker] Tunnel ingress failed for %s: %v", req.TunnelDomain, err)
+			tunnelWarning = err.Error()
 		} else {
-			log.Printf("[docker] Tunnel ingress added: %s → localhost:%d", req.TunnelDomain, hostPort)
+			log.Printf("[docker] Tunnel ingress added: %s → 127.0.0.1:%d", req.TunnelDomain, hostPort)
 		}
 	}
 
+	respData := gin.H{
+		"id":   containerID,
+		"name": req.Name,
+	}
+	if tunnelWarning != "" {
+		respData["tunnel_warning"] = tunnelWarning
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"data": gin.H{
-			"id":   containerID,
-			"name": req.Name,
-		},
+		"data":    respData,
 	})
 }
 

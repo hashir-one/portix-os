@@ -2,9 +2,11 @@ package tunnel
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,12 +17,73 @@ import (
 
 const cloudflareAPI = "https://api.cloudflare.com/client/v4"
 
+// APIError classifies Cloudflare API failures so callers can distinguish
+// genuinely missing/deleted tunnels (404) or invalid tokens (401/403) from
+// transient offline, DNS, timeout, or 5xx/429 conditions.
+type APIError struct {
+	StatusCode int
+	Codes      []int
+	Message    string
+	Network    bool
+	Err        error
+}
+
+func (e *APIError) Error() string { return e.Message }
+
+func (e *APIError) Unwrap() error { return e.Err }
+
+func (e *APIError) IsNotFound() bool {
+	if e.StatusCode == http.StatusNotFound {
+		return true
+	}
+	for _, code := range e.Codes {
+		if code == 1003 || code == 1012 || code == 7003 {
+			return true
+		}
+	}
+	low := strings.ToLower(e.Message)
+	return strings.Contains(low, "not found") || strings.Contains(low, "could not find")
+}
+
+func (e *APIError) IsAuthError() bool {
+	if e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden {
+		return true
+	}
+	for _, code := range e.Codes {
+		if code == 6003 || code == 9103 || code == 9109 || code == 10000 {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *APIError) IsNetworkError() bool { return e.Network }
+
+// IsNotFoundError reports whether err indicates a resource is genuinely absent in Cloudflare.
+func IsNotFoundError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.IsNotFound()
+}
+
+// IsAuthError reports whether err indicates invalid/unauthorized Cloudflare credentials.
+func IsAuthError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.IsAuthError()
+}
+
+// IsNetworkError reports whether err was caused by offline/DNS/timeout transport failure.
+func IsNetworkError(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.IsNetworkError()
+}
+
 // CloudflareClient handles all Cloudflare API interactions
 type CloudflareClient struct {
 	apiToken  string
 	accountID string
 	zoneID    string
 	zoneName  string
+	baseURL   string
 	client    *http.Client
 }
 
@@ -31,6 +94,7 @@ func NewCloudflareClient(apiToken, accountID, zoneID, zoneName string) *Cloudfla
 		accountID: accountID,
 		zoneID:    zoneID,
 		zoneName:  zoneName,
+		baseURL:   cloudflareAPI,
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 		},
@@ -52,6 +116,10 @@ type cfError struct {
 }
 
 func (c *CloudflareClient) doRequest(method, path string, body interface{}) (*cfResponse, error) {
+	return c.doRequestWithTimeout(method, path, body, 30*time.Second)
+}
+
+func (c *CloudflareClient) doRequestWithTimeout(method, path string, body interface{}, timeout time.Duration) (*cfResponse, error) {
 	var reqBody io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -61,7 +129,14 @@ func (c *CloudflareClient) doRequest(method, path string, body interface{}) (*cf
 		reqBody = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequest(method, cloudflareAPI+path, reqBody)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	base := c.baseURL
+	if base == "" {
+		base = cloudflareAPI
+	}
+	req, err := http.NewRequestWithContext(ctx, method, base+path, reqBody)
 	if err != nil {
 		return nil, err
 	}
@@ -71,24 +146,51 @@ func (c *CloudflareClient) doRequest(method, path string, body interface{}) (*cf
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cloudflare API request failed: %w", err)
+		return nil, &APIError{
+			Message: fmt.Sprintf("cloudflare API request failed: %v", err),
+			Network: true,
+			Err:     err,
+		}
 	}
 	defer resp.Body.Close()
 
-	var cfResp cfResponse
-	if err := json.NewDecoder(resp.Body).Decode(&cfResp); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("failed to read Cloudflare response: %v", err),
+			Network:    true,
+			Err:        err,
+		}
 	}
 
-	if !cfResp.Success {
+	var cfResp cfResponse
+	if err := json.Unmarshal(rawBody, &cfResp); err != nil {
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("cloudflare API returned HTTP %d (non-JSON response)", resp.StatusCode),
+			Err:        err,
+		}
+	}
+
+	if !cfResp.Success || resp.StatusCode >= 400 {
 		if len(cfResp.Errors) > 0 {
 			var errMsgs []string
+			var codes []int
 			for _, e := range cfResp.Errors {
 				errMsgs = append(errMsgs, fmt.Sprintf("%s (code %d)", e.Message, e.Code))
+				codes = append(codes, e.Code)
 			}
-			return nil, fmt.Errorf("cloudflare API errors: %s", strings.Join(errMsgs, "; "))
+			return nil, &APIError{
+				StatusCode: resp.StatusCode,
+				Codes:      codes,
+				Message:    fmt.Sprintf("cloudflare API errors (HTTP %d): %s", resp.StatusCode, strings.Join(errMsgs, "; ")),
+			}
 		}
-		return nil, fmt.Errorf("cloudflare API returned unsuccessful response")
+		return nil, &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    fmt.Sprintf("cloudflare API returned unsuccessful response (HTTP %d)", resp.StatusCode),
+		}
 	}
 
 	return &cfResp, nil
@@ -134,7 +236,10 @@ func (c *CloudflareClient) CreateDNSRecord(subdomain, tunnelID string) (*DNSReco
 	tunnelTarget := fmt.Sprintf("%s.cfargotunnel.com", tunnelID)
 
 	records, err := c.ListDNSRecordsByName(subdomain)
-	if err == nil && len(records) > 0 {
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect existing DNS records for %s: %w", subdomain, err)
+	}
+	if len(records) > 0 {
 		for _, rec := range records {
 			if rec.Type != "CNAME" {
 				return nil, fmt.Errorf("DNS conflict: %s already has a %s record (%s)", subdomain, rec.Type, rec.Content)
@@ -272,7 +377,16 @@ func (c *CloudflareClient) DeleteTunnel(tunnelID string) error {
 
 // GetTunnel retrieves tunnel information
 func (c *CloudflareClient) GetTunnel(tunnelID string) (*Tunnel, error) {
-	resp, err := c.doRequest("GET", fmt.Sprintf("/accounts/%s/cfd_tunnel/%s", c.accountID, tunnelID), nil)
+	return c.getTunnelWithTimeout(tunnelID, 30*time.Second)
+}
+
+// GetTunnelFast retrieves tunnel info with a short timeout suitable for UI status polling.
+func (c *CloudflareClient) GetTunnelFast(tunnelID string) (*Tunnel, error) {
+	return c.getTunnelWithTimeout(tunnelID, 5*time.Second)
+}
+
+func (c *CloudflareClient) getTunnelWithTimeout(tunnelID string, timeout time.Duration) (*Tunnel, error) {
+	resp, err := c.doRequestWithTimeout("GET", fmt.Sprintf("/accounts/%s/cfd_tunnel/%s", c.accountID, tunnelID), nil, timeout)
 	if err != nil {
 		return nil, err
 	}

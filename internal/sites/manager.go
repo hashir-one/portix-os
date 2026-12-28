@@ -35,6 +35,7 @@ type Site struct {
 	RedirectURL     string    `json:"redirect_url"`
 	RedirectCode    int       `json:"redirect_code"`
 	LogSourceID     string    `json:"log_source_id"`
+	TunnelWarning   string    `json:"tunnel_warning,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
 
@@ -217,8 +218,10 @@ func (m *Manager) CreateSiteWithOptions(name, domain, phpVersion string, opts Cr
 		}
 	}()
 
+	var tunnelWarning string
 	if tunnelErr := m.addTunnelIngress(domain, port, int(siteID)); tunnelErr != nil {
 		log.Printf("[sites]   ⚠ Tunnel ingress failed: %v", tunnelErr)
+		tunnelWarning = tunnelErr.Error()
 	}
 
 	rollback = false
@@ -236,6 +239,7 @@ func (m *Manager) CreateSiteWithOptions(name, domain, phpVersion string, opts Cr
 		RedirectURL:     opts.RedirectURL,
 		RedirectCode:    opts.RedirectCode,
 		LogSourceID:     siteLogSourceID(domain),
+		TunnelWarning:   tunnelWarning,
 		CreatedAt:       time.Now(),
 	}, nil
 }

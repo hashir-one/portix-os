@@ -196,18 +196,26 @@ func (h *AuthHandler) Setup(c *gin.Context) {
 			req.CloudflareZoneID,
 			req.CloudflareZoneName,
 		)
-		// Create a temporary manager with the new client for setup
-		dataDir := h.cfg.DataDir
-		if dataDir == "" {
-			dataDir = config.Get().DataDir
+		// Use live tunnel manager when available so in-memory tunnel IDs stay in sync after setup.
+		mgr := h.tunnelMgr
+		if mgr == nil {
+			dataDir := h.cfg.DataDir
+			if dataDir == "" {
+				dataDir = config.Get().DataDir
+			}
+			mgr = tunnel.NewManager(cf, dataDir, "", "")
+		} else {
+			mgr.SyncFromSetup(cf, "", "")
 		}
-		setupMgr := tunnel.NewManager(cf, dataDir, "", "")
-		result, setupErr := setupMgr.SetupTunnels(req.PanelDomain)
+		result, setupErr := mgr.SetupTunnels(req.PanelDomain)
 		if setupErr != nil {
 			log.Printf("[setup] Tunnel auto-creation failed: %v", setupErr)
 			tunnelError = setupErr.Error()
 		} else {
 			tunnelResult = result
+			if h.tunnelMgr != nil {
+				h.tunnelMgr.SyncFromSetup(cf, result.PanelTunnelID, result.AppsTunnelID)
+			}
 			// Update config with tunnel IDs
 			h.cfg.Update(func(cfg *config.Config) {
 				cfg.PanelTunnelID = result.PanelTunnelID

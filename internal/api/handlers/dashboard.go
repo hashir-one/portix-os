@@ -8,6 +8,7 @@ import (
 	"github.com/Muhammedhashirm009/portix/internal/docker"
 	"github.com/Muhammedhashirm009/portix/internal/httputil"
 	"github.com/Muhammedhashirm009/portix/internal/system"
+	"github.com/Muhammedhashirm009/portix/internal/tunnel"
 	"github.com/gin-gonic/gin"
 )
 
@@ -77,11 +78,22 @@ func (h *DashboardHandler) ControlService(c *gin.Context) {
 		"portix-apps-tunnel": true,
 		"php7.4-fpm": true, "php8.0-fpm": true,
 		"php8.1-fpm": true, "php8.2-fpm": true, "php8.3-fpm": true,
+		"php8.4-fpm": true, "php-fpm83": true, "php-fpm84": true,
 	}
 
 	if !allowed[name] {
 		httputil.Error(c, 400, "service not allowed: "+name)
 		return
+	}
+
+	isTunnel := name == "portix-panel-tunnel" || name == "portix-apps-tunnel"
+	if isTunnel {
+		switch action {
+		case "stop":
+			_ = tunnel.SetTunnelPaused(name, true)
+		case "start", "restart":
+			_ = tunnel.SetTunnelPaused(name, false)
+		}
 	}
 
 	if err := system.ControlService(name, action); err != nil {

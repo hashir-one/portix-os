@@ -2,6 +2,7 @@ package system
 
 import (
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"time"
@@ -296,6 +297,7 @@ func GetServiceStatus(name string) (*ServiceInfo, error) {
 var allowedServices = map[string]bool{
 	"nginx": true, "mariadb": true, "mysql": true, "docker": true,
 	"portix": true, "portix-panel-tunnel": true, "portix-apps-tunnel": true,
+	"php-fpm83": true, "php-fpm84": true, "php8.3-fpm": true, "php8.4-fpm": true,
 }
 
 // allowedActions is the whitelist of service actions
@@ -334,6 +336,19 @@ func GetAllServicesStatus() []ServiceInfo {
 		services = []string{
 			"portix-panel-tunnel",
 			"portix-apps-tunnel",
+		}
+	} else if _, err := os.Stat("/sbin/openrc-run"); err == nil {
+		// On Alpine/PortixOS OpenRC hosts, only probe init scripts that actually exist
+		// so missing services (e.g. php7.4-fpm, redis-server) never spam /var/log/messages.
+		candidates := []string{
+			"nginx", "mariadb", "docker", "portix",
+			"portix-panel-tunnel", "portix-apps-tunnel",
+			"php-fpm83", "php-fpm84", "redis", "redis-server", "chronyd", "sshd", "fail2ban",
+		}
+		for _, c := range candidates {
+			if _, serr := os.Stat("/etc/init.d/" + c); serr == nil {
+				services = append(services, c)
+			}
 		}
 	} else {
 		services = []string{

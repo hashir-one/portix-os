@@ -40,8 +40,14 @@
                         <p id="tunnelBannerMsg" style="margin:0; font-size:0.85rem; color:var(--text-secondary);">
                             Tunnels are not configured or have errors. Click the button to set them up.</p>
                     </div>
-                    <button class="btn btn-primary" id="setupTunnelsBtn" onclick="setupTunnels()"
-                        style="white-space:nowrap;">Setup Tunnels</button>
+                    <div style="display:flex; gap:8px; flex-wrap:wrap;" id="tunnelBannerActions">
+                        <button class="btn btn-primary" id="setupTunnelsBtn" onclick="setupTunnels()"
+                            style="white-space:nowrap; display:none;">Setup Tunnels</button>
+                        <button class="btn btn-danger btn-sm" id="repairPanelBtn" onclick="repairTunnel('panel')"
+                            style="white-space:nowrap; display:none;">Repair Panel Tunnel</button>
+                        <button class="btn btn-danger btn-sm" id="repairAppsBtn" onclick="repairTunnel('apps')"
+                            style="white-space:nowrap; display:none;">Repair App Tunnel</button>
+                    </div>
                 </div>
             </div>
 
@@ -58,12 +64,20 @@
                         <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:12px;">
                             Dedicated tunnel for panel access, supervised in-process by Portix Server with auto-restart.
                         </p>
-                        <div style="display:flex; gap:8px;">
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <button class="btn btn-ghost btn-sm" id="panelToggleBtn"
+                                onclick="controlService('portix-panel-tunnel', 'stop')"><i
+                                    data-lucide="square" style="width:14px;height:14px;"></i> Stop</button>
                             <button class="btn btn-ghost btn-sm"
                                 onclick="controlService('portix-panel-tunnel', 'restart')"><i
                                     data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Restart</button>
                             <button class="btn btn-ghost btn-sm" onclick="viewLogs('panel')"><i
                                     data-lucide="scroll-text" style="width:14px;height:14px;"></i> Logs</button>
+                            <button class="btn btn-ghost btn-sm" style="color:var(--accent-amber);" onclick="repairTunnel('panel')"><i
+                                    data-lucide="wrench" style="width:14px;height:14px;"></i> Repair</button>
+                        </div>
+                        <div id="panelTunnelWarn"
+                            style="display:none;margin-top:8px;font-size:0.76rem;color:var(--accent-amber);background:var(--accent-amber-glow);padding:6px 10px;border-radius:6px">
                         </div>
                         <div id="panelTunnelErr"
                             style="display:none;margin-top:8px;font-size:0.78rem;color:#ef4444;background:rgba(239,68,68,0.1);padding:6px 10px;border-radius:6px">
@@ -80,12 +94,20 @@
                         <p style="font-size:0.85rem; color:var(--text-secondary); margin-bottom:12px;">
                             Routes all hosted sites and containers to their domains.
                         </p>
-                        <div style="display:flex; gap:8px;">
+                        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                            <button class="btn btn-ghost btn-sm" id="appsToggleBtn"
+                                onclick="controlService('portix-apps-tunnel', 'stop')"><i
+                                    data-lucide="square" style="width:14px;height:14px;"></i> Stop</button>
                             <button class="btn btn-ghost btn-sm"
                                 onclick="controlService('portix-apps-tunnel', 'restart')"><i
                                     data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Restart</button>
                             <button class="btn btn-ghost btn-sm" onclick="viewLogs('apps')"><i data-lucide="scroll-text"
                                     style="width:14px;height:14px;"></i> Logs</button>
+                            <button class="btn btn-ghost btn-sm" style="color:var(--accent-amber);" onclick="repairTunnel('apps')"><i
+                                    data-lucide="wrench" style="width:14px;height:14px;"></i> Repair</button>
+                        </div>
+                        <div id="appsTunnelWarn"
+                            style="display:none;margin-top:8px;font-size:0.76rem;color:var(--accent-amber);background:var(--accent-amber-glow);padding:6px 10px;border-radius:6px">
                         </div>
                         <div id="appsTunnelErr"
                             style="display:none;margin-top:8px;font-size:0.78rem;color:#ef4444;background:rgba(239,68,68,0.1);padding:6px 10px;border-radius:6px">
@@ -367,57 +389,120 @@
             updateTunnelCard('panelTunnel', s.panel_tunnel);
             updateTunnelCard('appsTunnel', s.apps_tunnel);
 
-            // Show setup/repair banner if neither tunnel is healthy
+            // Show banner strictly for unconfigured setup or genuine per-tunnel repair needs
             const banner = document.getElementById('tunnelSetupBanner');
-            const hasErrors = s.panel_tunnel.last_error || s.apps_tunnel.last_error;
-            const neitherRunning = !s.panel_tunnel.running && !s.apps_tunnel.running;
+            const bannerMsg = document.getElementById('tunnelBannerMsg');
+            const setupBtn = document.getElementById('setupTunnelsBtn');
+            const repPanelBtn = document.getElementById('repairPanelBtn');
+            const repAppsBtn = document.getElementById('repairAppsBtn');
 
-            if (hasErrors || neitherRunning) {
-                // Collect all unique errors to display
-                const errors = [s.panel_tunnel.last_error, s.apps_tunnel.last_error]
-                    .filter(Boolean)
-                    .filter((v, i, a) => a.indexOf(v) === i);
+            const unconfigured = s.panel_tunnel.state === 'unconfigured' && s.apps_tunnel.state === 'unconfigured';
+            const panelRepair = !!s.panel_tunnel.needs_repair;
+            const appsRepair = !!s.apps_tunnel.needs_repair;
+            const hardErr = (s.panel_tunnel.last_error && s.panel_tunnel.state !== 'paused')
+                || (s.apps_tunnel.last_error && s.apps_tunnel.state !== 'paused');
 
-                const bannerMsg = document.getElementById('tunnelBannerMsg');
-                if (bannerMsg) {
-                    bannerMsg.textContent = errors.length > 0
-                        ? errors[0]
-                        : 'Tunnels are not running. Click the button to configure them.';
-                }
-                const bannerBtn = document.getElementById('setupTunnelsBtn');
-                if (bannerBtn) bannerBtn.textContent = hasErrors ? '🔧 Repair Tunnels' : 'Setup Tunnels';
+            if (unconfigured) {
+                bannerMsg.textContent = 'Tunnels are not configured yet. Click Setup Tunnels to provision them.';
+                setupBtn.style.display = 'inline-flex';
+                repPanelBtn.style.display = 'none';
+                repAppsBtn.style.display = 'none';
+                banner.style.display = 'block';
+            } else if (panelRepair || appsRepair || hardErr) {
+                const msgs = [];
+                if (s.panel_tunnel.last_error && s.panel_tunnel.state !== 'paused') msgs.push('Panel: ' + s.panel_tunnel.last_error);
+                if (s.apps_tunnel.last_error && s.apps_tunnel.state !== 'paused') msgs.push('Apps: ' + s.apps_tunnel.last_error);
+                bannerMsg.textContent = msgs.join(' • ') || 'A tunnel needs attention.';
+                setupBtn.style.display = 'none';
+                repPanelBtn.style.display = panelRepair ? 'inline-flex' : 'none';
+                repAppsBtn.style.display = appsRepair ? 'inline-flex' : 'none';
                 banner.style.display = 'block';
             } else {
                 banner.style.display = 'none';
             }
         }
 
-        // Update a tunnel status card badge + inline error
+        // Update a tunnel status card badge, warning, error, and Start/Stop button
         function updateTunnelCard(tunnelKey, info) {
-            const badgeId = tunnelKey === 'panelTunnel' ? 'panelTunnelBadge' : 'appsTunnelBadge';
-            const errId = tunnelKey === 'panelTunnel' ? 'panelTunnelErr' : 'appsTunnelErr';
-            const badge = document.getElementById(badgeId);
-            const errEl = document.getElementById(errId);
+            const isPanel = tunnelKey === 'panelTunnel';
+            const badge = document.getElementById(isPanel ? 'panelTunnelBadge' : 'appsTunnelBadge');
+            const errEl = document.getElementById(isPanel ? 'panelTunnelErr' : 'appsTunnelErr');
+            const warnEl = document.getElementById(isPanel ? 'panelTunnelWarn' : 'appsTunnelWarn');
+            const toggleBtn = document.getElementById(isPanel ? 'panelToggleBtn' : 'appsToggleBtn');
+            const svcName = isPanel ? 'portix-panel-tunnel' : 'portix-apps-tunnel';
 
             if (!badge) return;
 
-            if (info.healthy) {
-                badge.className = 'badge badge-success';
-                badge.textContent = 'Connected ✓';
-            } else if (info.running && info.last_error) {
-                badge.className = 'badge badge-warning';
-                badge.textContent = 'Error';
-            } else if (info.running) {
-                badge.className = 'badge badge-warning';
-                badge.textContent = 'Connecting…';
-            } else {
-                badge.className = 'badge badge-danger';
-                badge.textContent = 'Disconnected';
+            const conns = info.ready_connections ? ` (${info.ready_connections}/4)` : '';
+            switch (info.state) {
+                case 'connected':
+                    badge.className = 'badge badge-success';
+                    badge.textContent = 'Connected' + conns + ' ✓';
+                    break;
+                case 'connecting':
+                    badge.className = 'badge badge-warning';
+                    badge.textContent = 'Connecting…';
+                    break;
+                case 'offline':
+                    badge.className = 'badge badge-warning';
+                    badge.textContent = 'Offline (waiting)';
+                    break;
+                case 'clock_unsynced':
+                    badge.className = 'badge badge-warning';
+                    badge.textContent = 'Syncing Clock…';
+                    break;
+                case 'paused':
+                    badge.className = 'badge';
+                    badge.textContent = 'Paused';
+                    break;
+                case 'unconfigured':
+                    badge.className = 'badge';
+                    badge.textContent = 'Not Configured';
+                    break;
+                case 'needs_repair':
+                    badge.className = 'badge badge-danger';
+                    badge.textContent = 'Needs Repair';
+                    break;
+                case 'stopped':
+                    badge.className = 'badge badge-danger';
+                    badge.textContent = 'Stopped';
+                    break;
+                default:
+                    badge.className = info.healthy ? 'badge badge-success' : 'badge badge-danger';
+                    badge.textContent = info.healthy ? 'Connected' + conns : 'Error';
             }
 
+            if (toggleBtn) {
+                const shouldStart = !info.running || info.paused;
+                toggleBtn.setAttribute('onclick', `controlService('${svcName}', '${shouldStart ? 'start' : 'stop'}')`);
+                toggleBtn.innerHTML = shouldStart
+                    ? '<i data-lucide="play" style="width:14px;height:14px;"></i> Start'
+                    : '<i data-lucide="square" style="width:14px;height:14px;"></i> Stop';
+            }
+            if (warnEl) {
+                warnEl.style.display = info.cf_warning ? 'block' : 'none';
+                warnEl.textContent = info.cf_warning || '';
+            }
             if (errEl) {
                 errEl.style.display = info.last_error ? 'block' : 'none';
                 errEl.textContent = info.last_error || '';
+            }
+            lucide.createIcons();
+        }
+
+        async function repairTunnel(which) {
+            const label = which === 'panel' ? 'Panel Tunnel (#1)' : 'App Tunnel (#2)';
+            const warn = which === 'panel'
+                ? 'This creates a replacement Panel Tunnel first, updates DNS and credentials safely, and switches over. Your panel session may briefly reconnect. Continue?'
+                : 'This creates a replacement App Tunnel first, updates DNS for all sites/SSH, and switches over safely (old tunnel is only removed after the new one is live). Continue?';
+            if (!confirm(`Repair ${label}?\n\n${warn}`)) return;
+            showToast(`Repairing ${label}…`, 'info');
+            const data = await API.post('/tunnels/repair/' + which, {});
+            if (data.success) {
+                showToast(`${label} repaired successfully`, 'success');
+                setTimeout(loadTunnelStatus, 1500);
+            } else {
+                showToast(data.error || `Failed to repair ${label}`, 'error');
             }
         }
 
@@ -521,6 +606,11 @@
 
         // Service control
         async function controlService(name, action) {
+            if (name === 'portix-panel-tunnel' && action === 'stop') {
+                if (!confirm('Stop Panel Tunnel (#1)?\n\nIf you are accessing Portix via your Cloudflare domain, you will lose access until you start it again from LAN/SSH or reboot.')) {
+                    return;
+                }
+            }
             const data = await API.post('/services/' + name + '/' + action, {});
             if (data.success) {
                 showToast(name + ' ' + action + ' successful', 'success');
