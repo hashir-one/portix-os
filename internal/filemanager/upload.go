@@ -31,7 +31,7 @@ func SaveUpload(destDir, filename string, reader io.Reader) (string, error) {
 	fullPath := filepath.Join(destDir, filename)
 
 	// Ensure directory exists
-	if err := os.MkdirAll(destDir, 0755); err != nil {
+	if err := ensureWebDir(destDir, 0755); err != nil {
 		return "", fmt.Errorf("cannot create directory: %w", err)
 	}
 
@@ -53,6 +53,7 @@ func SaveUpload(destDir, filename string, reader io.Reader) (string, error) {
 		return "", fmt.Errorf("file exceeds max upload size (%d MB)", MaxUploadSize/(1024*1024))
 	}
 
+	ensureWebOwnership(fullPath)
 	return fullPath, nil
 }
 

@@ -162,12 +162,12 @@ func ExtractZip(zipPath, destDir string) (int, int64, error) {
 			return extractedFiles, totalBytes, fmt.Errorf("unsafe zip entry path (zip-slip blocked): %s", zf.Name)
 		}
 		if zf.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0755); err != nil {
+			if err := ensureWebDir(target, 0755); err != nil {
 				return extractedFiles, totalBytes, err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0755); err != nil {
+		if err := ensureWebDir(filepath.Dir(target), 0755); err != nil {
 			return extractedFiles, totalBytes, err
 		}
 		rc, err := zf.Open()
@@ -198,7 +198,17 @@ func ExtractZip(zipPath, destDir string) (int, int64, error) {
 			_ = os.Remove(target)
 			return extractedFiles, totalBytes, fmt.Errorf("extracted content exceeds 1 GB limit")
 		}
+		ensureWebOwnership(target)
 		extractedFiles++
+	}
+	// Auto-fix Laravel writable dirs at extract root and 1 nested level (e.g. public_html/storage)
+	EnsureLaravelWritable(cleanDest)
+	if entries, err := os.ReadDir(cleanDest); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				EnsureLaravelWritable(filepath.Join(cleanDest, e.Name()))
+			}
+		}
 	}
 	return extractedFiles, totalBytes, nil
 }

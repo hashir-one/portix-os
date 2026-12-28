@@ -12,6 +12,7 @@ import (
 
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/database"
+	"github.com/Muhammedhashirm009/portix/internal/filemanager"
 	"github.com/Muhammedhashirm009/portix/internal/portmanager"
 	"github.com/Muhammedhashirm009/portix/internal/svc"
 	"github.com/Muhammedhashirm009/portix/internal/tunnel"
@@ -367,6 +368,7 @@ func (m *Manager) ApplySitePreset(id int, phpVersion string, opts CreateOptions)
 	}
 	if preset == "laravel" {
 		_ = os.MkdirAll(filepath.Join(site.DocumentRoot, "public"), 0755)
+		filemanager.EnsureLaravelWritable(site.DocumentRoot)
 	}
 	if preset == "redirect" && opts.RedirectCode != 301 && opts.RedirectCode != 302 {
 		opts.RedirectCode = 301

@@ -242,7 +242,7 @@ func CreateDirectory(path string) error {
 	if isRestricted(path) {
 		return fmt.Errorf("cannot create in restricted path")
 	}
-	return os.MkdirAll(path, 0755)
+	return ensureWebDir(path, 0755)
 }
 
 // CreateFile creates a new empty file
@@ -256,7 +256,7 @@ func CreateFile(path string) error {
 	}
 
 	// Ensure parent directory exists
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := ensureWebDir(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 
@@ -264,7 +264,11 @@ func CreateFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	ensureWebOwnership(path)
+	return nil
 }
 
 // Rename renames a file or directory

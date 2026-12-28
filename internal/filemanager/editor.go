@@ -104,7 +104,7 @@ func WriteFile(path, content string) error {
 	}
 
 	// Ensure parent dir exists
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := ensureWebDir(filepath.Dir(path), 0755); err != nil {
 		return err
 	}
 
@@ -114,5 +114,9 @@ func WriteFile(path, content string) error {
 		mode = info.Mode()
 	}
 
-	return os.WriteFile(path, []byte(content), mode)
+	if err := os.WriteFile(path, []byte(content), mode); err != nil {
+		return err
+	}
+	ensureWebOwnership(path)
+	return nil
 }
