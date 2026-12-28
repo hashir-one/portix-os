@@ -71,9 +71,12 @@ func DemoWifiOverview(failoverOn bool) WifiOverview {
 func DemoServices() []ServiceStatus {
 	return []ServiceStatus{
 		{Name: "portixosd", Active: true, Enabled: true, Description: "Unified Server, Firewall & NetOS Daemon"},
+		{Name: "portix-panel-tunnel", Active: true, Enabled: true, Description: "Cloudflare Tunnel (Admin Console)"},
+		{Name: "portix-apps-tunnel", Active: true, Enabled: true, Description: "Cloudflare Tunnel (Hosted Apps)"},
 		{Name: "NetworkManager", Active: true, Enabled: true, Description: "Multi-Wi-Fi Failover & Link Manager"},
 		{Name: "docker", Active: true, Enabled: true, Description: "overlay2 Container Runtime"},
 		{Name: "nginx", Active: true, Enabled: true, Description: "HTTP/HTTPS Reverse Proxy & Sites"},
+		{Name: "php8.2-fpm", Active: true, Enabled: true, Description: "PHP 8.2 FastCGI (Laravel Ready)"},
 		{Name: "mariadb", Active: true, Enabled: true, Description: "Relational Database Engine"},
 		{Name: "ssh", Active: true, Enabled: true, Description: "OpenSSH Remote Shell"},
 		{Name: "fail2ban", Active: true, Enabled: true, Description: "SSH Intrusion Prevention"},

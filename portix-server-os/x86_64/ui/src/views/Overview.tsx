@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Pause, Play, Shield, ArrowDownUp, Users, HardDrive } from 'lucide-react';
+import { Pause, Play, Shield, ArrowDownUp, Users, HardDrive, Cloud, ArrowRight } from 'lucide-react';
 import { ThroughputChart } from '../components/Charts';
 import { fmtTime } from '../api';
 import type { OverviewPayload } from '../types';
@@ -15,11 +15,13 @@ export function OverviewView({
   onNav: (tab: string) => void;
   onPause: (mac: string, minutes: number) => void;
 }) {
-  const { host, client_counts, config } = data;
+  const { host, client_counts, config, health, tunnels } = data;
   const clients = data.clients || [];
   const interfaces = data.interfaces || [];
   const audit = data.audit || [];
   const series = data.series || [];
+  const tunnelList = tunnels?.tunnels || [];
+  const connectedTunnels = tunnelList.filter((t) => t.ready).length;
   const [range, setRange] = useState<'15m' | '1h' | '24h'>('1h');
   const sliced = range === '15m' ? series.slice(-15) : range === '1h' ? series.slice(-60) : series;
   const top = [...clients].sort((a, b) => b.live_down_mbps + b.live_up_mbps - (a.live_down_mbps + a.live_up_mbps)).slice(0, 5);
@@ -27,6 +29,53 @@ export function OverviewView({
 
   return (
     <div className="space-y-4">
+      {/* PortixOS Server Health & Cloudflare Tunnel Strip (parity with mobile HUD) */}
+      <div className="card-flat flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+        <div className="flex flex-wrap items-center gap-3 text-xs">
+          <span className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-0.5 font-mono text-[11px] ${
+            health && health.healthy === health.total
+              ? 'border-ok/40 bg-ok/10 text-ok'
+              : 'border-warn/40 bg-warn/10 text-warn'
+          }`}>
+            <span className={`size-1.5 rounded-full ${health && health.healthy === health.total ? 'bg-ok' : 'bg-warn'}`} />
+            {health?.label || 'READY'}
+          </span>
+
+          <div className="hidden items-center gap-1.5 font-mono text-[11px] text-muted md:flex">
+            <Cloud className={`size-3.5 ${connectedTunnels > 0 ? 'text-cobalt' : 'text-dim'}`} />
+            <span>WAN</span>
+            <ArrowRight className="size-3 text-dim" />
+            <span className={connectedTunnels > 0 ? 'text-ink' : 'text-dim'}>
+              CF Tunnel ({connectedTunnels}/{tunnelList.length || 2})
+            </span>
+            <ArrowRight className="size-3 text-dim" />
+            <span className="text-ink">{host.hostname}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            {tunnelList.map((t) => (
+              <span
+                key={t.id}
+                className={`rounded border px-1.5 py-0.5 ${
+                  t.ready ? 'border-ok/40 text-ok' : t.active ? 'border-warn/40 text-warn' : 'border-line text-dim'
+                }`}
+              >
+                {t.id.toUpperCase()}: {t.ready ? `${t.ready_connections}c` : t.status}
+              </span>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] tabular-nums text-muted">
+          {host.cpu_mhz > 0 && <span>{(host.cpu_mhz / 1000).toFixed(2)} GHz</span>}
+          {host.disk_total_gb > 0 && <span>Disk {host.disk_used_gb.toFixed(1)}/{host.disk_total_gb.toFixed(1)}G</span>}
+          {host.zram_mb > 0 && <span>ZRAM {(host.zram_mb / 1024).toFixed(1)}G</span>}
+          <span className="text-dim">Up {host.uptime}</span>
+          <button type="button" onClick={() => onNav('tunnels')} className="text-cobalt hover:underline">
+            Tunnels & Info
+          </button>
+        </div>
+      </div>
       {/* KPI Row */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <div className="card-flat p-3.5">

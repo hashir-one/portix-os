@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Check, HardDrive, Shield, Server, Keyboard as KbdIcon } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Check, HardDrive, Shield, Server, Keyboard as KbdIcon, Copy } from 'lucide-react';
 import { api } from '../api';
 import type { DiskInfo, GatewayMode } from '../types';
 
@@ -17,10 +17,15 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
   const [lid, setLid] = useState<'server' | 'ignore' | 'suspend'>('server');
   const [gwMode, setGwMode] = useState<GatewayMode>('host');
   const [pct, setPct] = useState(0);
+  const [phase, setPhase] = useState('');
   const [stage, setStage] = useState('Ready');
   const [logs, setLogs] = useState<string[]>([]);
+  const [elapsed, setElapsed] = useState(0);
+  const [copied, setCopied] = useState(false);
   const [err, setErr] = useState('');
   const [done, setDone] = useState(false);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
+  const startRef = useRef<number>(0);
 
   useEffect(() => {
     void api.get<DiskInfo[]>('/api/installer/disks').then((list) => {
@@ -33,22 +38,34 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
 
   useEffect(() => {
     if (step !== 5 || done) return;
+    if (!startRef.current) startRef.current = Date.now();
     const t = setInterval(async () => {
-      const st = await api.get<{ pct: number; stage: string; error: string; logs: string[]; done: boolean }>('/api/installer/status');
-      setPct(st.pct);
-      setStage(st.stage);
-      setLogs(st.logs || []);
-      if (st.error) setErr(st.error);
-      if (st.done) setDone(true);
-    }, 800);
+      try {
+        const st = await api.get<{ pct: number; phase?: string; stage: string; error: string; logs: string[]; done: boolean }>('/api/installer/status');
+        setPct(st.pct);
+        if (st.phase) setPhase(st.phase);
+        setStage(st.stage);
+        setLogs(st.logs || []);
+        setElapsed(Math.floor((Date.now() - startRef.current) / 1000));
+        if (st.error) setErr(st.error);
+        if (st.done) setDone(true);
+      } catch { /* retry next tick */ }
+    }, 600);
     return () => clearInterval(t);
   }, [step, done]);
+
+  useEffect(() => {
+    logEndRef.current?.scrollIntoView({ behavior: 'auto', block: 'end' });
+  }, [logs.length]);
 
   const startInstall = async () => {
     setErr('');
     setDone(false);
     setLogs([]);
     setPct(0);
+    setPhase('unmount');
+    setElapsed(0);
+    startRef.current = Date.now();
     setStage('Starting installer...');
     setStep(5);
     try {
@@ -241,18 +258,70 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
 
             {step === 5 && (
               <div className="space-y-3">
-                <h2 className="text-lg font-semibold text-ink">{done ? (err ? 'Installation Failed' : 'Installation Complete!') : 'Installing PortixOS Server...'}</h2>
-                <div className="flex justify-between font-mono text-xs">
-                  <span className="text-muted">{stage}</span>
-                  <span className="text-cobalt">{pct}%</span>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-lg font-semibold text-ink">{done ? (err ? 'Installation Failed' : 'Installation Complete!') : 'Installing PortixOS Server...'}</h2>
+                  <span className="font-mono text-xs text-dim tabular-nums">
+                    {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')} elapsed
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10px]">
+                  {[
+                    ['unmount', 'Prepare'],
+                    ['partition', 'Partition'],
+                    ['format', 'Format'],
+                    ['extract', 'Extract OS'],
+                    ['configure', 'Configure'],
+                    ['bootloader', 'GRUB2'],
+                    ['finalize', 'Sync'],
+                  ].map(([k, lbl], idx, arr) => {
+                    const order = arr.map((x) => x[0]);
+                    const curIdx = done && !err ? arr.length : order.indexOf(phase);
+                    const isDone = curIdx > idx;
+                    const isAct = curIdx === idx && !done;
+                    return (
+                      <span
+                        key={k}
+                        className={`rounded border px-2 py-0.5 ${
+                          isDone ? 'border-ok/40 bg-ok/10 text-ok' : isAct ? 'border-cobalt bg-cobalt/15 text-cobalt' : 'border-line text-dim'
+                        }`}
+                      >
+                        {isDone ? '✓ ' : isAct ? '● ' : ''}{lbl}
+                      </span>
+                    );
+                  })}
+                </div>
+                <div className="flex justify-between font-mono text-xs tabular-nums">
+                  <span className="text-muted truncate pr-2">{stage}</span>
+                  <span className="text-cobalt shrink-0">{pct}%</span>
                 </div>
                 <div className="h-2 w-full rounded bg-elevated">
                   <div className="h-2 rounded bg-cobalt transition-all" style={{ width: `${pct}%` }} />
                 </div>
                 {err && <div className="rounded border border-bad/40 bg-bad/10 p-2.5 text-xs text-bad">{err}</div>}
-                <pre className="max-h-[260px] overflow-auto rounded border border-line bg-canvas p-3 font-mono text-[11px] text-muted">
-                  {logs.join('\n')}
-                </pre>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between font-mono text-[10px] text-dim">
+                    <span>INSTALLATION LOG ({logs.length} lines · idle I/O priority keeps mouse smooth)</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(logs.join('\n'));
+                        setCopied(true);
+                        setTimeout(() => setCopied(false), 1500);
+                      }}
+                      className="inline-flex items-center gap-1 hover:text-ink"
+                    >
+                      <Copy className="size-3" /> {copied ? 'Copied' : 'Copy Log'}
+                    </button>
+                  </div>
+                  <div className="h-[220px] overflow-auto rounded border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed text-muted">
+                    {logs.length === 0 ? (
+                      <span className="text-dim">Waiting for installer output…</span>
+                    ) : (
+                      logs.map((l, i) => <div key={i} className={l.includes('[ERROR]') ? 'text-bad' : l.includes('[DONE]') ? 'text-ok' : ''}>{l}</div>)
+                    )}
+                    <div ref={logEndRef} />
+                  </div>
+                </div>
               </div>
             )}
           </div>

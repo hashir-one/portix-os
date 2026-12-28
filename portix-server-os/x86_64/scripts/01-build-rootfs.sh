@@ -91,19 +91,41 @@ for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; 
     echo "ERROR: kernel module missing for $KVER: $mod" >&2
     exit 1
 done
-for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium; do
+for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium plymouth; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
         echo "ERROR: required binary missing inside rootfs: $bin" >&2
         exit 1
     }
 done
-echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, Xorg, openbox, chromium ($KVER)."
+echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, Xorg, openbox, chromium, plymouth ($KVER)."
 
-# Ensure initramfs includes SATA/SCSI/VMware/USB/NVMe/i915/vmwgfx drivers
-for mod in ahci libahci sd_mod sr_mod mptspi mptsas vmw_pvscsi nvme usb_storage uas ext4 vfat isofs squashfs overlay loop i915 vmwgfx; do
+# Install custom Swiss Precision Graphite Plymouth boot/shutdown animation theme BEFORE building initramfs!
+mkdir -p "$RF/usr/share/plymouth/themes/portix-server" "$RF/etc/initramfs-tools/conf.d" "$RF/etc/plymouth"
+cp -rf "$SRV_ROOT/plymouth/portix-server/." "$RF/usr/share/plymouth/themes/portix-server/"
+echo "FRAMEBUFFER=y" > "$RF/etc/initramfs-tools/conf.d/splash"
+cat > "$RF/etc/plymouth/plymouthd.conf" <<'EOF'
+[Daemon]
+Theme=portix-server
+ShowDelay=0
+DeviceTimeout=8
+EOF
+chroot "$RF" update-alternatives --install \
+    /usr/share/plymouth/themes/default.plymouth default.plymouth \
+    /usr/share/plymouth/themes/portix-server/portix-server.plymouth 200
+chroot "$RF" update-alternatives --set default.plymouth \
+    /usr/share/plymouth/themes/portix-server/portix-server.plymouth
+chroot "$RF" /bin/sh -c 'command -v plymouth-set-default-theme >/dev/null 2>&1 && plymouth-set-default-theme portix-server || true'
+
+# Ensure initramfs includes SATA/SCSI/VMware/USB/NVMe/DRM KMS drivers for zero-flash Plymouth splash
+for mod in ahci libahci sd_mod sr_mod mptspi mptsas vmw_pvscsi nvme usb_storage uas ext4 vfat isofs squashfs overlay loop drm i915 vmwgfx virtio_gpu bochs; do
     grep -qx "$mod" "$RF/etc/initramfs-tools/modules" 2>/dev/null || echo "$mod" >> "$RF/etc/initramfs-tools/modules"
 done
 chroot "$RF" update-initramfs -c -k "$KVER" || chroot "$RF" update-initramfs -u -k "$KVER"
+chroot "$RF" lsinitramfs "/boot/initrd.img-$KVER" | grep -q 'portix-server\.plymouth' || {
+    echo "ERROR: Plymouth theme portix-server missing inside initrd.img-$KVER!" >&2
+    exit 1
+}
+echo "[OK] Verified Plymouth portix-server theme packed inside initrd.img-$KVER."
 
 echo "[4/6] Installing PortixOS Server daemon (portixosd), cloudflared & system scripts..."
 install -m 0755 "$OUT/portixosd" "$RF/usr/local/bin/portixosd"
@@ -284,6 +306,14 @@ cat > "$RF/etc/systemd/system/docker.service.d/99-portix-live.conf" <<'EOF'
 ConditionPathExists=!/etc/portix/.live-iso
 EOF
 
+# Release Plymouth DRM cleanly before greetd launches Xorg (zero DRM contention / flicker)
+mkdir -p "$RF/etc/systemd/system/greetd.service.d"
+cat > "$RF/etc/systemd/system/greetd.service.d/99-portix-plymouth.conf" <<'EOF'
+[Unit]
+After=systemd-user-sessions.service plymouth-quit.service portix-early.service
+Wants=plymouth-quit.service
+EOF
+
 # greetd autologin straight into our Xorg + openbox + Chromium kiosk wrapper (zero heavy login manager!)
 cat > "$RF/etc/greetd/config.toml" <<'EOF'
 [terminal]
@@ -319,6 +349,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+ExecStartPre=-/usr/bin/plymouth display-message --text="Starting PortixOS Server firewall & tunnels..."
 ExecStart=/usr/local/bin/portixosd --listen :8443 --db /var/lib/portix-server/portix.db --kiosk-token-file /run/portixos-kiosk.token
 Restart=always
 RestartSec=2

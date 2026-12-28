@@ -136,6 +136,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/server/databases", wrap(s.handleDatabases))
 	mux.HandleFunc("GET /api/server/disks", wrap(s.handleDisks))
 	mux.HandleFunc("POST /api/server/power", wrap(s.handlePower))
+	mux.HandleFunc("GET /api/tunnels", wrap(s.handleGetTunnels))
+	mux.HandleFunc("POST /api/tunnels/{id}/{action}", wrap(s.handleTunnelAction))
+	mux.HandleFunc("PUT /api/tunnels/{id}/token", wrap(s.handleTunnelToken))
 
 	// Audit, Diagnostics & Installer
 	mux.HandleFunc("GET /api/audit", wrap(s.handleAudit))
@@ -291,6 +294,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	if len(revs) > 0 {
 		latestRev = revs[0].ID
 	}
+	svcs := netos.ListServices(s.demo)
+	health := netos.ComputeHealthSummary(svcs)
+	tunnels := netos.GetTunnelOverview(s.demo)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config":         cfg,
 		"host":           host,
@@ -300,6 +306,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"clients":        devs,
 		"client_counts":  map[string]int{"total": len(devs), "online": online, "throttled": throttled, "blocked": blocked},
 		"audit":          audit,
+		"tunnels":        tunnels,
+		"health":         health,
 		"pending":        pending,
 		"revision":       latestRev,
 		"revert_active":  revActive,
@@ -770,6 +778,39 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = s.st.AddAudit("SERVER", fmt.Sprintf("System power/host setting: %s=%s", req.Key, req.Value))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGetTunnels(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, netos.GetTunnelOverview(s.demo))
+}
+
+func (s *Server) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	action := r.PathValue("action")
+	if err := netos.ControlTunnel(id, action, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.st.AddAudit("TUNNEL", fmt.Sprintf("Tunnel %s -> %s", id, action))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleTunnelToken(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		Token  string `json:"token"`
+		Domain string `json:"domain"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := netos.SaveTunnelToken(id, req.Token, req.Domain, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.st.AddAudit("TUNNEL", fmt.Sprintf("Updated Cloudflare Tunnel token for %s (%s)", id, req.Domain))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

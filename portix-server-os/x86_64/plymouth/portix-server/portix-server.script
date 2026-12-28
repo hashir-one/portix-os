@@ -1,0 +1,123 @@
+// PortixOS Server — Swiss Precision Graphite Plymouth Boot & Shutdown Animation
+// Matches the #0C0D0F OS console with zero flash on handoff to Xorg + Chromium.
+
+Window.SetBackgroundTopColor(0.047, 0.051, 0.059);
+Window.SetBackgroundBottomColor(0.047, 0.051, 0.059);
+
+screen_w = Window.GetWidth();
+screen_h = Window.GetHeight();
+cx = screen_w / 2;
+cy = screen_h / 2;
+
+logo.image = Image("logo.png");
+logo.sprite = Sprite(logo.image);
+logo.sprite.SetX(cx - logo.image.GetWidth() / 2);
+logo.sprite.SetY(cy - 155);
+logo.sprite.SetZ(10);
+
+wm.image = Image("wordmark.png");
+wm.sprite = Sprite(wm.image);
+wm.sprite.SetX(cx - wm.image.GetWidth() / 2);
+wm.sprite.SetY(cy + 14);
+wm.sprite.SetZ(10);
+
+footer.image = Image("footer.png");
+footer.sprite = Sprite(footer.image);
+footer.sprite.SetX(cx - footer.image.GetWidth() / 2);
+footer.sprite.SetY(screen_h - 62);
+footer.sprite.SetZ(10);
+
+for (i = 0; i < 36; i++) {
+    num = i;
+    if (i < 10) {
+        fname = "throbber-0" + num + ".png";
+    } else {
+        fname = "throbber-" + num + ".png";
+    }
+    spinner_images[i] = Image(fname);
+}
+spinner.sprite = Sprite(spinner_images[0]);
+spinner.sprite.SetX(cx - spinner_images[0].GetWidth() / 2);
+spinner.sprite.SetY(cy + 118);
+spinner.sprite.SetZ(20);
+
+bar_bg.image = Image("bar-bg.png");
+bar_bg.sprite = Sprite(bar_bg.image);
+bar_bg.sprite.SetX(cx - bar_bg.image.GetWidth() / 2);
+bar_bg.sprite.SetY(cy + 194);
+bar_bg.sprite.SetZ(10);
+
+bar_fill.image = Image("bar-fill.png");
+bar_fill.sprite = Sprite();
+bar_fill.sprite.SetX(cx - bar_fill.image.GetWidth() / 2);
+bar_fill.sprite.SetY(cy + 194);
+bar_fill.sprite.SetZ(12);
+
+status_sprite = Sprite();
+status_sprite.SetZ(15);
+
+fun set_status_text(txt) {
+    if (txt == "") { return; }
+    img = Image.Text(txt, 0.62, 0.65, 0.70, 1.0, "DejaVu Sans 10");
+    status_sprite.SetImage(img);
+    status_sprite.SetX(cx - img.GetWidth() / 2);
+    status_sprite.SetY(cy + 210);
+}
+
+mode = Plymouth.GetMode();
+if (mode == "shutdown" || mode == "reboot") {
+    set_status_text("Shutting down PortixOS Server safely...");
+} else {
+    set_status_text("Starting PortixOS Server...");
+}
+
+tick = 0;
+fake_prog = 0.08;
+has_real_prog = 0;
+
+fun refresh_callback() {
+    tick++;
+    frame = Math.Int(tick / 1.4) % 36;
+    spinner.sprite.SetImage(spinner_images[frame]);
+
+    if (has_real_prog == 0 && fake_prog < 0.88) {
+        fake_prog = fake_prog + 0.0022;
+        w = Math.Int(bar_fill.image.GetWidth() * fake_prog);
+        if (w < 2) w = 2;
+        bar_fill.sprite.SetImage(bar_fill.image.Scale(w, 4));
+    }
+}
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun boot_progress_callback(duration, progress) {
+    if (progress > 0.05) {
+        has_real_prog = 1;
+        p = progress;
+        if (p > 1.0) p = 1.0;
+        w = Math.Int(bar_fill.image.GetWidth() * p);
+        if (w < 2) w = 2;
+        bar_fill.sprite.SetImage(bar_fill.image.Scale(w, 4));
+    }
+}
+Plymouth.SetBootProgressFunction(boot_progress_callback);
+
+fun display_message_callback(text) {
+    set_status_text(text);
+}
+Plymouth.SetMessageFunction(display_message_callback);
+
+fun display_normal_callback() {
+    logo.sprite.SetOpacity(1);
+}
+Plymouth.SetDisplayNormalFunction(display_normal_callback);
+
+fun quit_callback() {
+    logo.sprite.SetOpacity(0);
+    wm.sprite.SetOpacity(0);
+    spinner.sprite.SetOpacity(0);
+    bar_bg.sprite.SetOpacity(0);
+    bar_fill.sprite.SetOpacity(0);
+    status_sprite.SetOpacity(0);
+    footer.sprite.SetOpacity(0);
+}
+Plymouth.SetQuitFunction(quit_callback);

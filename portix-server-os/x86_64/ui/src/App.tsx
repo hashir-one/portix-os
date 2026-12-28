@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   LayoutDashboard, Users, Cable, GitFork, Shield, Gauge, Layers, ArrowRightLeft,
   Globe, Server, AppWindow, Box, HardDrive, Wifi, History, Terminal, Settings,
-  Keyboard, Sun, Moon, RotateCcw,
+  Keyboard, Sun, Moon, RotateCcw, Cloud,
 } from 'lucide-react';
 import { api } from './api';
 import { OSK } from './components/OSK';
@@ -11,7 +11,7 @@ import { OverviewView } from './views/Overview';
 import { ClientsView } from './views/Clients';
 import { FirewallView } from './views/Firewall';
 import { DNSView, InterfacesView, QoSView, TopologyView } from './views/NetworkViews';
-import { DockerView, ServicesView, SitesDBView, StoragePowerView } from './views/ServerViews';
+import { DockerView, ServicesView, SitesDBView, StoragePowerView, TunnelsView } from './views/ServerViews';
 import { AuditBackupsView, DiagnosticsView, MultiWifiView, SettingsView } from './views/SystemViews';
 import { InstallerView } from './views/Installer';
 import type { Config, GatewayMode, OSKLayout, OverviewPayload } from './types';
@@ -31,6 +31,7 @@ const NAV = [
     { id: 'dns', label: 'DNS Filtering', icon: Globe },
   ]},
   { group: 'SERVER', items: [
+    { id: 'tunnels', label: 'Tunnels & Portix', icon: Cloud },
     { id: 'services', label: 'Services & Stack', icon: Server },
     { id: 'sites', label: 'Websites & DBs', icon: AppWindow },
     { id: 'docker', label: 'Docker', icon: Box },
@@ -396,6 +397,8 @@ export default function App() {
             <QoSView config={data.config} devices={data.clients} onSave={async (c) => { await api.put('/api/config', c); await api.post('/api/netctl/commit'); await refresh(); }} />
           ) : tab === 'dns' ? (
             <DNSView config={data.config} onConfigToggle={updateConfig} />
+          ) : tab === 'tunnels' ? (
+            <TunnelsView host={data.host} health={data.health} onRefresh={refresh} />
           ) : tab === 'services' ? (
             <ServicesView />
           ) : tab === 'sites' ? (

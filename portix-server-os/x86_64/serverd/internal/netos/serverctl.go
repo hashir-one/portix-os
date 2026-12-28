@@ -12,7 +12,8 @@ import (
 
 var (
 	managedServices = []string{
-		"portixosd", "NetworkManager", "docker", "nginx", "mariadb",
+		"portixosd", "portix-panel-tunnel", "portix-apps-tunnel",
+		"NetworkManager", "docker", "nginx", "php8.2-fpm", "mariadb",
 		"ssh", "fail2ban", "avahi-daemon", "chrony", "acpid",
 	}
 	safeNameRe = regexp.MustCompile(`^[a-zA-Z0-9._@-]{1,64}$`)
@@ -60,16 +61,19 @@ func ListServices(demo bool) []ServiceStatus {
 		return DemoServices()
 	}
 	desc := map[string]string{
-		"portixosd":      "Unified Server, Firewall & NetOS Daemon",
-		"NetworkManager": "Multi-Wi-Fi Failover & Link Manager",
-		"docker":         "overlay2 Container Runtime",
-		"nginx":          "HTTP/HTTPS Reverse Proxy & Sites",
-		"mariadb":        "Relational Database Engine",
-		"ssh":            "OpenSSH Remote Shell",
-		"fail2ban":       "SSH Intrusion Prevention",
-		"avahi-daemon":   "mDNS Discovery (portix.local)",
-		"chrony":         "NTP & RTC Clock Sync",
-		"acpid":          "Laptop Lid-Close Protection",
+		"portixosd":           "Unified Server, Firewall & NetOS Daemon",
+		"portix-panel-tunnel": "Cloudflare Tunnel (Admin Console)",
+		"portix-apps-tunnel":  "Cloudflare Tunnel (Hosted Apps)",
+		"NetworkManager":      "Multi-Wi-Fi Failover & Link Manager",
+		"docker":              "overlay2 Container Runtime",
+		"nginx":               "HTTP/HTTPS Reverse Proxy & Sites",
+		"php8.2-fpm":          "PHP 8.2 FastCGI (Laravel Ready)",
+		"mariadb":             "Relational Database Engine",
+		"ssh":                 "OpenSSH Remote Shell",
+		"fail2ban":            "SSH Intrusion Prevention",
+		"avahi-daemon":        "mDNS Discovery (portix.local)",
+		"chrony":              "NTP & RTC Clock Sync",
+		"acpid":               "Laptop Lid-Close Protection",
 	}
 	out := make([]ServiceStatus, 0, len(managedServices))
 	for _, s := range managedServices {

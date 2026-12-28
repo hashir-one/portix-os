@@ -26,6 +26,7 @@ type InstallStatus struct {
 	Running bool     `json:"running"`
 	Done    bool     `json:"done"`
 	Pct     int      `json:"pct"`
+	Phase   string   `json:"phase"`
 	Stage   string   `json:"stage"`
 	Error   string   `json:"error"`
 	Logs    []string `json:"logs"`
@@ -104,7 +105,9 @@ func (ir *InstallerRunner) Start(req InstallReq) error {
 			raw := sc.Text()
 			var p struct {
 				Pct   int    `json:"pct"`
+				Phase string `json:"phase"`
 				Stage string `json:"stage"`
+				Line  string `json:"line"`
 				Error string `json:"error"`
 			}
 			ir.mu.Lock()
@@ -112,13 +115,21 @@ func (ir *InstallerRunner) Start(req InstallReq) error {
 				if p.Pct > ir.st.Pct {
 					ir.st.Pct = p.Pct
 				}
+				if p.Phase != "" {
+					ir.st.Phase = p.Phase
+				}
 				ir.st.Stage = p.Stage
 				if p.Error != "" {
 					ir.st.Error = p.Error
 				}
-				ir.st.Logs = append(ir.st.Logs, fmt.Sprintf("[%3d%%] %s", p.Pct, p.Stage))
-			} else {
+				if strings.TrimSpace(p.Line) != "" {
+					ir.st.Logs = append(ir.st.Logs, fmt.Sprintf("[%3d%%] %s", p.Pct, p.Line))
+				}
+			} else if strings.TrimSpace(raw) != "" {
 				ir.st.Logs = append(ir.st.Logs, raw)
+			}
+			if len(ir.st.Logs) > 400 {
+				ir.st.Logs = ir.st.Logs[len(ir.st.Logs)-400:]
 			}
 			ir.mu.Unlock()
 		}

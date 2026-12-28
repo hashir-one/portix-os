@@ -130,9 +130,12 @@ func (m *Monitor) SampleHost(wanIFace string) HostMetrics {
 	hm.CPUPct = m.readCPUPct()
 	if khz, err := strconv.Atoi(readTrimFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq", "0")); err == nil && khz > 0 {
 		hm.CPUMHz = khz / 1000
+	} else {
+		hm.CPUMHz = readCPUMHzFallback()
 	}
 	hm.TempC = readMaxTempC()
 	hm.MemTotalMB, hm.MemUsedMB, hm.ZramMB = readMemStats()
+	hm.DiskTotalGB, hm.DiskUsedGB = readRootDiskGB()
 	hm.PrimaryIFace, hm.PrimaryIP = readPrimaryIP()
 	hm.ACOnline, hm.BatteryPct, hm.BatteryHealth = readBatteryStats()
 	hm.DownMbps, hm.UpMbps = m.readIFaceRate(wanIFace)
@@ -310,6 +313,23 @@ func readCPUModel() (string, int) {
 		cores = 1
 	}
 	return model, cores
+}
+
+func readCPUMHzFallback() int {
+	b, err := os.ReadFile("/proc/cpuinfo")
+	if err != nil {
+		return 0
+	}
+	for _, ln := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(ln, "cpu MHz") {
+			if p := strings.SplitN(ln, ":", 2); len(p) == 2 {
+				if v, err := strconv.ParseFloat(strings.TrimSpace(p[1]), 64); err == nil && v > 0 {
+					return int(v)
+				}
+			}
+		}
+	}
+	return 0
 }
 
 func readMaxTempC() int {

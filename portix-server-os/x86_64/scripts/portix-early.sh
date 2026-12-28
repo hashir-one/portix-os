@@ -9,8 +9,12 @@ mkdir -p /etc/portix /var/lib/portix-server /var/log/portix /var/backups/portixo
 # Live ISO marker driven directly from kernel cmdline
 if grep -q 'portix_installer=1' /proc/cmdline 2>/dev/null; then
     touch /etc/portix/.live-iso
+    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Launching PortixOS Server Installer..." 2>/dev/null || true
 elif grep -q 'portix_try=1' /proc/cmdline 2>/dev/null; then
     rm -f /etc/portix/.live-iso
+    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Preparing Live PortixOS Server..." 2>/dev/null || true
+else
+    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Initializing PortixOS Server..." 2>/dev/null || true
 fi
 
 # Generate ephemeral local loopback kiosk token (read-only for portix-ui user; NEVER exposed to LAN!)

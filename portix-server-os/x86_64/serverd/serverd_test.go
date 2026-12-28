@@ -189,4 +189,19 @@ func TestEmptyNonDemoOverviewHasNoNullSlices(t *testing.T) {
 			t.Fatalf("expected %q to be JSON array, got %T (%v)", k, ov[k], ov[k])
 		}
 	}
+	if ov["tunnels"] == nil || ov["health"] == nil {
+		t.Fatalf("expected tunnels and health in /api/overview, got nil")
+	}
+}
+
+func TestHealthAndTunnelOverview(t *testing.T) {
+	svcs := netos.DemoServices()
+	h := netos.ComputeHealthSummary(svcs)
+	if h.Healthy != h.Total || h.Total < 10 {
+		t.Fatalf("unexpected demo health summary: %+v", h)
+	}
+	tuns := netos.GetTunnelOverview(true)
+	if len(tuns.Tunnels) != 2 || !tuns.Tunnels[0].Ready {
+		t.Fatalf("unexpected demo tunnels: %+v", tuns)
+	}
 }

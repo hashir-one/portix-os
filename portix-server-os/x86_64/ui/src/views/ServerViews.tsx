@@ -1,8 +1,185 @@
 import { useEffect, useState } from 'react';
-import { RefreshCw, Power, RotateCcw } from 'lucide-react';
+import { RefreshCw, Power, RotateCcw, Cloud, KeyRound, ArrowRight, Terminal } from 'lucide-react';
 import { api } from '../api';
 import { Modal } from '../components/Modal';
-import type { ContainerItem, DBItem, DiskInfo, HostMetrics, ServiceStatus, SiteItem } from '../types';
+import type { ContainerItem, DBItem, DiskInfo, HealthSummary, HostMetrics, ServiceStatus, SiteItem, TunnelInfo, TunnelOverview } from '../types';
+
+export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; health?: HealthSummary; onRefresh: () => void }) {
+  const [ov, setOv] = useState<TunnelOverview | null>(null);
+  const [tokenModal, setTokenModal] = useState<TunnelInfo | null>(null);
+  const [tokenVal, setTokenVal] = useState('');
+  const [domainVal, setDomainVal] = useState('');
+  const [logUnit, setLogUnit] = useState<string | null>(null);
+  const [logs, setLogs] = useState<string[]>([]);
+  const [msg, setMsg] = useState('');
+
+  const load = async () => setOv(await api.get<TunnelOverview>('/api/tunnels'));
+  useEffect(() => { void load(); }, []);
+
+  const openLogs = async (unit: string) => {
+    setLogUnit(unit);
+    const r = await api.get<{ lines: string[] }>(`/api/diag/logs?unit=${encodeURIComponent(unit)}`);
+    setLogs(r.lines || []);
+  };
+
+  const act = async (id: string, action: string) => {
+    setMsg('');
+    try {
+      await api.post(`/api/tunnels/${id}/${action}`);
+      await load();
+      onRefresh();
+    } catch (e) {
+      setMsg(String(e));
+    }
+  };
+
+  const saveToken = async () => {
+    if (!tokenModal || !tokenVal.trim()) return;
+    setMsg('');
+    try {
+      await api.put(`/api/tunnels/${tokenModal.id}/token`, { token: tokenVal, domain: domainVal });
+      setTokenModal(null);
+      setTokenVal('');
+      setMsg(`Saved & started ${tokenModal.name}.`);
+      await load();
+      onRefresh();
+    } catch (e) {
+      setMsg(String(e));
+    }
+  };
+
+  const list = ov?.tunnels || [];
+  const connected = list.filter((t) => t.ready).length;
+
+  return (
+    <div className="space-y-4">
+      {/* PortixOS Server Identity & Health Card (mobile OS UI parity) */}
+      <div className="card-flat p-4">
+        <div className="flex flex-wrap items-start justify-between gap-3 border-b border-linesub pb-3">
+          <div className="flex items-center gap-3">
+            <div className="flex size-9 items-center justify-center rounded-[4px] bg-cobalt font-mono text-sm font-bold text-white">P</div>
+            <div>
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm font-semibold text-ink">PortixOS Server</h2>
+                <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-cobalt">v{host.version}</span>
+                {health && (
+                  <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${health.healthy === health.total ? 'border-ok/40 bg-ok/10 text-ok' : 'border-warn/40 bg-warn/10 text-warn'}`}>
+                    {health.label}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-muted">
+                {host.base_os} · Kernel {host.kernel} · Built by Muhammed Hashir M (<a href="https://hashir.one" target="_blank" rel="noreferrer" className="text-cobalt hover:underline">hashir.one</a>)
+              </p>
+            </div>
+          </div>
+          <button type="button" onClick={load} className="btn-ghost flex h-8 items-center gap-1.5 px-2.5 text-xs">
+            <RefreshCw className="size-3.5" /> Refresh
+          </button>
+        </div>
+
+        <div className="mt-3 grid grid-cols-2 gap-3 font-mono text-xs tabular-nums sm:grid-cols-4 xl:grid-cols-6">
+          <div><div className="text-[10px] text-dim">CPU</div><div className="text-ink">{host.cpu_cores}c · {host.cpu_pct.toFixed(0)}%</div></div>
+          <div><div className="text-[10px] text-dim">CLOCK</div><div className="text-ink">{host.cpu_mhz > 0 ? `${host.cpu_mhz} MHz` : '—'}</div></div>
+          <div><div className="text-[10px] text-dim">TEMP</div><div className="text-ink">{host.temp_c > 0 ? `${host.temp_c}°C` : '—'}</div></div>
+          <div><div className="text-[10px] text-dim">RAM / ZRAM</div><div className="text-ink">{(host.mem_used_mb / 1024).toFixed(1)}/{(host.mem_total_mb / 1024).toFixed(1)}G · {(host.zram_mb / 1024).toFixed(1)}G</div></div>
+          <div><div className="text-[10px] text-dim">STORAGE</div><div className="text-ink">{host.disk_total_gb > 0 ? `${host.disk_used_gb.toFixed(1)}/${host.disk_total_gb.toFixed(1)}G` : '—'}</div></div>
+          <div><div className="text-[10px] text-dim">CLOUDFLARED</div><div className="text-ink">{ov?.installed ? (ov.version || 'Installed') : 'Missing'}</div></div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-line bg-canvas px-3 py-2 font-mono text-xs">
+          <div className="flex flex-wrap items-center gap-2 text-muted">
+            <span className="text-ink">WAN</span>
+            <ArrowRight className="size-3 text-dim" />
+            <span className={`inline-flex items-center gap-1.5 ${connected > 0 ? 'text-ok' : 'text-warn'}`}>
+              <Cloud className="size-3.5" /> Cloudflare Edge ({connected}/{list.length || 2} Ready)
+            </span>
+            <ArrowRight className="size-3 text-dim" />
+            <span className="text-ink">{host.hostname} ({host.primary_ip})</span>
+          </div>
+          <span className="text-[11px] text-dim">Console: http://{host.hostname}.local:8443</span>
+        </div>
+      </div>
+
+      {msg && <div className="rounded border border-cobalt/40 bg-cobalt/10 px-3 py-2 font-mono text-xs text-cobalt">{msg}</div>}
+
+      {/* Panel & Apps Tunnel Cards */}
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+        {list.map((t) => {
+          const badge = t.ready
+            ? 'border-ok/40 bg-ok/10 text-ok'
+            : t.active
+            ? 'border-warn/40 bg-warn/10 text-warn'
+            : 'border-line text-dim';
+          return (
+            <div key={t.id} className="card-flat space-y-3 p-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className={`size-2 rounded-full ${t.ready ? 'bg-ok' : t.active ? 'bg-warn' : 'bg-dim'}`} />
+                    <h3 className="text-sm font-semibold text-ink">{t.name}</h3>
+                    <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] uppercase ${badge}`}>{t.status}</span>
+                  </div>
+                  <div className="mt-1 font-mono text-[11px] text-muted">
+                    {t.domain || 'No hostname label set'} · {t.unit} · metrics :{t.metrics_port}
+                  </div>
+                </div>
+                <span className="font-mono text-xs text-dim tabular-nums">
+                  {t.ready ? `${t.ready_connections} conns · ${t.protocol}` : '0 conns'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => { setTokenModal(t); setDomainVal(t.domain || ''); setTokenVal(''); }}
+                  className="btn-cobalt flex h-8 items-center gap-1.5 px-3 text-xs"
+                >
+                  <KeyRound className="size-3.5" /> {t.configured ? 'Update Token' : 'Configure Token'}
+                </button>
+                <button type="button" onClick={() => act(t.id, t.active ? 'restart' : 'start')} className="btn-ghost h-8 px-3 text-xs">
+                  {t.active ? 'Restart' : 'Start'}
+                </button>
+                {t.active && (
+                  <button type="button" onClick={() => act(t.id, 'stop')} className="h-8 rounded-[4px] border border-bad/40 px-3 text-xs text-bad hover:bg-bad/10">
+                    Stop
+                  </button>
+                )}
+                <button type="button" onClick={() => openLogs(t.unit)} className="btn-ghost flex h-8 items-center gap-1.5 px-3 text-xs">
+                  <Terminal className="size-3.5" /> Logs
+                </button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <Modal open={tokenModal !== null} title={`Configure ${tokenModal?.name || 'Tunnel'}`} onClose={() => setTokenModal(null)}>
+        <div className="space-y-3 text-xs">
+          <p className="text-muted">Paste your Cloudflare Zero Trust tunnel token. It is stored in a root-only <span className="font-mono">0600</span> env file — never exposed in process args or API responses.</p>
+          <label className="block text-muted">
+            Public Hostname (display label)
+            <input value={domainVal} onChange={(e) => setDomainVal(e.target.value)} placeholder="e.g. portix.hashir.one" className="field-input mt-1 h-8 w-full px-2.5 font-mono" />
+          </label>
+          <label className="block text-muted">
+            Cloudflare Tunnel Token
+            <input type="password" value={tokenVal} onChange={(e) => setTokenVal(e.target.value)} placeholder="eyJhIjoi..." className="field-input mt-1 h-8 w-full px-2.5 font-mono" />
+          </label>
+        </div>
+        <div className="mt-4 flex justify-end gap-2">
+          <button type="button" onClick={() => setTokenModal(null)} className="btn-ghost h-8 px-3 text-xs">Cancel</button>
+          <button type="button" onClick={saveToken} className="btn-cobalt h-8 px-4 text-xs">Save & Start Tunnel</button>
+        </div>
+      </Modal>
+
+      <Modal open={logUnit !== null} title={`Tunnel Logs — ${logUnit || ''}`} onClose={() => setLogUnit(null)}>
+        <pre className="max-h-[320px] overflow-auto rounded border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed text-muted">
+          {logs.length ? logs.join('\n') : 'No log entries yet.'}
+        </pre>
+      </Modal>
+    </div>
+  );
+}
 
 export function ServicesView() {
   const [list, setList] = useState<ServiceStatus[]>([]);

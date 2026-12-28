@@ -94,6 +94,9 @@ openssh-server
 openssh-client
 
 # Minimal Xorg kiosk desktop (zero GNOME/KDE/Snap bloat; guaranteed cursor & fullscreen on VMware/A505/UEFI)
+plymouth
+plymouth-themes
+plymouth-label
 greetd
 xserver-xorg-core
 xserver-xorg-input-libinput

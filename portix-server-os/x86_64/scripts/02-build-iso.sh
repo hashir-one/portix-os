@@ -29,17 +29,17 @@ set default=0
 search --no-floppy --set=root --label PORTIX_SRV
 
 menuentry "Install PortixOS Server ${VERSION} (Graphical Installer)" {
-    linux /live/vmlinuz boot=live components quiet loglevel=3 vt.global_cursor_default=0 portix_installer=1
+    linux /live/vmlinuz boot=live components quiet splash loglevel=0 rd.udev.log_level=0 vt.global_cursor_default=0 plymouth.ignore-serial-consoles portix_installer=1
     initrd /live/initrd.img
 }
 
 menuentry "Try PortixOS Server ${VERSION} Live (All-in-One RAM Mode)" {
-    linux /live/vmlinuz boot=live components quiet loglevel=3 vt.global_cursor_default=0 portix_try=1
+    linux /live/vmlinuz boot=live components quiet splash loglevel=0 rd.udev.log_level=0 vt.global_cursor_default=0 plymouth.ignore-serial-consoles portix_try=1
     initrd /live/initrd.img
 }
 
-menuentry "PortixOS Server ${VERSION} (Safe VGA / Software Wayland)" {
-    linux /live/vmlinuz boot=live components nomodeset portix_pixman=1 loglevel=3 portix_installer=1
+menuentry "PortixOS Server ${VERSION} (Verbose / Safe VGA)" {
+    linux /live/vmlinuz boot=live components nomodeset loglevel=4 portix_installer=1
     initrd /live/initrd.img
 }
 EOF

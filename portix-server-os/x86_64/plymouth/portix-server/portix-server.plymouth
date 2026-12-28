@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=PortixOS Server
+Description=Swiss Precision Graphite boot splash for PortixOS Server by Hashir (hashir.one)
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/portix-server
+ScriptFile=/usr/share/plymouth/themes/portix-server/portix-server.script

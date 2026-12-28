@@ -96,13 +96,13 @@ set default=0
 
 menuentry "PortixOS Server ${VERSION} (Portable USB)" {
     search --no-floppy --fs-uuid --set=root ${UUID_P1}
-    linux /vmlinuz root=UUID=${UUID_P2} rootfstype=ext4 rootwait rw quiet loglevel=3 vt.global_cursor_default=0
+    linux /vmlinuz root=UUID=${UUID_P2} rootfstype=ext4 rootwait rw quiet splash loglevel=0 rd.udev.log_level=0 vt.global_cursor_default=0 plymouth.ignore-serial-consoles
     initrd /initrd.img
 }
 
-menuentry "PortixOS Server ${VERSION} (Safe VGA / Software Wayland)" {
+menuentry "PortixOS Server ${VERSION} (Verbose / Safe VGA)" {
     search --no-floppy --fs-uuid --set=root ${UUID_P1}
-    linux /vmlinuz root=UUID=${UUID_P2} rootfstype=ext4 rootwait rw nomodeset portix_pixman=1
+    linux /vmlinuz root=UUID=${UUID_P2} rootfstype=ext4 rootwait rw nomodeset loglevel=4
     initrd /initrd.img
 }
 

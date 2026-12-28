@@ -234,6 +234,32 @@ export interface DiskInfo {
   is_boot: boolean;
 }
 
+export interface TunnelInfo {
+  id: string;
+  name: string;
+  unit: string;
+  domain: string;
+  configured: boolean;
+  active: boolean;
+  ready: boolean;
+  ready_connections: number;
+  metrics_port: number;
+  protocol: string;
+  status: 'connected' | 'connecting' | 'stopped' | 'unconfigured';
+}
+
+export interface TunnelOverview {
+  installed: boolean;
+  version: string;
+  tunnels: TunnelInfo[];
+}
+
+export interface HealthSummary {
+  healthy: number;
+  total: number;
+  label: string;
+}
+
 export interface OverviewPayload {
   config: Config;
   host: HostMetrics;
@@ -243,6 +269,8 @@ export interface OverviewPayload {
   clients: Device[];
   client_counts: { total: number; online: number; throttled: number; blocked: number };
   audit: AuditEntry[];
+  tunnels?: TunnelOverview;
+  health?: HealthSummary;
   pending: boolean;
   revision: number;
   revert_active: boolean;
