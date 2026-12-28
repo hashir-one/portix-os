@@ -2,15 +2,23 @@
 out/
 backups/
 device-backup/
+**/out/
+**/backups/
+**/device-backup/
 *.img
+*.img.gz
+*.img.xz
+*.iso
 *.tar.gz
 *.cpio.gz
 *.dtb
 *.bak
 *.log
 *.exe
-portixos-ui/portixos-ui
-portixos-ui/*.bin
+**/portixos-ui/portixos-ui
+**/portixos-ui/*.bin
+portix-studio/build/bin/
+portix-studio/internal/usb/embedded/*.exe
 
 # Credentials & runtime configs
 wpa_supplicant*
