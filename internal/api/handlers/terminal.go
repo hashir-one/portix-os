@@ -5,8 +5,12 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 
+	"github.com/Muhammedhashirm009/portix/internal/config"
+	"github.com/Muhammedhashirm009/portix/internal/sites"
 	"github.com/Muhammedhashirm009/portix/internal/terminal"
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -45,7 +49,7 @@ type resizeMsg struct {
 	Cols uint16 `json:"cols"`
 }
 
-// HandleWebSocket upgrades the connection and bridges it to a bash PTY
+// HandleWebSocket upgrades the connection and bridges it to a PTY (optionally scoped to a website & PHP version)
 func (h *TerminalHandler) HandleWebSocket(c *gin.Context) {
 	conn, err := wsUpgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
@@ -54,15 +58,47 @@ func (h *TerminalHandler) HandleWebSocket(c *gin.Context) {
 	}
 	defer conn.Close()
 
-	sess, err := terminal.SpawnShell()
+	var opts terminal.ShellOptions
+	siteIDStr := strings.TrimSpace(c.Query("site_id"))
+	if siteIDStr != "" {
+		siteID, parseErr := strconv.Atoi(siteIDStr)
+		if parseErr != nil || siteID <= 0 {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mInvalid site_id parameter.\x1b[0m\r\n"))
+			return
+		}
+		site, lookupErr := sites.NewManager(nil).GetSite(siteID)
+		if lookupErr != nil || site == nil {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mWebsite not found.\x1b[0m\r\n"))
+			return
+		}
+		if info, statErr := os.Stat(site.DocumentRoot); statErr != nil || !info.IsDir() {
+			_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mSite document root not found: "+site.DocumentRoot+"\x1b[0m\r\n"))
+			return
+		}
+		opts.WorkDir = site.DocumentRoot
+		opts.SiteName = site.Name
+		opts.Domain = site.Domain
+		if site.PHPVersion != "static" && site.PHPVersion != "proxy" && site.PHPVersion != "redirect" {
+			opts.PHPVersion = site.PHPVersion
+		}
+		if config.Get().Mode != config.ModeAndroid {
+			asUser := strings.ToLower(strings.TrimSpace(c.DefaultQuery("as", "www-data")))
+			if asUser != "root" {
+				asUser = "www-data"
+			}
+			opts.RunAsUser = asUser
+		}
+	}
+
+	sess, err := terminal.SpawnShellWithOptions(opts)
 	if err != nil {
 		log.Printf("[terminal] Failed to spawn shell: %v", err)
-		conn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mFailed to start shell: "+err.Error()+"\x1b[0m\r\n"))
+		_ = conn.WriteMessage(websocket.TextMessage, []byte("\r\n\x1b[31mFailed to start shell: "+err.Error()+"\x1b[0m\r\n"))
 		return
 	}
 	defer sess.Close()
 
-	log.Printf("[terminal] New terminal session started (PID: %d)", sess.Cmd.Process.Pid)
+	log.Printf("[terminal] Session started (PID: %d, site=%q, php=%q, user=%q)", sess.Cmd.Process.Pid, opts.Domain, opts.PHPVersion, opts.RunAsUser)
 
 	done := make(chan struct{})
 
@@ -120,5 +156,5 @@ func (h *TerminalHandler) HandleWebSocket(c *gin.Context) {
 	}
 
 	<-done
-	log.Printf("[terminal] Terminal session ended (PID: %d)", sess.Cmd.Process.Pid)
+	log.Printf("[terminal] Session ended (PID: %d)", sess.Cmd.Process.Pid)
 }

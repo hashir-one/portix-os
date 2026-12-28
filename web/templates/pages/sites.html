@@ -416,6 +416,7 @@
                 <td>
                     <div style="display:flex; gap:4px; flex-wrap:wrap;">
                         <a class="btn btn-ghost btn-sm" href="/files?path=${docEnc}"><i data-lucide="folder-open" style="width:14px;height:14px;" aria-hidden="true"></i> Files</a>
+                        <a class="btn btn-ghost btn-sm" href="/terminal?site_id=${escHtml(s.id)}"><i data-lucide="terminal" style="width:14px;height:14px;" aria-hidden="true"></i> Terminal</a>
                         {{if not .IsAndroid}}
                         <button type="button" class="btn btn-ghost btn-sm site-cfg-btn" data-id="${escHtml(s.id)}"><i data-lucide="sliders-horizontal" style="width:14px;height:14px;" aria-hidden="true"></i> Config</button>
                         <a class="btn btn-ghost btn-sm" href="/logs?source=${logSrc}"><i data-lucide="scroll-text" style="width:14px;height:14px;" aria-hidden="true"></i> Logs</a>
@@ -448,6 +449,7 @@
                         </div>
                         <div class="m-card-actions">
                             <a class="btn btn-ghost btn-sm" href="/files?path=${docEnc}">Files</a>
+                            <a class="btn btn-ghost btn-sm" href="/terminal?site_id=${escHtml(s.id)}">Term</a>
                             {{if not .IsAndroid}}
                             <button type="button" class="btn btn-ghost btn-sm site-cfg-btn" data-id="${escHtml(s.id)}">Config</button>
                             <a class="btn btn-ghost btn-sm" href="/logs?source=${logSrc}">Logs</a>

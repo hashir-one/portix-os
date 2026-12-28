@@ -90,6 +90,26 @@
             padding: 8px;
         }
 
+        .site-term-bar {
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+            padding: 9px 14px;
+            background: var(--glass-subcard);
+            border-bottom: 1px solid var(--border-color);
+            font-size: 0.78rem;
+        }
+        .site-term-bar.active { display: flex; }
+        .artisan-rail {
+            display: none;
+            gap: 6px;
+            padding: 8px 12px;
+            background: var(--glass-card);
+            border-top: 1px solid var(--border-color);
+        }
+        .artisan-rail.active { display: flex; }
         .term-quick-keys {
             display: none;
             gap: 6px;
@@ -135,15 +155,19 @@
         <main class="main-content">
             <div class="page-header">
                 <div>
-                    <h1>Terminal</h1>
-                    <p>Browser-based PTY shell session</p>
+                    <h1 id="termPageHeading">Terminal</h1>
+                    <p id="termPageSub">Browser-based PTY shell session</p>
                 </div>
-                <div style="display:flex;gap:0.5rem">
-                    <button class="btn btn-ghost" onclick="clearTerminal()" title="Clear terminal">
-                        <i data-lucide="eraser" style="width:15px;height:15px"></i> Clear
+                <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+                    <button type="button" class="btn btn-ghost btn-sm" id="toggleUserBtn" style="display:none;" onclick="toggleTermUser()"></button>
+                    <a href="/terminal" class="btn btn-ghost btn-sm" id="hostShellLink" style="display:none;">
+                        <i data-lucide="terminal" style="width:14px;height:14px;"></i> Host Shell
+                    </a>
+                    <button class="btn btn-ghost btn-sm" onclick="clearTerminal()" title="Clear terminal">
+                        <i data-lucide="eraser" style="width:14px;height:14px"></i> Clear
                     </button>
-                    <button class="btn btn-primary" id="reconnectBtn" onclick="connect()" style="display:none">
-                        <i data-lucide="refresh-cw" style="width:15px;height:15px"></i> Reconnect
+                    <button class="btn btn-primary btn-sm" id="reconnectBtn" onclick="connect()" style="display:none">
+                        <i data-lucide="refresh-cw" style="width:14px;height:14px"></i> Reconnect
                     </button>
                 </div>
             </div>
@@ -161,7 +185,24 @@
                             Connecting...
                         </span>
                     </div>
+                    <div class="site-term-bar" id="siteTermBar">
+                        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;">
+                            <span class="badge badge-info" id="stPhpBadge">PHP</span>
+                            <span class="badge" id="stUserBadge">www-data</span>
+                            <span class="mono" id="stCwd" style="color:var(--text-muted);word-break:break-all;"></span>
+                        </div>
+                        <a href="/sites" style="font-size:0.75rem;white-space:nowrap;">← Back to Sites</a>
+                    </div>
                     <div id="termContainer"></div>
+                    <div class="artisan-rail chip-rail" id="artisanRail" aria-label="Laravel and PHP quick commands">
+                        <button type="button" class="term-key" onclick="runTermCmd('php -v')">php -v</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('composer -V')">composer -V</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('php artisan optimize:clear')">optimize:clear</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('php artisan migrate')">migrate</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('php artisan storage:link')">storage:link</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('composer install')">composer install</button>
+                        <button type="button" class="term-key" onclick="runTermCmd('tail -n 60 storage/logs/laravel.log')">tail laravel.log</button>
+                    </div>
                     <div class="term-quick-keys chip-rail" aria-label="Terminal touch keys">
                         <button type="button" class="term-key" onclick="sendTermKey('\x03')">Ctrl+C</button>
                         <button type="button" class="term-key" onclick="sendTermKey('\x04')">Ctrl+D</button>
@@ -174,9 +215,9 @@
                         <button type="button" class="term-key" onclick="sendTermKey('clear\r')">clear</button>
                     </div>
                 </div>
-                <div class="terminal-hint">
+                <div class="terminal-hint" id="termHint">
                     <i data-lucide="info" style="width:13px;height:13px"></i>
-                    Running as the server user. All commands execute directly on the host machine.
+                    <span>Running as the server user. All commands execute directly on the host machine.</span>
                 </div>
             </div>
         </main>
@@ -189,9 +230,74 @@
         let term, fitAddon, ws;
         let connected = false;
 
+        const qs = new URLSearchParams(window.location.search);
+        const siteId = qs.get('site_id') || '';
+        const isAndroidMode = {{if .IsAndroid}}true{{else}}false{{end}};
+        let termAsUser = (qs.get('as') === 'root') ? 'root' : 'www-data';
+        let activeSite = null;
+
         function sendTermKey(seq) {
             if (ws && ws.readyState === WebSocket.OPEN) { ws.send(seq); }
             if (term) term.focus();
+        }
+
+        function runTermCmd(cmd) {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                showToast('Terminal not connected yet', 'warning');
+                return;
+            }
+            ws.send(cmd + '\r');
+            if (term) term.focus();
+        }
+
+        function toggleTermUser() {
+            termAsUser = termAsUser === 'root' ? 'www-data' : 'root';
+            const u = new URL(window.location.href);
+            u.searchParams.set('as', termAsUser);
+            window.history.replaceState({}, '', u.toString());
+            updateSiteContextUI();
+            if (term) term.clear();
+            connect();
+        }
+
+        function updateSiteContextUI() {
+            if (!activeSite) return;
+            const isPHP = activeSite.php_version && !['static','proxy','redirect'].includes(activeSite.php_version);
+            document.getElementById('termTitle').textContent = activeSite.domain + (isPHP ? ` — PHP ${activeSite.php_version}` : '');
+            document.getElementById('termPageHeading').textContent = activeSite.domain;
+            document.getElementById('termPageSub').textContent = isPHP
+                ? `Site shell with php & composer pinned to PHP ${activeSite.php_version}`
+                : `Site shell inside ${activeSite.document_root}`;
+            const topTitle = document.getElementById('mobileTopbarTitle');
+            if (topTitle) topTitle.textContent = activeSite.domain;
+            document.getElementById('siteTermBar').classList.add('active');
+            document.getElementById('stPhpBadge').textContent = isPHP ? `PHP ${activeSite.php_version}` : activeSite.php_version;
+            document.getElementById('stUserBadge').textContent = isAndroidMode ? 'app' : termAsUser;
+            document.getElementById('stCwd').textContent = activeSite.document_root || '';
+            document.getElementById('hostShellLink').style.display = 'inline-flex';
+            if (!isAndroidMode) {
+                const tb = document.getElementById('toggleUserBtn');
+                tb.style.display = 'inline-flex';
+                tb.textContent = termAsUser === 'root' ? 'Switch to www-data' : 'Switch to root';
+            }
+            if (isPHP) {
+                document.getElementById('artisanRail').classList.add('active');
+            }
+            document.getElementById('termHint').querySelector('span').textContent =
+                `Running as ${isAndroidMode ? 'app' : termAsUser} inside ${activeSite.document_root}` +
+                (isPHP ? ` • php & composer pinned to PHP ${activeSite.php_version} (global /usr/bin/php unchanged)` : '');
+        }
+
+        async function loadSiteContext() {
+            if (!siteId) return;
+            const res = await API.get('/sites/' + encodeURIComponent(siteId));
+            if (res && res.success && res.data) {
+                activeSite = res.data;
+                updateSiteContextUI();
+                setTimeout(() => { try { fitAddon.fit(); } catch (e) {} }, 50);
+            } else {
+                showToast('Site not found — falling back', 'error');
+            }
         }
 
         function accentCursorColor() {
@@ -278,7 +384,12 @@
 
             const token = localStorage.getItem('token');
             const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-            const wsUrl = `${proto}://${location.host}/ws/terminal?token=${encodeURIComponent(token || '')}`;
+            const params = new URLSearchParams({ token: token || '' });
+            if (siteId) {
+                params.set('site_id', siteId);
+                if (!isAndroidMode) params.set('as', termAsUser);
+            }
+            const wsUrl = `${proto}://${location.host}/ws/terminal?${params.toString()}`;
 
             if (ws) { try { ws.close(); } catch (e) { } }
 
@@ -325,7 +436,7 @@
 
         lucide.createIcons();
         initTerminal();
-        connect();
+        loadSiteContext().finally(() => connect());
     </script>
 </body>
 
