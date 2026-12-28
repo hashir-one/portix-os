@@ -451,6 +451,9 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 setup_usb_net() {
   if [ -d /sys/class/android_usb/android0 ]; then
     echo 0 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+    [ -w /sys/class/android_usb/android0/f_rndis/ethaddr ] && echo 02:50:4f:52:54:02 > /sys/class/android_usb/android0/f_rndis/ethaddr 2>/dev/null || true
+    [ -w /sys/class/android_usb/android0/f_rndis/wceis ] && echo 1 > /sys/class/android_usb/android0/f_rndis/wceis 2>/dev/null || true
+    [ -w /sys/class/android_usb/android0/f_rndis/vendorID ] && echo 04e8 > /sys/class/android_usb/android0/f_rndis/vendorID 2>/dev/null || true
     echo 04e8 > /sys/class/android_usb/android0/idVendor 2>/dev/null || true
     echo 6863 > /sys/class/android_usb/android0/idProduct 2>/dev/null || true
     echo rndis > /sys/class/android_usb/android0/functions 2>/dev/null || true
@@ -458,16 +461,18 @@ setup_usb_net() {
     sleep 1
   fi
   if ip link show usb0 >/dev/null 2>&1; then
+    ip link set dev usb0 address 02:50:4f:52:54:01 2>/dev/null || true
     ip addr add 172.16.42.1/24 dev usb0 2>/dev/null || true
     ip link set usb0 up 2>/dev/null || true
     cat > /etc/udhcpd.conf <<'DCFG'
 start 172.16.42.2
-end 172.16.42.20
+end 172.16.42.250
+max_leases 249
 interface usb0
 opt subnet 255.255.255.0
-opt lease 86400
+opt lease 3600
 DCFG
-    udhcpd /etc/udhcpd.conf 2>/dev/null || true
+    udhcpd -a 0 /etc/udhcpd.conf 2>/dev/null || true
   fi
 }
 

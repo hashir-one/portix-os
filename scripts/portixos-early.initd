@@ -71,6 +71,12 @@ start() {
     stage 60 "Bringing up USB-Ethernet gadget (rndis0)..."
     if [ -d /sys/class/android_usb/android0 ]; then
         echo 0 > /sys/class/android_usb/android0/enable 2>/dev/null || true
+        # Set valid non-zero f_rndis MAC + WCEIS so Windows gets a real MAC instead of 00-00-00-00-00-00
+        # (all-zero client MAC makes BusyBox udhcpd reject DHCPDISCOVER with 'OFFER abandoned').
+        [ -w /sys/class/android_usb/android0/f_rndis/ethaddr ] && echo 02:50:4f:52:54:02 > /sys/class/android_usb/android0/f_rndis/ethaddr 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/wceis ] && echo 1 > /sys/class/android_usb/android0/f_rndis/wceis 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/vendorID ] && echo 04e8 > /sys/class/android_usb/android0/f_rndis/vendorID 2>/dev/null || true
+        [ -w /sys/class/android_usb/android0/f_rndis/manufacturer ] && echo Samsung > /sys/class/android_usb/android0/f_rndis/manufacturer 2>/dev/null || true
         echo 04e8 > /sys/class/android_usb/android0/idVendor 2>/dev/null || true
         echo 6863 > /sys/class/android_usb/android0/idProduct 2>/dev/null || true
         echo rndis > /sys/class/android_usb/android0/functions 2>/dev/null || true
@@ -85,20 +91,26 @@ start() {
     done
     if [ -n "$USBIF" ]; then
         ip addr flush dev "$USBIF" 2>/dev/null || true
+        ip link set dev "$USBIF" address 02:50:4f:52:54:01 2>/dev/null || true
         ip addr add 172.16.42.1/24 dev "$USBIF" 2>/dev/null || true
         ip link set "$USBIF" up 2>/dev/null || true
         if command -v udhcpd >/dev/null 2>&1; then
+            rm -f /run/udhcpd.leases
             touch /run/udhcpd.leases
             cat > /etc/udhcpd-usb.conf <<DCFG
 start 172.16.42.2
-end 172.16.42.20
+end 172.16.42.250
+max_leases 249
 interface $USBIF
 lease_file /run/udhcpd.leases
-opt dns 1.1.1.1 8.8.8.8
+auto_time 60
+decline_time 60
+conflict_time 60
+offer_time 60
 opt subnet 255.255.255.0
-opt lease 86400
+opt lease 3600
 DCFG
-            pgrep -f udhcpd-usb.conf >/dev/null 2>&1 || udhcpd -S /etc/udhcpd-usb.conf 2>/dev/null || true
+            pgrep -f udhcpd-usb.conf >/dev/null 2>&1 || udhcpd -S -a 0 /etc/udhcpd-usb.conf 2>/dev/null || true
         fi
     fi
 
