@@ -117,7 +117,7 @@ func ListContainers(demo bool) []ContainerItem {
 	if err != nil {
 		return nil
 	}
-	var res []ContainerItem
+	res := []ContainerItem{}
 	for _, ln := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if ln == "" {
 			continue
@@ -167,7 +167,7 @@ func ListSites(demo bool) []SiteItem {
 	if err != nil {
 		return nil
 	}
-	var out []SiteItem
+	out := []SiteItem{}
 	for _, e := range ents {
 		name := e.Name()
 		if name == "default" {
@@ -228,7 +228,7 @@ func ListDisks(demo bool) []DiskInfo {
 	if json.Unmarshal(out, &parsed) != nil {
 		return nil
 	}
-	var res []DiskInfo
+	res := []DiskInfo{}
 	for _, d := range parsed.BlockDevices {
 		if strings.HasPrefix(d.Name, "loop") || strings.HasPrefix(d.Name, "zram") || strings.HasPrefix(d.Name, "sr") {
 			continue

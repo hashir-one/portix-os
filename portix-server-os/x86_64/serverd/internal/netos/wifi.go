@@ -136,7 +136,7 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 	if demo {
 		return DemoWifiOverview(failoverOn)
 	}
-	ov := WifiOverview{InetFailover: failoverOn}
+	ov := WifiOverview{InetFailover: failoverOn, Saved: []WifiProfile{}, Nearby: []WifiScanNet{}}
 	if out, err := exec.Command("rfkill", "list", "wifi").Output(); err == nil {
 		s := string(out)
 		ov.SoftBlocked = strings.Contains(s, "Soft blocked: yes")
@@ -156,6 +156,9 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 	}
 	if out, err := exec.Command("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,ACTIVE", "connection", "show").Output(); err == nil {
 		ov.Saved = ParseNMCliSaved(string(out))
+		if ov.Saved == nil {
+			ov.Saved = []WifiProfile{}
+		}
 	}
 	savedMap := map[string]bool{}
 	for _, s := range ov.Saved {
@@ -163,6 +166,9 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 	}
 	if out, err := exec.Command("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "no").Output(); err == nil {
 		ov.Nearby = ParseNMCliScan(string(out), savedMap)
+		if ov.Nearby == nil {
+			ov.Nearby = []WifiScanNet{}
+		}
 	}
 	sigMap := map[string]int{}
 	for _, n := range ov.Nearby {

@@ -4,6 +4,7 @@ import { api, fmtBytes } from '../api';
 import type { Config, Device, DNSRule, IFaceStat } from '../types';
 
 export function InterfacesView({ interfaces }: { interfaces: IFaceStat[] }) {
+  const list = interfaces || [];
   return (
     <div className="card-flat overflow-x-auto">
       <table className="w-full text-left text-xs">
@@ -19,7 +20,7 @@ export function InterfacesView({ interfaces }: { interfaces: IFaceStat[] }) {
           </tr>
         </thead>
         <tbody className="divide-y divide-linesub font-mono">
-          {interfaces.map((i) => (
+          {list.map((i) => (
             <tr key={i.name}>
               <td className="py-3 pl-4 pr-3 text-ink font-semibold flex items-center gap-2">
                 <span className={`size-2 rounded-full ${i.up ? 'bg-ok' : 'bg-dim'}`} />
@@ -44,7 +45,8 @@ export function InterfacesView({ interfaces }: { interfaces: IFaceStat[] }) {
   );
 }
 
-export function TopologyView({ config, clients, hostname }: { config: Config; clients: Device[]; hostname: string }) {
+export function TopologyView({ config, clients: rawClients, hostname }: { config: Config; clients: Device[]; hostname: string }) {
+  const clients = rawClients || [];
   return (
     <div className="card-flat p-6">
       <div className="mb-4 flex items-center justify-between">
@@ -93,7 +95,8 @@ export function TopologyView({ config, clients, hostname }: { config: Config; cl
   );
 }
 
-export function QoSView({ config, devices, onSave }: { config: Config; devices: Device[]; onSave: (c: Config) => void }) {
+export function QoSView({ config, devices: rawDevices, onSave }: { config: Config; devices: Device[]; onSave: (c: Config) => void }) {
+  const devices = rawDevices || [];
   const [dl, setDl] = useState(config.global_dl_mbps);
   const [ul, setUl] = useState(config.global_ul_mbps);
   return (

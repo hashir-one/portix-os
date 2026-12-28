@@ -4,7 +4,7 @@ import { api } from '../api';
 import type { Config, Device } from '../types';
 
 export function ClientsView({
-  devices,
+  devices: rawDevices,
   config,
   onRefresh,
   onConfigToggle,
@@ -14,6 +14,7 @@ export function ClientsView({
   onRefresh: () => void;
   onConfigToggle: (patch: Partial<Config>) => void;
 }) {
+  const devices = rawDevices || [];
   const [query, setQuery] = useState('');
   const [vlanFilter, setVlanFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -149,6 +150,13 @@ export function ClientsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-linesub">
+              {filtered.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center font-mono text-xs text-dim">
+                    No clients yet — click &ldquo;+ Lease&rdquo; to add a static reservation or enable a Gateway mode.
+                  </td>
+                </tr>
+              )}
               {filtered.map((d) => {
                 const isSel = selected?.mac === d.mac;
                 const dot = d.quota_state === 'blocked' ? 'bg-bad' : d.quota_state === 'throttled' || d.quota_state === 'warn' ? 'bg-warn' : d.online ? 'bg-ok' : 'bg-dim';

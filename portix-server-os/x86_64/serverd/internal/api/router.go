@@ -239,6 +239,9 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	cfg, _ := s.st.GetConfig()
 	host := s.mon.SampleHost(cfg.WANIFace)
 	devs, _ := s.st.ListDevices()
+	if devs == nil {
+		devs = []store.Device{}
+	}
 	online, throttled, blocked := 0, 0, 0
 	var dailySum float64
 	for i := range devs {
@@ -272,6 +275,17 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	pending, _ := s.st.HasPending()
 	revActive, revRem := s.guard.Status()
 	audit, _ := s.st.ListAudit(10)
+	if audit == nil {
+		audit = []store.AuditEntry{}
+	}
+	series := s.mon.Series(60)
+	if series == nil {
+		series = []netos.SeriesPoint{}
+	}
+	ifaces := s.mon.ListInterfaces(cfg.WANIFace, cfg.LANIFace)
+	if ifaces == nil {
+		ifaces = []netos.IFaceStat{}
+	}
 	revs, _ := s.st.ListRevisions(false)
 	var latestRev int64
 	if len(revs) > 0 {
@@ -280,8 +294,8 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config":         cfg,
 		"host":           host,
-		"series":         s.mon.Series(60),
-		"interfaces":     s.mon.ListInterfaces(cfg.WANIFace, cfg.LANIFace),
+		"series":         series,
+		"interfaces":     ifaces,
 		"wifi":           netos.WifiStatus(cfg.WifiInetFailover, s.demo),
 		"clients":        devs,
 		"client_counts":  map[string]int{"total": len(devs), "online": online, "throttled": throttled, "blocked": blocked},

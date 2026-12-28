@@ -25,7 +25,17 @@ type Auth struct {
 
 func NewAuth(st *store.Store, kioskTokenFile string, demo bool) *Auth {
 	sec := make([]byte, 32)
-	_, _ = rand.Read(sec)
+	const secPath = "/var/lib/portix-server/.session.key"
+	if !demo {
+		if b, err := os.ReadFile(secPath); err == nil && len(b) == 32 {
+			copy(sec, b)
+		} else {
+			_, _ = rand.Read(sec)
+			_ = os.WriteFile(secPath, sec, 0600)
+		}
+	} else {
+		_, _ = rand.Read(sec)
+	}
 	tok := ""
 	if kioskTokenFile != "" {
 		if b, err := os.ReadFile(kioskTokenFile); err == nil {

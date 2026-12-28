@@ -150,3 +150,43 @@ func TestDemoAPIEndpoints(t *testing.T) {
 		t.Fatalf("POST /api/netctl/mode failed: %v %v", err, r2)
 	}
 }
+
+func TestEmptyNonDemoOverviewHasNoNullSlices(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	auth := api.NewAuth(st, "", false)
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.3"), netos.NewInstallerRunner(false), auth, false, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Create admin and sign in via cookie to hit real non-demo /api/overview
+	if err := auth.SetupAdmin("admin", "secret123"); err != nil {
+		t.Fatal(err)
+	}
+	body, _ := json.Marshal(map[string]string{"username": "admin", "password": "secret123"})
+	lr, err := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(body))
+	if err != nil || lr.StatusCode != 200 {
+		t.Fatalf("login failed: %v %v", err, lr)
+	}
+	req, _ := http.NewRequest("GET", ts.URL+"/api/overview", nil)
+	for _, ck := range lr.Cookies() {
+		req.AddCookie(ck)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /api/overview failed: %v %v", err, resp)
+	}
+	defer resp.Body.Close()
+	var ov map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&ov); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"clients", "interfaces", "audit", "series"} {
+		if _, ok := ov[k].([]any); !ok {
+			t.Fatalf("expected %q to be JSON array, got %T (%v)", k, ov[k], ov[k])
+		}
+	}
+}

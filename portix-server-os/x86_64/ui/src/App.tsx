@@ -142,7 +142,11 @@ export default function App() {
     try {
       const d = await api.get<OverviewPayload>('/api/overview');
       setData(d);
-    } catch { /* ignore until authed */ }
+    } catch (e) {
+      if (String(e).includes('authentication required') || String(e).includes('401')) {
+        setAuthState((prev) => ({ ...prev, checked: true, authed: false }));
+      }
+    }
   }, []);
 
   useEffect(() => {

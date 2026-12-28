@@ -15,7 +15,11 @@ export function OverviewView({
   onNav: (tab: string) => void;
   onPause: (mac: string, minutes: number) => void;
 }) {
-  const { host, client_counts, clients, interfaces, audit, config, series } = data;
+  const { host, client_counts, config } = data;
+  const clients = data.clients || [];
+  const interfaces = data.interfaces || [];
+  const audit = data.audit || [];
+  const series = data.series || [];
   const [range, setRange] = useState<'15m' | '1h' | '24h'>('1h');
   const sliced = range === '15m' ? series.slice(-15) : range === '1h' ? series.slice(-60) : series;
   const top = [...clients].sort((a, b) => b.live_down_mbps + b.live_up_mbps - (a.live_down_mbps + a.live_up_mbps)).slice(0, 5);
@@ -169,6 +173,13 @@ export function OverviewView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-linesub">
+                {top.length === 0 && (
+                  <tr>
+                    <td colSpan={5} className="py-6 text-center font-mono text-[11px] text-dim">
+                      No LAN clients yet — switch to Single-NIC or Dual-NIC GW mode to manage devices.
+                    </td>
+                  </tr>
+                )}
                 {top.map((d) => {
                   const pct = d.daily_quota_mb > 0 ? Math.min(100, (d.daily_used_mb / d.daily_quota_mb) * 100) : 0;
                   const bar = pct >= 95 ? 'bg-bad' : pct >= 75 ? 'bg-warn' : 'bg-cobalt';
