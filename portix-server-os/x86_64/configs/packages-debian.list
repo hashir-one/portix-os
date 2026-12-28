@@ -89,26 +89,32 @@ bridge-utils
 wireguard-tools
 avahi-daemon
 fail2ban
+python3-systemd
 openssh-server
 openssh-client
 
-# Minimal Wayland kiosk desktop (zero GNOME/KDE/Snap bloat; all native Debian 12 bookworm)
+# Minimal Xorg kiosk desktop (zero GNOME/KDE/Snap bloat; guaranteed cursor & fullscreen on VMware/A505/UEFI)
 greetd
-cage
-xwayland
-cog
-libwpewebkit-1.1-0
-libwpebackend-fdo-1.0-1
+xserver-xorg-core
+xserver-xorg-input-libinput
+xserver-xorg-video-vmware
+xserver-xorg-video-intel
+xserver-xorg-video-fbdev
+xserver-xorg-video-vesa
+xinit
+x11-xserver-utils
+openbox
+chromium
+dmz-cursor-theme
+xcursor-themes
 libpam-systemd
 dbus-user-session
-libseat1
 mesa-va-drivers
 libgl1-mesa-dri
 libglx-mesa0
 libgles2-mesa
 libegl-mesa0
 fonts-dejavu-core
-wlr-randr
 xkb-data
 libinput-tools
 

@@ -60,10 +60,13 @@ trap cleanup_mounts EXIT
 
 emit 8 "Unmounting existing partitions on $DISK..."
 cleanup_mounts
-for mp in $(lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -v '^$'); do
+for mp in $(lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -v '^$' || true); do
     umount -lf "$mp" 2>/dev/null || true
 done
-swapoff -a 2>/dev/null || true
+# Only disable swap partitions belonging to $DISK — never zram0 (swapoff -a triggers OOM on 2 GB VMs!)
+for sw in $(awk -v d="$DISK" 'NR>1 && index($1, d)==1 {print $1}' /proc/swaps 2>/dev/null || true); do
+    swapoff "$sw" 2>/dev/null || true
+done
 sleep 1
 
 emit 16 "Creating $SCHEME partition table on $DISK..."

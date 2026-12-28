@@ -66,7 +66,7 @@ chroot "$RF" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-
     done
 }
 
-# All Wayland kiosk packages (greetd, cage, cog, libwpewebkit-1.1-0) are native in Debian 12 bookworm.
+# All kiosk packages (greetd, Xorg, openbox, chromium, dmz-cursor-theme) are native in Debian 12 bookworm.
 
 # Locale setup (UTF-8)
 sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' "$RF/etc/locale.gen" || true
@@ -91,13 +91,13 @@ for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; 
     echo "ERROR: kernel module missing for $KVER: $mod" >&2
     exit 1
 done
-for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill cage Xwayland cog; do
+for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
         echo "ERROR: required binary missing inside rootfs: $bin" >&2
         exit 1
     }
 done
-echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, cage, Xwayland, cog ($KVER)."
+echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, Xorg, openbox, chromium ($KVER)."
 
 # Ensure initramfs includes SATA/SCSI/VMware/USB/NVMe/i915/vmwgfx drivers
 for mod in ahci libahci sd_mod sr_mod mptspi mptsas vmw_pvscsi nvme usb_storage uas ext4 vfat isofs squashfs overlay loop i915 vmwgfx; do
@@ -119,7 +119,8 @@ install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-instal
 mkdir -p "$RF/etc/acpi/events" "$RF/etc/modprobe.d" "$RF/etc/portix" "$RF/var/lib/portix-server" \
          "$RF/var/log/portix" "$RF/var/www" "$RF/etc/nginx/sites-enabled" "$RF/etc/docker" \
          "$RF/etc/dnsmasq.d" "$RF/etc/sysctl.d" "$RF/etc/systemd/journald.conf.d" \
-         "$RF/etc/greetd" "$RF/etc/NetworkManager/conf.d" "$RF/var/backups/portixos"
+         "$RF/etc/greetd" "$RF/etc/X11/xorg.conf.d" "$RF/etc/xdg/openbox" "$RF/etc/systemd/system/docker.service.d" \
+         "$RF/etc/NetworkManager/conf.d" "$RF/var/backups/portixos"
 
 cp -f "$SRV_ROOT/configs/acpid-portix-lid" "$RF/etc/acpi/events/portix-lid"
 cp -f "$SRV_ROOT/configs/rtl8192se.conf" "$RF/etc/modprobe.d/rtl8192se.conf"
@@ -237,7 +238,53 @@ enabled = true
 backend = systemd
 EOF
 
-# greetd autologin straight into our cage + cog Wayland kiosk wrapper (zero heavy login manager!)
+# Xorg software cursor + A505 touchpad tap-to-click + DMZ-White default cursor
+cat > "$RF/etc/X11/xorg.conf.d/10-portix-cursor.conf" <<'EOF'
+Section "Device"
+    Identifier "PortixGPU"
+    Option "HWCursor" "false"
+EndSection
+EOF
+
+cat > "$RF/etc/X11/xorg.conf.d/20-portix-touchpad.conf" <<'EOF'
+Section "InputClass"
+    Identifier "PortixTouchpad"
+    MatchIsTouchpad "on"
+    Driver "libinput"
+    Option "Tapping" "on"
+    Option "ScrollMethod" "twofinger"
+    Option "MiddleEmulation" "on"
+EndSection
+EOF
+
+mkdir -p "$RF/usr/share/icons/default"
+cat > "$RF/usr/share/icons/default/index.theme" <<'EOF'
+[Icon Theme]
+Inherits=DMZ-White
+EOF
+
+# Borderless fullscreen kiosk window config for openbox
+cat > "$RF/etc/xdg/openbox/rc.xml" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_config xmlns="http://openbox.org/3.4/rc">
+  <applications>
+    <application class="*">
+      <decor>no</decor>
+      <maximized>yes</maximized>
+      <fullscreen>yes</fullscreen>
+    </application>
+  </applications>
+</openbox_config>
+EOF
+
+# Skip dockerd cleanly on Live Installer ISO (Linux rejects overlay2 on top of overlay root);
+# starts normally once installed to ext4 disk (where /etc/portix/.live-iso is removed).
+cat > "$RF/etc/systemd/system/docker.service.d/99-portix-live.conf" <<'EOF'
+[Unit]
+ConditionPathExists=!/etc/portix/.live-iso
+EOF
+
+# greetd autologin straight into our Xorg + openbox + Chromium kiosk wrapper (zero heavy login manager!)
 cat > "$RF/etc/greetd/config.toml" <<'EOF'
 [terminal]
 vt = 1
