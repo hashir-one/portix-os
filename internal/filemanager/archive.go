@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	maxArchiveBytes   = 500 * 1024 * 1024 // 500 MB cap to protect phone storage
-	maxArchiveEntries = 10000
+	maxArchiveBytes   = 1024 * 1024 * 1024 // 1 GB cap to protect phone storage
+	maxArchiveEntries = 50000              // handles Laravel vendor/, WordPress, etc.
 )
 
 // CreateZip compresses one or more files/directories into destZip using pure Go archive/zip.
@@ -80,7 +80,7 @@ func CreateZip(sources []string, destZip string) (string, int64, error) {
 			}
 			totalBytes += fi.Size()
 			if totalBytes > maxArchiveBytes {
-				return fmt.Errorf("archive exceeds max size (500 MB)")
+				return fmt.Errorf("archive exceeds max size (1 GB)")
 			}
 			rel, err := filepath.Rel(baseDir, p)
 			if err != nil {
@@ -177,7 +177,7 @@ func ExtractZip(zipPath, destDir string) (int, int64, error) {
 		remaining := maxArchiveBytes - totalBytes
 		if remaining < 0 {
 			_ = rc.Close()
-			return extractedFiles, totalBytes, fmt.Errorf("extracted content exceeds 500 MB limit")
+			return extractedFiles, totalBytes, fmt.Errorf("extracted content exceeds 1 GB limit")
 		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0644)
 		if err != nil {
@@ -196,7 +196,7 @@ func ExtractZip(zipPath, destDir string) (int, int64, error) {
 		totalBytes += n
 		if totalBytes > maxArchiveBytes {
 			_ = os.Remove(target)
-			return extractedFiles, totalBytes, fmt.Errorf("extracted content exceeds 500 MB limit")
+			return extractedFiles, totalBytes, fmt.Errorf("extracted content exceeds 1 GB limit")
 		}
 		extractedFiles++
 	}
