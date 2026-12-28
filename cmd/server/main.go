@@ -66,21 +66,29 @@ func main() {
 	_, used, avail := pm.GetStats()
 	log.Printf("Port manager ready: range %d-%d (%d used, %d available)", minP, maxP, used, avail)
 
-	// Initialize tunnel manager — try config first, then DB
+	// Initialize tunnel manager — prefer SQLite cloudflare_config for live tunnel IDs
+	// so repaired tunnels never revert to stale IDs in config.json.
 	var tunnelMgr *tunnel.Manager
 
-	// Try to load CF config from DB if not in config.json
 	cfToken := cfg.CloudflareAPIToken
 	cfAccount := cfg.CloudflareAccountID
 	cfZoneID := cfg.CloudflareZoneID
 	cfZoneName := cfg.CloudflareZoneName
 	appsTunnelID := cfg.AppsTunnelID
 
+	var dbToken, dbAccount, dbZoneID, dbZoneName, dbAppsID string
+	database.DB().QueryRow(
+		"SELECT COALESCE(api_token,''), COALESCE(account_id,''), COALESCE(zone_id,''), COALESCE(zone_name,''), COALESCE(tunnel_apps_id,'') FROM cloudflare_config WHERE id = 1",
+	).Scan(&dbToken, &dbAccount, &dbZoneID, &dbZoneName, &dbAppsID)
+
 	if cfToken == "" {
-		// Try DB
-		database.DB().QueryRow(
-			"SELECT COALESCE(api_token,''), COALESCE(account_id,''), COALESCE(zone_id,''), COALESCE(zone_name,''), COALESCE(tunnel_apps_id,'') FROM cloudflare_config WHERE id = 1",
-		).Scan(&cfToken, &cfAccount, &cfZoneID, &cfZoneName, &appsTunnelID)
+		cfToken, cfAccount, cfZoneID, cfZoneName = dbToken, dbAccount, dbZoneID, dbZoneName
+	}
+	if dbAppsID != "" {
+		if appsTunnelID != "" && appsTunnelID != dbAppsID {
+			log.Printf("Tunnel ID drift corrected: config.json had %s, using DB %s", appsTunnelID, dbAppsID)
+		}
+		appsTunnelID = dbAppsID
 	}
 
 	if cfToken != "" {

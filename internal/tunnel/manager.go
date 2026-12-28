@@ -275,6 +275,21 @@ type IngressRuleInfo struct {
 	CreatedAt string `json:"created_at"`
 }
 
+// credsTunnelID reads TunnelID from a cloudflared credentials JSON file if present.
+func credsTunnelID(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		TunnelID string `json:"TunnelID"`
+	}
+	if err := json.Unmarshal(data, &c); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(c.TunnelID)
+}
+
 // regenerateConfig rebuilds the cloudflared config YAML from DB
 // NOTE: caller must hold the write lock (m.mu)
 func (m *Manager) regenerateConfig() error {
@@ -283,13 +298,19 @@ func (m *Manager) regenerateConfig() error {
 		return fmt.Errorf("failed to get ingress rules: %w", err)
 	}
 
-	if m.tunnelID == "" {
+	credsFile := filepath.Join(m.configDir, "portix-apps-creds.json")
+	effectiveID := m.tunnelID
+	if cid := credsTunnelID(credsFile); cid != "" && cid != effectiveID {
+		log.Printf("[tunnel] WARNING: in-memory apps tunnel ID (%s) differs from %s (%s) — using credentials TunnelID to prevent Invalid tunnel secret", effectiveID, credsFile, cid)
+		effectiveID = cid
+		m.tunnelID = cid
+	}
+	if effectiveID == "" {
 		return fmt.Errorf("apps tunnel ID is empty — cannot generate config")
 	}
 
-	credsFile := filepath.Join(m.configDir, "portix-apps-creds.json")
 	config := TunnelConfig{
-		Tunnel:          m.tunnelID,
+		Tunnel:          effectiveID,
 		CredentialsFile: credsFile,
 		Ingress:         []IngressRule{},
 	}
@@ -665,12 +686,20 @@ func (m *Manager) SetupTunnels(panelDomain string) (*SetupResult, error) {
 		m.updateSystemdService("portix-apps-tunnel", appsConfigPath)
 	}
 
-	// 9. Store tunnel IDs in database
+	// 9. Store tunnel IDs in database AND config.json so restarts never drift
 	if _, err := database.DB().Exec(
 		"UPDATE cloudflare_config SET tunnel_panel_id = ?, tunnel_apps_id = ? WHERE id = 1",
 		panelTunnel.ID, appsTunnel.ID,
 	); err != nil {
 		log.Printf("[tunnel] Warning: failed to update tunnel IDs in DB: %v", err)
+	}
+	if cfg := config.Get(); cfg != nil {
+		if err := cfg.Update(func(c *config.Config) {
+			c.PanelTunnelID = panelTunnel.ID
+			c.AppsTunnelID = appsTunnel.ID
+		}); err != nil {
+			log.Printf("[tunnel] Warning: failed to persist tunnel IDs in config.json: %v", err)
+		}
 	}
 
 	// 10. Reload systemd (Linux only) and start tunnels
@@ -858,8 +887,11 @@ func (m *Manager) RepairTunnel(which string) error {
 		}
 		m.updateSystemdService(svcName, configPath)
 
-		// Update DB
+		// Update DB and config.json so restarts never revert to a stale tunnel ID
 		database.DB().Exec("UPDATE cloudflare_config SET tunnel_panel_id = ? WHERE id = 1", tun.ID)
+		if cfg := config.Get(); cfg != nil {
+			_ = cfg.Update(func(c *config.Config) { c.PanelTunnelID = tun.ID })
+		}
 
 		// Update DNS
 		if _, dnsErr := m.cf.CreateDNSRecord(panelDomain, tun.ID); dnsErr != nil {
@@ -874,8 +906,11 @@ func (m *Manager) RepairTunnel(which string) error {
 		configPath := filepath.Join(m.configDir, configFile)
 		m.updateSystemdService(svcName, configPath)
 
-		// Update DB
+		// Update DB and config.json so restarts never revert to a stale tunnel ID
 		database.DB().Exec("UPDATE cloudflare_config SET tunnel_apps_id = ? WHERE id = 1", tun.ID)
+		if cfg := config.Get(); cfg != nil {
+			_ = cfg.Update(func(c *config.Config) { c.AppsTunnelID = tun.ID })
+		}
 
 		// Update DNS for all ingress rules
 		rules, _ := m.getIngressRulesInternal()
