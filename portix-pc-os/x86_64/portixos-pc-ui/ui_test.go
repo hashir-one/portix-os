@@ -8,12 +8,13 @@ import (
 )
 
 func TestPixelFormatAndPackRow(t *testing.T) {
-	// BGRA / XRGB8888 (typical Intel i915 / VMware)
+	// BGRA / XRGB8888 (typical Intel i915 / VMware vmwgfx)
+	// Linux fb_var_screeninfo offsets: bpp@24, red.offset@32, green.offset@44, blue.offset@56
 	vinfo := make([]byte, 160)
 	binary.LittleEndian.PutUint32(vinfo[24:28], 32)
-	binary.LittleEndian.PutUint32(vinfo[56:60], 16) // red offset
-	binary.LittleEndian.PutUint32(vinfo[68:72], 8)  // green offset
-	binary.LittleEndian.PutUint32(vinfo[80:84], 0)  // blue offset
+	binary.LittleEndian.PutUint32(vinfo[32:36], 16) // red offset
+	binary.LittleEndian.PutUint32(vinfo[44:48], 8)  // green offset
+	binary.LittleEndian.PutUint32(vinfo[56:60], 0)  // blue offset
 	pf := DetectPixelFormat(vinfo)
 	if !pf.IsBGRA || pf.IsRGB565 {
 		t.Fatalf("expected BGRA, got %+v", pf)
@@ -35,6 +36,14 @@ func TestPixelFormatAndPackRow(t *testing.T) {
 	PackRow([]byte{0xFF, 0x00, 0x00, 0xFF}, dst16, 1, pf16) // pure red = 0xF800
 	if binary.LittleEndian.Uint16(dst16) != 0xF800 {
 		t.Fatalf("RGB565 red failed: got 0x%x", binary.LittleEndian.Uint16(dst16))
+	}
+
+	// mapAbs bounds check for VMware VMMouse EV_ABS
+	if got := mapAbs(0, 0, 65535, 1280); got != 0 {
+		t.Fatalf("mapAbs min failed: %d", got)
+	}
+	if got := mapAbs(65535, 0, 65535, 1280); got != 1279 {
+		t.Fatalf("mapAbs max failed: %d", got)
 	}
 }
 

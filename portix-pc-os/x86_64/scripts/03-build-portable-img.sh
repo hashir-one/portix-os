@@ -94,7 +94,7 @@ set default=0
 
 menuentry "PortixOS PC ${VERSION} (Portable USB)" {
     search --no-floppy --fs-uuid --set=root ${UUID_P1}
-    linux /vmlinuz-lts root=UUID=${UUID_P2} rootwait rw quiet
+    linux /vmlinuz-lts root=UUID=${UUID_P2} rootwait rw loglevel=3 vt.global_cursor_default=0
     initrd /initramfs-lts
 }
 

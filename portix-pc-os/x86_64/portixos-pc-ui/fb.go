@@ -20,6 +20,11 @@ const (
 	fbioBlank          = 0x4611
 	fbBlankUnblank     = 0
 	fbBlankPowerDown   = 4
+	kdSetMode          = 0x4B3A
+	kdText             = 0x00
+	kdGraphics         = 0x01
+	vtActivate         = 0x5606
+	vtWaitActive       = 0x5607
 	fbBlankPath        = "/sys/class/graphics/fb0/blank"
 	lidStatePath       = "/run/portixos-lid-state"
 )
@@ -79,14 +84,48 @@ func OpenFB(path string) (*Framebuffer, error) {
 	}
 	fb.mem = mem
 	fb.Canvas = image.NewRGBA(image.Rect(0, 0, fb.Width, fb.Height))
+	fb.enterGraphicsMode()
 	fb.Wake()
 	return fb, nil
 }
 
-// Close releases mmap and file descriptor.
+// enterGraphicsMode switches tty1 to KD_GRAPHICS so kernel fbcon stops painting
+// text boxes, cursors, or login prompts on top of our GUI. Ctrl+Alt+F2 still works!
+func (fb *Framebuffer) enterGraphicsMode() {
+	for _, p := range []string{"/dev/tty1", "/dev/tty0"} {
+		tf, err := os.OpenFile(p, os.O_RDWR, 0)
+		if err != nil {
+			continue
+		}
+		// Activate tty1 cleanly if running on tty1 (non-fatal if unsupported)
+		if p == "/dev/tty1" {
+			_ = ioctlVal(tf.Fd(), vtActivate, 1)
+			_ = ioctlVal(tf.Fd(), vtWaitActive, 1)
+		}
+		if err := ioctlVal(tf.Fd(), kdSetMode, kdGraphics); err == nil {
+			// Clear any previous text buffer silently
+			_, _ = tf.WriteString("\033[2J\033[H\033[?25l")
+			fb.ttyFile = tf
+			fb.kdGraphics = true
+			return
+		}
+		_ = tf.Close()
+	}
+}
+
+// Close releases mmap and cleanly restores KD_TEXT mode on the TTY.
 func (fb *Framebuffer) Close() {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
+	if fb.ttyFile != nil {
+		if fb.kdGraphics {
+			_, _ = fb.ttyFile.WriteString("\033[?25h")
+			_ = ioctlVal(fb.ttyFile.Fd(), kdSetMode, kdText)
+			fb.kdGraphics = false
+		}
+		_ = fb.ttyFile.Close()
+		fb.ttyFile = nil
+	}
 	if fb.mem != nil {
 		_ = syscall.Munmap(fb.mem)
 		fb.mem = nil

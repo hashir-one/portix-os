@@ -272,13 +272,182 @@ func drawQRCode(dst *image.RGBA, x, y, size int, payload string) {
 	}
 }
 
-func drawCursor(dst *image.RGBA, x, y int) {
-	for dy := 0; dy < 14; dy++ {
-		w := dy/2 + 1
-		if dy > 10 {
-			w = max(1, 14-dy)
+// HitRect stores a clickable UI rectangle.
+type HitRect struct {
+	X, Y, W, H int
+}
+
+func (r HitRect) Contains(px, py int) bool {
+	return px >= r.X && px < r.X+r.W && py >= r.Y && py < r.Y+r.H
+}
+
+var (
+	bgCacheMu sync.Mutex
+	bgCacheW  int
+	bgCacheH  int
+	bgCache   *image.RGBA
+)
+
+// getAmbientBg returns a cached full-screen Obsidian radial glow backdrop (like Ubuntu/Win11 Setup).
+func getAmbientBg(w, h int) *image.RGBA {
+	bgCacheMu.Lock()
+	defer bgCacheMu.Unlock()
+	if bgCache != nil && bgCacheW == w && bgCacheH == h {
+		return bgCache
+	}
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	gx1, gy1 := float64(w)*0.16, float64(h)*0.18
+	gx2, gy2 := float64(w)*0.86, float64(h)*0.84
+	maxD := float64(w) * 0.62
+	for y := 0; y < h; y++ {
+		fy := float64(y)
+		off := y * img.Stride
+		for x := 0; x < w; x++ {
+			fx := float64(x)
+			// Base obsidian #090b10
+			r, g, b := 9.0, 11.0, 16.0
+			// Soft warm gold glow top-left
+			d1 := math.Hypot(fx-gx1, fy-gy1) / maxD
+			if d1 < 1.0 {
+				s := (1.0 - d1) * (1.0 - d1)
+				r += 34.0 * s
+				g += 24.0 * s
+				b += 6.0 * s
+			}
+			// Soft deep sapphire glow bottom-right
+			d2 := math.Hypot(fx-gx2, fy-gy2) / maxD
+			if d2 < 1.0 {
+				s := (1.0 - d2) * (1.0 - d2)
+				r += 8.0 * s
+				g += 22.0 * s
+				b += 46.0 * s
+			}
+			if r > 255 {
+				r = 255
+			}
+			if g > 255 {
+				g = 255
+			}
+			if b > 255 {
+				b = 255
+			}
+			img.Pix[off], img.Pix[off+1], img.Pix[off+2], img.Pix[off+3] = uint8(r), uint8(g), uint8(b), 255
+			off += 4
 		}
-		fillRect(dst, x, y+dy, w, 1, ColText)
+	}
+	bgCacheW, bgCacheH, bgCache = w, h, img
+	return img
+}
+
+func blitAmbientBg(dst *image.RGBA) {
+	b := dst.Bounds()
+	src := getAmbientBg(b.Dx(), b.Dy())
+	copy(dst.Pix, src.Pix)
+}
+
+func drawShadowedWindow(dst *image.RGBA, x, y, w, h, r int, fill, border color.RGBA) {
+	for i := 5; i >= 1; i-- {
+		a := uint8(18 - i*2)
+		fillRoundRect(dst, x-i, y+i+2, w+i*2, h+i*2, r+i, color.RGBA{0, 0, 0, a})
+	}
+	fillRoundRect(dst, x, y, w, h, r, fill)
+	drawRoundBorder(dst, x, y, w, h, r, border)
+}
+
+func drawButton(dst *image.RGBA, x, y, w, h int, label string, style string, hovered bool) HitRect {
+	var bg, fg, brd color.RGBA
+	switch style {
+	case "primary":
+		bg = ColGold
+		fg = ColGoldDark
+		brd = ColGold
+		if hovered {
+			bg = color.RGBA{235, 188, 82, 255}
+			brd = bg
+		}
+	case "danger":
+		bg = ColRose
+		fg = color.RGBA{255, 255, 255, 255}
+		brd = ColRose
+		if hovered {
+			bg = color.RGBA{250, 92, 92, 255}
+		}
+	case "disabled":
+		bg = color.RGBA{28, 32, 44, 255}
+		fg = ColDim
+		brd = ColBorder
+	default: // secondary
+		bg = ColCardHi
+		fg = ColText
+		brd = ColBorder
+		if hovered {
+			bg = color.RGBA{42, 48, 66, 255}
+			brd = ColMuted
+		}
+	}
+	fillRoundRect(dst, x, y, w, h, 8, bg)
+	drawRoundBorder(dst, x, y, w, h, 8, brd)
+	drawTextCenter(dst, x+w/2, y+h/2+4, label, 13, true, fg)
+	return HitRect{X: x, Y: y, W: w, H: h}
+}
+
+func drawCheckCircle(dst *image.RGBA, cx, cy, r int, bg, fg color.RGBA) {
+	fillRoundRect(dst, cx-r, cy-r, r*2, r*2, r, bg)
+	// Crisp vector checkmark
+	for i := 0; i < r/2; i++ {
+		blendPx(dst, cx-r/2+i, cy+i, fg)
+		blendPx(dst, cx-r/2+i, cy+i+1, fg)
+	}
+	for i := 0; i <= r; i++ {
+		blendPx(dst, cx+i-r/4, cy+r/2-i, fg)
+		blendPx(dst, cx+i-r/4, cy+r/2-i+1, fg)
+	}
+}
+
+func drawRadioCircle(dst *image.RGBA, cx, cy, r int, selected bool) {
+	drawRoundBorder(dst, cx-r, cy-r, r*2, r*2, r, func() color.RGBA {
+		if selected {
+			return ColGold
+		}
+		return ColDim
+	}())
+	if selected {
+		ir := max(3, r-4)
+		fillRoundRect(dst, cx-ir, cy-ir, ir*2, ir*2, ir, ColGold)
+	}
+}
+
+func drawCursor(dst *image.RGBA, x, y int) {
+	// Crisp 18px Windows/macOS-style arrow cursor with dark border + pure white fill
+	rows := []string{
+		"X",
+		"XX",
+		"XOX",
+		"XOOX",
+		"XOOOX",
+		"XOOOOX",
+		"XOOOOOX",
+		"XOOOOOOX",
+		"XOOOOOOOX",
+		"XOOOOOOOOX",
+		"XOOOOOXXXXX",
+		"XOOXOOX",
+		"XOX XOOX",
+		"XX  XOOX",
+		"X    XOOX",
+		"     XOOX",
+		"      XX",
+	}
+	dark := color.RGBA{10, 12, 16, 255}
+	white := color.RGBA{255, 255, 255, 255}
+	for dy, row := range rows {
+		for dx, ch := range row {
+			if ch == 'X' {
+				blendPx(dst, x+dx, y+dy, dark)
+			} else if ch == 'O' {
+				blendPx(dst, x+dx, y+dy, white)
+			}
+		}
 	}
 }
 

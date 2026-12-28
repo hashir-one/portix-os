@@ -131,17 +131,17 @@ set default=0
 search --no-floppy --set=root --label PORTIX_PC
 
 menuentry "Install PortixOS PC ${VERSION} (Graphical Installer)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 portix_live=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 vt.global_cursor_default=0 portix_live=1
     initrd /boot/initramfs-live
 }
 
 menuentry "Try PortixOS PC ${VERSION} Live (RAM Mode)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 portix_live=1 portix_try=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci,i915 loglevel=3 vt.global_cursor_default=0 portix_live=1 portix_try=1
     initrd /boot/initramfs-live
 }
 
 menuentry "PortixOS PC ${VERSION} (Safe VGA / nomodeset)" {
-    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci nomodeset loglevel=3 portix_live=1
+    linux /boot/vmlinuz-lts modules=loop,squashfs,sd-mod,usb-storage,ahci nomodeset loglevel=3 vt.global_cursor_default=0 portix_live=1
     initrd /boot/initramfs-live
 }
 EOF

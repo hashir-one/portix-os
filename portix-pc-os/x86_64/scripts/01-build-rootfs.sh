@@ -123,27 +123,42 @@ EOF
 echo "server" > "$RF/etc/portix/lid-policy"
 echo "balanced" > "$RF/etc/portix/power-mode"
 
+# Bind Portix Control Panel to 0.0.0.0:8443 for LAN access (still guarded by PORTIX_INPUT RFC1918 firewall!)
+cat > "$RF/etc/portix/config.json" <<'EOF'
+{
+  "host": "0.0.0.0",
+  "port": 8443,
+  "allow_direct_access": true
+}
+EOF
+
+# Reserve tty1 for our KD_GRAPHICS GUI; keep tty2-tty6 active (Ctrl+Alt+F2 for root console!)
+if [ -f "$RF/etc/inittab" ]; then
+    sed -i 's|^tty1::|#tty1::|' "$RF/etc/inittab"
+fi
+
 # OpenRC service: portixos-pc-early
 install -m 0755 "$SCRIPT_DIR/portixos-pc-early.initd" "$RF/etc/init.d/portixos-pc-early"
 
-# OpenRC service: portix web control panel
+# OpenRC service: portix web control panel (supervised so it auto-recovers cleanly)
 cat > "$RF/etc/init.d/portix" <<'EOF'
 #!/sbin/openrc-run
 name="portix"
 description="Portix Control Panel (:8443)"
+supervisor="supervise-daemon"
 command="/usr/local/bin/portix"
 command_args=""
-command_background="yes"
-pidfile="/run/portix.pid"
 output_log="/var/log/portix/portix.log"
 error_log="/var/log/portix/portix.log"
+respawn_delay=3
+respawn_max=0
 export PORTIX_MODE="linux"
 export PORTIX_DATA_DIR="/etc/portix"
 export PORTIX_DB_PATH="/etc/portix/panel.db"
 export PORTIX_LOG_DIR="/var/log/portix"
 depend() {
     need net
-    after portixos-pc-early firewall
+    after portixos-pc-early loopback firewall
 }
 EOF
 chmod 0755 "$RF/etc/init.d/portix"
@@ -310,7 +325,7 @@ else
         [ -e "$RF/etc/init.d/$s" ] && ln -sf "/etc/init.d/$s" "$RF/etc/runlevels/sysinit/$s"
     done
 fi
-for s in modules sysctl hostname bootmisc syslog urandom acpid dhcpcd portixos-pc-early; do
+for s in modules loopback sysctl hostname bootmisc syslog urandom acpid dhcpcd portixos-pc-early; do
     [ -e "$RF/etc/init.d/$s" ] && ln -sf "/etc/init.d/$s" "$RF/etc/runlevels/boot/$s"
 done
 for s in dbus avahi-daemon chronyd crond sshd fail2ban mariadb nginx php-fpm83 docker portix portix-panel-tunnel portix-apps-tunnel portixos-powerd local; do
