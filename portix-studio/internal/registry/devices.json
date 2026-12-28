@@ -44,7 +44,7 @@
       "name": "PortixOS PC",
       "subtitle": "x86_64 • Installer ISO & Portable Persistent USB (Legacy BIOS/MBR + UEFI)",
       "category": "pc",
-      "status": "preview",
+      "status": "beta",
       "folder": "portix-pc-os/x86_64",
       "repo": "hashir-one/portix-os",
       "tag_prefixes": ["pc-x86_64-v", "pc-v"],

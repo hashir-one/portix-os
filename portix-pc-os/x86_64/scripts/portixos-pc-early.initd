@@ -1,0 +1,103 @@
+#!/sbin/openrc-run
+name="portixos-pc-early"
+description="PortixOS PC early boot: seed import, P2 auto-resize, zram, lid protection, MariaDB & phpMyAdmin init"
+
+depend() {
+    need localmount
+    before net sshd nginx mariadb docker portix
+}
+
+start() {
+    ebegin "Initializing PortixOS PC hardware & first-boot state"
+    mkdir -p /etc/portix /var/log/portix /var/run/php /run/nginx /var/log/nginx /var/backups/portixos /mnt/boot
+    chown www-data:www-data /var/run/php 2>/dev/null || true
+    chmod 0775 /var/run/php
+    [ -f /etc/portix/lid-policy ] || echo "server" > /etc/portix/lid-policy
+
+    # 1. Mount FAT32 BOOT partition (label=BOOT) briefly to import portix-seed.env written by Portix Studio
+    BOOT_DEV="$(blkid -L BOOT 2>/dev/null || true)"
+    if [ -n "$BOOT_DEV" ] && mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; then
+        if [ -f /mnt/boot/portix-seed.env ] && [ ! -f /etc/portix/.seed-applied ]; then
+            echo "[portixos-pc-early] Applying portix-seed.env..."
+            . /mnt/boot/portix-seed.env 2>/dev/null || true
+            if [ -n "${PORTIX_HOSTNAME:-}" ]; then
+                echo "$PORTIX_HOSTNAME" > /etc/hostname
+                hostname "$PORTIX_HOSTNAME" 2>/dev/null || true
+                sed -i "s|portix-pc|$PORTIX_HOSTNAME|g" /etc/hosts 2>/dev/null || true
+            fi
+            if [ -n "${PORTIX_WIFI_SSID:-}" ]; then
+                mkdir -p /etc/wpa_supplicant
+                if command -v wpa_passphrase >/dev/null 2>&1 && [ -n "${PORTIX_WIFI_PSK:-}" ]; then
+                    wpa_passphrase "$PORTIX_WIFI_SSID" "$PORTIX_WIFI_PSK" > /etc/wpa_supplicant/wpa_supplicant.conf
+                else
+                    printf 'network={\n  ssid="%s"\n  key_mgmt=NONE\n}\n' "$PORTIX_WIFI_SSID" > /etc/wpa_supplicant/wpa_supplicant.conf
+                fi
+                chmod 0600 /etc/wpa_supplicant/wpa_supplicant.conf
+            fi
+            touch /etc/portix/.seed-applied
+            # Scrub plaintext Wi-Fi PSK from FAT32 seed after importing
+            sed -i 's/^PORTIX_WIFI_PSK=.*/PORTIX_WIFI_PSK=""/' /mnt/boot/portix-seed.env 2>/dev/null || true
+        fi
+        umount /mnt/boot 2>/dev/null || true
+    fi
+
+    # 2. Portable USB Mode 2: auto-expand P2 (PORTIX_DATA) to fill full pendrive on first boot
+    if [ -f /etc/portix/.needs-resize ]; then
+        ROOT_DEV="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
+        case "$ROOT_DEV" in
+            /dev/sd[a-z][0-9]*|/dev/nvme[0-9]*p[0-9]*|/dev/vd[a-z][0-9]*)
+                PARENT="$(lsblk -no PKNAME "$ROOT_DEV" 2>/dev/null | head -n1)"
+                PARTNUM="$(echo "$ROOT_DEV" | grep -oE '[0-9]+$')"
+                if [ -n "$PARENT" ] && [ -n "$PARTNUM" ] && command -v parted >/dev/null 2>&1; then
+                    echo "[portixos-pc-early] Expanding $ROOT_DEV to fill /dev/$PARENT..."
+                    parted -s -f "/dev/$PARENT" resizepart "$PARTNUM" 100% 2>/dev/null || true
+                    partprobe "/dev/$PARENT" 2>/dev/null || true
+                    resize2fs "$ROOT_DEV" 2>/dev/null || true
+                    rm -f /etc/portix/.needs-resize
+                fi
+                ;;
+        esac
+    fi
+
+    # 3. Configure zram swap (50% of RAM, capped at 2 GiB, LZ4/LZO)
+    if [ -b /dev/zram0 ] || modprobe zram 2>/dev/null; then
+        if ! grep -q zram0 /proc/swaps 2>/dev/null; then
+            mem_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 1048576)"
+            z_mb=$(( mem_kb / 2048 ))
+            [ "$z_mb" -gt 2048 ] && z_mb=2048
+            [ "$z_mb" -lt 256 ] && z_mb=256
+            echo 1 > /sys/block/zram0/reset 2>/dev/null || true
+            (echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null || echo lzo > /sys/block/zram0/comp_algorithm 2>/dev/null || true)
+            echo "$((z_mb * 1048576))" > /sys/block/zram0/disksize 2>/dev/null || true
+            mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
+        fi
+    fi
+
+    # 4. Generate unique SSH host keys & phpMyAdmin blowfish_secret on first boot
+    [ -f /etc/ssh/ssh_host_ed25519_key ] || ssh-keygen -A >/dev/null 2>&1 || true
+    if [ -f /etc/phpmyadmin/config.inc.php ] && grep -q "blowfish_secret'] = ''" /etc/phpmyadmin/config.inc.php 2>/dev/null; then
+        SEC="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 32)"
+        sed -i "s|\['blowfish_secret'\] = '';|['blowfish_secret'] = '${SEC}';|" /etc/phpmyadmin/config.inc.php
+    fi
+
+    # 5. Ensure MariaDB initialized cleanly on fresh install
+    if [ ! -d /var/lib/mysql/mysql ] && command -v mariadb-install-db >/dev/null 2>&1; then
+        chown -R mysql:mysql /var/lib/mysql 2>/dev/null || true
+        mariadb-install-db --user=mysql --datadir=/var/lib/mysql >/var/log/portix/mariadb-init.log 2>&1 || true
+    fi
+
+    # 6. Apply initial lid state & power-save off for Wi-Fi
+    /usr/local/bin/portixos-lid 2>/dev/null || true
+    command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
+
+    # 7. Start graphical framebuffer HUD/Setup on tty1 (falls back cleanly to text if no fb0)
+    if [ -x /usr/local/bin/portixos-pc-ui ] && [ -e /dev/fb0 ]; then
+        if [ -f /etc/portix/.live-iso ]; then
+            setsid /usr/local/bin/portixos-pc-ui --mode=installer </dev/null >/var/log/portix/ui.log 2>&1 &
+        else
+            setsid /usr/local/bin/portixos-pc-ui --mode=auto </dev/null >/var/log/portix/ui.log 2>&1 &
+        fi
+    fi
+
+    eend 0
+}

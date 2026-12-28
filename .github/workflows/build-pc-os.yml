@@ -1,0 +1,159 @@
+name: Build PortixOS PC (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without pc-x86_64-v prefix)"
+        required: true
+        default: "0.1.0"
+      publish_release:
+        description: "Publish GitHub Release pc-x86_64-v<version>"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-pc-os:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout main (monorepo)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+
+      - name: Checkout panel branch
+        uses: actions/checkout@v4
+        with:
+          ref: panel
+          path: panel-src
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install ISO & disk-image tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            grub-pc-bin grub-efi-amd64-bin grub2-common xorriso mtools \
+            dosfstools e2fsprogs squashfs-tools parted xz-utils curl cpio
+
+      - name: Run portixos-pc-ui tests & cross-compile amd64 (x86-64-v1)
+        run: |
+          mkdir -p repo/portix-pc-os/x86_64/out
+          (
+            cd repo/portix-pc-os/x86_64/portixos-pc-ui
+            go test -v .
+            GOAMD64=v1 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" -o ../out/portixos-pc-ui .
+          )
+          (
+            cd panel-src
+            GOAMD64=v1 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+              go build -trimpath -ldflags="-s -w" -o ../repo/portix-pc-os/x86_64/out/portix ./cmd/server
+          )
+          ls -lh repo/portix-pc-os/x86_64/out/
+
+      - name: Build Alpine 3.21 LTS x86_64 rootfs (01-build-rootfs.sh)
+        run: |
+          chmod +x repo/portix-pc-os/x86_64/scripts/*.sh repo/portix-pc-os/x86_64/scripts/*.initd
+          sudo bash repo/portix-pc-os/x86_64/scripts/01-build-rootfs.sh
+
+      - name: Build Mode 1 Installer ISO (02-build-iso.sh)
+        run: |
+          VERSION="${{ inputs.version }}" sudo -E bash repo/portix-pc-os/x86_64/scripts/02-build-iso.sh
+
+      - name: Build Mode 2 Portable Persistent USB .img.xz (03-build-portable-img.sh)
+        run: |
+          VERSION="${{ inputs.version }}" sudo -E bash repo/portix-pc-os/x86_64/scripts/03-build-portable-img.sh
+
+      - name: Verify both images with Portix Studio's real InspectImage()
+        run: |
+          cd repo/portix-studio/internal/usb
+          cat > verify_ci_test.go <<'EOF'
+          package usb
+
+          import (
+          	"os"
+          	"path/filepath"
+          	"testing"
+          )
+
+          func TestVerifyBuiltPCImages(t *testing.T) {
+          	rel := filepath.Join("..", "..", "..", "portix-pc-os", "x86_64", "out", "release")
+          	ver := os.Getenv("PC_VER")
+          	iso := filepath.Join(rel, "portix-os-pc-x86_64-"+ver+".iso")
+          	img := filepath.Join(rel, "portix-os-pc-x86_64-portable-"+ver+".img.xz")
+          	insISO, err := InspectImage(iso)
+          	if err != nil {
+          		t.Fatalf("ISO inspect failed: %v", err)
+          	}
+          	t.Logf("ISO: %+v", insISO)
+          	if !insISO.IsIsohybrid || !insISO.HasMBR || !insISO.HasActiveMBR {
+          		t.Fatalf("ISO failed hybrid/MBR check: %+v", insISO)
+          	}
+          	insImg, err := InspectImage(img)
+          	if err != nil {
+          		t.Fatalf("Portable img.xz inspect failed: %v", err)
+          	}
+          	t.Logf("PORTABLE: %+v", insImg)
+          	if !insImg.IsPortableDual || !insImg.HasMBR || !insImg.HasActiveMBR || insImg.Compression != "xz" {
+          		t.Fatalf("Portable image failed dual MBR check: %+v", insImg)
+          	}
+          }
+          EOF
+          PC_VER="${{ inputs.version }}" go test -v -run TestVerifyBuiltPCImages .
+          rm -f verify_ci_test.go
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          sudo chmod -R a+rX repo/portix-pc-os/x86_64/out/release
+          cd repo/portix-pc-os/x86_64/out/release
+          rm -f SHA256SUMS.txt
+          sha256sum portix-os-pc-x86_64-*.iso portix-os-pc-x86_64-portable-*.img.xz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: portix-os-pc-x86_64-${{ inputs.version }}
+          path: repo/portix-pc-os/x86_64/out/release/*
+
+      - name: Publish GitHub Release pc-x86_64-v${{ inputs.version }}
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="pc-x86_64-v${{ inputs.version }}"
+          REL_DIR="repo/portix-pc-os/x86_64/out/release"
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          cat > /tmp/pc-notes.md <<'NOTES'
+          # PortixOS PC (x86_64) — v${{ inputs.version }}
+
+          Built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one)
+
+          Alpine Linux `3.21` LTS (`x86_64`, `GOAMD64=v1` — **runs on old Core 2 Duo laptops like Toshiba Satellite A505** as well as modern UEFI servers) with native pure-Go `/dev/fb0` GUI (`portixos-pc-ui`, ~15 MB RAM, zero X11/Electron), laptop lid-close protection (`acpid` ignore suspend + LCD backlight OFF `0%`), and the full Portix hosting stack (`overlay2` Docker, Nginx, PHP 8.3, MariaDB, phpMyAdmin, Cloudflare Tunnels, multi-NIC firewall, fail2ban, `portix.local` mDNS).
+
+          ## Downloads (Verified via Portix Studio's `InspectImage()`)
+          - **`portix-os-pc-x86_64-${{ inputs.version }}.iso`** — **Mode 1: Hybrid Installer ISO** (Legacy BIOS MBR + UEFI) with graphical disk installer GUI.
+          - **`portix-os-pc-x86_64-portable-${{ inputs.version }}.img.xz`** — **Mode 2: Portable Persistent USB** (MBR `0x80` active, `P1 BOOT FAT32` + `P2 PORTIX_DATA ext4` auto-expanding on first boot, supports `portix-seed.env` from **Portix Studio v1.0.0**).
+          - **`SHA256SUMS.txt`** — Verification digests.
+
+          ## Defaults
+          - Web Panel: `http://portix.local:8443` (or IP shown alongside QR code on screen)
+          - Default SSH: `root / portixos` (**change immediately!**)
+          - Laptop Lid-Close: Server Mode (`ignore` suspend + backlight `0%`)
+          NOTES
+          gh release create "$TAG" "$REL_DIR"/* \
+            --repo "${{ github.repository }}" \
+            --target pc \
+            --title "PortixOS PC (x86_64) v${{ inputs.version }} — A505 BIOS/MBR + UEFI" \
+            --notes-file /tmp/pc-notes.md \
+            --latest=false
