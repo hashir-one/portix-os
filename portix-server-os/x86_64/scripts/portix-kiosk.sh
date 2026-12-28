@@ -8,7 +8,10 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 export WLR_LIBINPUT_NO_DEVICES=1
+export WLR_NO_HARDWARE_CURSORS=1
 export LIBINPUT_QUIRKS_DIR=/usr/share/libinput
+
+PIXMAN_FLAG="$XDG_RUNTIME_DIR/portix-force-pixman"
 
 TOKEN=""
 if [ -r /run/portixos-kiosk.token ]; then
@@ -30,22 +33,25 @@ while [ "$i" -lt 25 ]; do
     i=$((i + 1))
 done
 
-if grep -q 'portix_pixman=1' /proc/cmdline 2>/dev/null || [ -f /run/portix-force-pixman ]; then
+run_pixman() {
     export WLR_RENDERER=pixman
     export LIBGL_ALWAYS_SOFTWARE=1
     export WEBKIT_DISABLE_COMPOSITING_MODE=1
+    export WEBKIT_DISABLE_DMABUF_RENDERER=1
     exec cage -s -- cog --platform=wl "$TARGET_URL"
+}
+
+if grep -q 'portix_pixman=1' /proc/cmdline 2>/dev/null || [ -f "$PIXMAN_FLAG" ]; then
+    run_pixman
 fi
 
 START_TS="$(date +%s)"
 cage -s -- cog --platform=wl "$TARGET_URL" || true
 END_TS="$(date +%s)"
 
-# If hardware GLES compositor exited within 6 seconds (e.g., GMA 4500MHD quirk), retry with pixman!
+# If hardware GLES compositor exited within 6 seconds (e.g., VMware no-3D or GMA 4500MHD), retry with pixman!
 if [ $((END_TS - START_TS)) -lt 6 ]; then
-    echo "1" > /run/portix-force-pixman 2>/dev/null || true
-    export WLR_RENDERER=pixman
-    export LIBGL_ALWAYS_SOFTWARE=1
-    export WEBKIT_DISABLE_COMPOSITING_MODE=1
-    exec cage -s -- cog --platform=wl "$TARGET_URL"
+    touch "$PIXMAN_FLAG" 2>/dev/null || true
+    sleep 0.5
+    run_pixman
 fi

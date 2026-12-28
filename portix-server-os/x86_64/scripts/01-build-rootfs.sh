@@ -91,13 +91,13 @@ for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; 
     echo "ERROR: kernel module missing for $KVER: $mod" >&2
     exit 1
 done
-for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill cage cog; do
+for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill cage Xwayland cog; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
         echo "ERROR: required binary missing inside rootfs: $bin" >&2
         exit 1
     }
 done
-echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, cage, cog ($KVER)."
+echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, cage, Xwayland, cog ($KVER)."
 
 # Ensure initramfs includes SATA/SCSI/VMware/USB/NVMe/i915/vmwgfx drivers
 for mod in ahci libahci sd_mod sr_mod mptspi mptsas vmw_pvscsi nvme usb_storage uas ext4 vfat isofs squashfs overlay loop i915 vmwgfx; do

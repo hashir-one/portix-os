@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without server-x86_64-v prefix)"
         required: true
-        default: "1.0.0-alpha.1"
+        default: "1.0.0-alpha.2"
       publish_release:
         description: "Publish pre-release server-x86_64-v<version>"
         type: boolean

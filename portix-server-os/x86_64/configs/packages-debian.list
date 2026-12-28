@@ -95,6 +95,7 @@ openssh-client
 # Minimal Wayland kiosk desktop (zero GNOME/KDE/Snap bloat; all native Debian 12 bookworm)
 greetd
 cage
+xwayland
 cog
 libwpewebkit-1.1-0
 libwpebackend-fdo-1.0-1
