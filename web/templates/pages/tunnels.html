@@ -4,11 +4,19 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
     <meta name="description" content="Portix — Tunnel & Domain Manager">
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .tunnel-banner { display:none; margin:16px 28px 0; border:1px solid var(--accent-amber); background:var(--accent-amber-glow); }
+        @media (max-width:768px) { .tunnel-banner { margin:12px 14px 0; } }
+    </style>
 </head>
 
 <body>
@@ -22,10 +30,9 @@
             </div>
 
             <!-- Tunnel Setup Banner (shown when tunnels not created) -->
-            <div id="tunnelSetupBanner" class="card"
-                style="display:none; margin:24px 32px 0; border: 1px solid var(--accent-amber); background: var(--accent-amber-glow);">
+            <div id="tunnelSetupBanner" class="card tunnel-banner">
                 <div class="card-body"
-                    style="display:flex; align-items:center; justify-content:space-between; gap:16px;">
+                    style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px;">
                     <div>
                         <h3 style="margin:0 0 4px 0;"><i data-lucide="alert-triangle"
                                 style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;color:var(--accent-amber);"></i>
@@ -141,9 +148,9 @@
                             </div>
                             <div class="form-group">
                                 <label>Panel Subdomain</label>
-                                <div style="display:flex; align-items:stretch; border:1px solid var(--border-color); border-radius:8px; background:rgba(15,23,42,0.55); overflow:hidden;">
+                                <div style="display:flex; align-items:stretch; border:1px solid var(--border-color); border-radius:8px; background:var(--glass-input); overflow:hidden;">
                                     <input type="text" class="form-control" id="cfEditPanelDomain" placeholder="panel" style="border:0; background:transparent; box-shadow:none; font-family:var(--font-mono);">
-                                    <span id="cfEditPanelSuffix" style="display:none; align-items:center; padding:0 12px; font-family:var(--font-mono); font-size:0.84rem; color:var(--text-accent); background:rgba(56,189,248,0.08); border-left:1px solid var(--border-color);"></span>
+                                    <span id="cfEditPanelSuffix" style="display:none; align-items:center; padding:0 12px; font-family:var(--font-mono); font-size:0.84rem; color:var(--text-accent); background:var(--accent-glow); border-left:1px solid var(--border-color);"></span>
                                 </div>
                             </div>
                         </div>
@@ -188,15 +195,15 @@
                                 </div>
                             </div>
                             <div id="sshSnippetsBox" style="display:none; background:var(--glass-subcard); border:1px solid var(--border-color); border-radius:10px; padding:12px;">
-                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:6px;">
                                     <span style="font-size:0.76rem; color:var(--text-muted); text-transform:uppercase; font-weight:600;">Client Connection Snippets</span>
-                                    <div style="display:flex; gap:6px;">
+                                    <div style="display:flex; gap:6px; flex-wrap:wrap;">
                                         <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('cfg')">Copy ~/.ssh/config</button>
                                         <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('cmd')">Copy ssh</button>
                                         <button type="button" class="btn btn-ghost btn-sm" onclick="copySSHSnippet('win')">Win cmd</button>
                                     </div>
                                 </div>
-                                <pre class="mono" id="sshConfigPreview" style="margin:0; font-size:0.76rem; color:#cbd5e1; white-space:pre-wrap; word-break:break-all; line-height:1.55;"></pre>
+                                <pre class="mono" id="sshConfigPreview" style="margin:0; font-size:0.76rem; color:var(--text-secondary); white-space:pre-wrap; word-break:break-all; line-height:1.55;"></pre>
                             </div>
                         </div>
 
@@ -208,8 +215,8 @@
                                     <strong style="font-size:0.88rem;">Authorized Public Keys (<span id="sshKeyCount">0</span>)</strong>
                                 </div>
                                 <div id="sshKeysList" style="display:grid; gap:6px; margin-bottom:10px;"></div>
-                                <div style="display:flex; gap:8px;">
-                                    <input type="text" class="form-control mono" id="newSshKeyInput" placeholder="ssh-ed25519 AAAA... user@laptop" style="font-size:0.78rem;">
+                                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                                    <input type="text" class="form-control mono" id="newSshKeyInput" placeholder="ssh-ed25519 AAAA... user@laptop" style="font-size:0.78rem; flex:1 1 200px; min-width:0;">
                                     <button type="button" class="btn btn-primary btn-sm" style="white-space:nowrap;" onclick="addSSHKey()">Add Key</button>
                                 </div>
                             </div>
@@ -244,7 +251,7 @@
                         <button class="btn btn-primary btn-sm" onclick="showAddIngressModal()">+ Add Rule</button>
                     </div>
                     <div class="card-body">
-                        <div class="table-container">
+                        <div class="table-container desktop-table-wrap">
                             <table class="ingress-table" id="ingressTable">
                                 <thead>
                                     <tr>
@@ -264,6 +271,9 @@
                                     </tr>
                                 </tbody>
                             </table>
+                        </div>
+                        <div class="mobile-cards-list" id="ingressCards">
+                            <div class="empty-state"><div class="spinner" style="margin:0 auto;"></div><p style="margin-top:8px;">Loading ingress rules...</p></div>
                         </div>
                     </div>
                 </div>
@@ -305,13 +315,13 @@
 
     <!-- Tunnel Logs Modal -->
     <div class="modal-overlay" id="tunnelLogsModal">
-        <div class="modal" style="width:760px; max-width:95vw;">
+        <div class="modal modal-lg">
             <div class="modal-header">
                 <h3 id="tunnelLogsTitle">Tunnel Logs</h3>
                 <button class="modal-close" aria-label="Close modal" onclick="closeModal('tunnelLogsModal')">✕</button>
             </div>
             <div class="modal-body">
-                <pre class="mono" id="tunnelLogsContent" style="background:var(--bg-canvas); border:1px solid var(--border-color); border-radius:8px; padding:12px; max-height:420px; overflow-y:auto; font-size:0.75rem; color:var(--text-secondary); white-space:pre-wrap; word-break:break-all; line-height:1.55;">Loading…</pre>
+                <pre class="portix-console" id="tunnelLogsContent" style="padding:12px; max-height:420px; font-size:0.75rem;">Loading…</pre>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-ghost btn-sm" onclick="copyTextSafe(document.getElementById('tunnelLogsContent').textContent)">Copy Logs</button>
@@ -324,8 +334,8 @@
     <div class="toast-container" id="toastContainer"></div>
 
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass3"></script>
-    <script src="/static/js/domain-picker.js?v=glass3"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
+    <script src="/static/js/domain-picker.js?v=mob1"></script>
     <script>
         let ingressDomainPicker = null;
         let sshDomainPicker = null;
@@ -424,9 +434,11 @@
         async function loadIngressRules() {
             const data = await API.get('/tunnels/ingress');
             const body = document.getElementById('ingressBody');
+            const cards = document.getElementById('ingressCards');
 
             if (!data.success || !data.data || data.data.length === 0) {
                 body.innerHTML = '<tr><td colspan="5"><div class="empty-state"><p>No ingress rules yet. Add a site or Docker app to auto-create rules.</p></div></td></tr>';
+                if (cards) cards.innerHTML = '<div class="empty-state"><p>No ingress rules yet.</p></div>';
                 return;
             }
 
@@ -443,6 +455,24 @@
                     </td>
                 </tr>`;
             }).join('');
+            if (cards) {
+                cards.innerHTML = data.data.map(r => {
+                    const dSafe = escHtml(r.domain);
+                    return `<div class="m-card">
+                        <div class="m-card-head">
+                            <div style="min-width:0;">
+                                <div class="m-card-sub" style="font-size:0.86rem;font-weight:600;">${dSafe}</div>
+                                <div class="mono" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px;">→ ${escHtml(r.target)}</div>
+                            </div>
+                            <span class="badge ${r.enabled ? 'badge-success' : 'badge-danger'}">${r.enabled ? 'Active' : 'Disabled'}</span>
+                        </div>
+                        <div class="m-card-actions" style="align-items:center;">
+                            <span class="badge badge-info">${escHtml(r.app_type)}</span>
+                            <button type="button" class="btn btn-danger btn-sm ing-del-btn" style="flex:0 0 auto;margin-left:auto;" data-domain="${dSafe}">Remove</button>
+                        </div>
+                    </div>`;
+                }).join('');
+            }
             lucide.createIcons();
         }
 

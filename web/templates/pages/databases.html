@@ -4,9 +4,13 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
     <style>
         .db-tabs {
@@ -35,13 +39,13 @@
         }
 
         .db-tab.active {
-            background: rgba(56, 189, 248, 0.14);
-            border-color: rgba(56, 189, 248, 0.34);
-            color: #e0f2fe;
+            background: var(--accent-glow);
+            border-color: var(--accent-primary-border);
+            color: var(--accent-soft-text);
         }
 
         .db-tab:hover:not(.active) {
-            background: rgba(255, 255, 255, 0.045);
+            background: var(--glass-input);
             color: var(--text-primary);
         }
 
@@ -64,13 +68,13 @@
         }
 
         .db-status-badge.available {
-            background: rgba(16, 185, 129, 0.15);
-            color: #10b981;
+            background: var(--accent-green-glow);
+            color: var(--accent-green-text);
         }
 
         .db-status-badge.unavailable {
-            background: rgba(239, 68, 68, 0.15);
-            color: #ef4444;
+            background: var(--accent-red-glow);
+            color: var(--accent-red-text);
         }
 
         .size-badge {
@@ -82,8 +86,11 @@
             display: flex;
             justify-content: space-between;
             align-items: center;
+            gap: 10px;
+            flex-wrap: wrap;
             margin-bottom: 1.25rem;
         }
+        .action-buttons { display:flex; gap:6px; flex-wrap:wrap; }
 
         .table-name-mono {
             font-family: 'JetBrains Mono', 'Fira Code', monospace;
@@ -152,7 +159,7 @@
                 </div>
 
                 <!-- Tabs -->
-                <div class="db-tabs">
+                <div class="db-tabs chip-rail" style="display:inline-flex; max-width:100%;">
                     <button class="db-tab active" onclick="switchTab('databases')" id="tab-databases">
                         <i data-lucide="database" style="width:15px;height:15px"></i> Databases
                     </button>
@@ -271,7 +278,7 @@
 
     <!-- Tables Modal -->
     <div class="modal-overlay" id="tablesModal">
-        <div class="modal" style="max-width:700px">
+        <div class="modal modal-lg">
             <div class="modal-header">
                 <h3 id="tablesModalTitle">Tables</h3>
                 <button class="modal-close" aria-label="Close modal" onclick="closeModal('tablesModal')"><i data-lucide="x" aria-hidden="true"></i></button>
@@ -284,7 +291,7 @@
 
     <!-- Import SQL Modal -->
     <div class="modal-overlay" id="importDbModal">
-        <div class="modal" style="max-width:460px;">
+        <div class="modal modal-sm">
             <div class="modal-header">
                 <h3>Import SQL into <code id="importDbName"></code></h3>
                 <button class="modal-close" aria-label="Close modal" onclick="closeModal('importDbModal')"><i data-lucide="x" aria-hidden="true"></i></button>
@@ -304,8 +311,8 @@
 
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass3"></script>
-    <script src="/static/js/domain-picker.js?v=glass3"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
+    <script src="/static/js/domain-picker.js?v=mob1"></script>
     <script>
         let allDatabases = [];
 
@@ -381,11 +388,33 @@
                     </td>
                 </tr>
             `).join('');
+            let cards = dbs.map(db => {
+                const nSafe = escHtml(db.name);
+                return `<div class="m-card">
+                    <div class="m-card-head">
+                        <div style="min-width:0;">
+                            <div class="m-card-title mono">${nSafe}</div>
+                            <div class="m-card-meta" style="margin-top:6px;">
+                                <span class="badge badge-info">${db.tables} table${db.tables !== 1 ? 's' : ''}</span>
+                                <span class="size-badge">${formatBytes(db.size_bytes)}</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="m-card-actions">
+                        <button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="tables" data-name="${nSafe}">Tables</button>
+                        ${isSQLite ? `<button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="sql" data-name="${nSafe}">SQL</button>` : `<button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="export" data-name="${nSafe}">Export</button><button type="button" class="btn btn-sm btn-ghost db-act-btn" data-act="import" data-name="${nSafe}">Import</button>`}
+                        <button type="button" class="btn btn-sm btn-danger db-act-btn" data-act="drop" data-name="${nSafe}">Drop</button>
+                    </div>
+                </div>`;
+            }).join('');
             document.getElementById('dbTableWrap').innerHTML = `
-                <table class="table">
-                    <thead><tr><th>Name</th><th>Tables</th><th>Size</th><th>Actions</th></tr></thead>
-                    <tbody>${rows}</tbody>
-                </table>`;
+                <div class="table-container desktop-table-wrap">
+                    <table class="table">
+                        <thead><tr><th>Name</th><th>Tables</th><th>Size</th><th>Actions</th></tr></thead>
+                        <tbody>${rows}</tbody>
+                    </table>
+                </div>
+                <div class="mobile-cards-list" style="padding:12px;">${cards}</div>`;
             lucide.createIcons();
         }
 
@@ -427,11 +456,25 @@
                                 </td>
                             </tr>
                         `).join('');
+                        let ucards = users.map(u => `
+                            <div class="m-card">
+                                <div class="m-card-head">
+                                    <div style="min-width:0;">
+                                        <div class="m-card-title mono">${escHtml(u.user)}</div>
+                                        <div style="margin-top:4px;"><code style="font-size:0.78rem;">${escHtml(u.host)}</code></div>
+                                    </div>
+                                    <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}">Drop</button>
+                                </div>
+                            </div>
+                        `).join('');
                         document.getElementById('usersTableWrap').innerHTML = `
-                            <table class="table">
-                                <thead><tr><th>User</th><th>Host</th><th>Actions</th></tr></thead>
-                                <tbody>${rows}</tbody>
-                            </table>`;
+                            <div class="table-container desktop-table-wrap">
+                                <table class="table">
+                                    <thead><tr><th>User</th><th>Host</th><th>Actions</th></tr></thead>
+                                    <tbody>${rows}</tbody>
+                                </table>
+                            </div>
+                            <div class="mobile-cards-list" style="padding:12px;">${ucards}</div>`;
                     }
                 } else {
                     document.getElementById('usersTableWrap').innerHTML = `<div class="empty-hint"><i data-lucide="server-off" style="width:36px;height:36px"></i><p>${res.error}</p></div>`;

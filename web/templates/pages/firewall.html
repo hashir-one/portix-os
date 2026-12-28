@@ -4,10 +4,24 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .fw-ban-form { display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+        .fw-ban-form #banJail { width:130px; height:34px; font-size:0.8rem; }
+        .fw-ban-form #banIP { width:155px; height:34px; font-size:0.8rem; }
+        @media (max-width:640px) {
+            .fw-ban-form { width:100%; }
+            .fw-ban-form #banJail, .fw-ban-form #banIP { width:100%; flex:1 1 100%; height:42px; }
+            .fw-ban-form .btn { width:100%; }
+        }
+    </style>
 </head>
 
 <body>
@@ -26,7 +40,7 @@
             </div>
 
             <div class="page-body">
-                <div class="stats-grid" style="grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px;">
+                <div class="stats-grid">
                     <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">Chain Status</div><div id="fwChainStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">—</div></div></div>
                     <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">Custom Rules</div><div id="fwCustomStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">0</div></div></div>
                     <div class="card"><div class="card-body" style="padding:14px;"><div style="font-size:0.75rem;color:var(--text-muted);">fail2ban</div><div id="fwF2bStat" style="font-size:1.15rem;font-weight:700;margin-top:4px;">—</div></div></div>
@@ -45,9 +59,9 @@
                 <div class="card" style="margin-bottom:16px;">
                     <div class="card-header" style="flex-wrap:wrap; gap:8px;">
                         <h3><i data-lucide="ban" style="width:16px;height:16px;color:var(--accent-red);" aria-hidden="true"></i> fail2ban Jails</h3>
-                        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
-                            <select class="form-control" id="banJail" style="width:130px; height:32px; font-size:0.8rem;"><option value="sshd">sshd</option></select>
-                            <input type="text" class="form-control mono" id="banIP" placeholder="203.0.113.10" style="width:155px; height:32px; font-size:0.8rem;">
+                        <div class="fw-ban-form">
+                            <select class="form-control" id="banJail"><option value="sshd">sshd</option></select>
+                            <input type="text" class="form-control mono" id="banIP" placeholder="203.0.113.10">
                             <button type="button" class="btn btn-danger btn-sm" onclick="banIP()">Ban IP</button>
                         </div>
                     </div>
@@ -122,7 +136,7 @@
 
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
     <script>
         function openRuleModal() {
             document.getElementById('fwPort').value = '';
@@ -158,7 +172,7 @@
             if (!custom.length) {
                 crEl.innerHTML = '<p style="color:var(--text-muted);font-size:0.86rem;">No custom rules yet. Only SSH (22) and Panel (8443) from RFC1918 LAN plus USB rescue are permitted.</p>';
             } else {
-                crEl.innerHTML = `<div class="table-container"><table><thead><tr><th>Action</th><th>Proto / Port</th><th>Source</th><th>Interface</th><th>Note</th><th></th></tr></thead><tbody>` +
+                crEl.innerHTML = `<div class="table-container desktop-table-wrap"><table><thead><tr><th>Action</th><th>Proto / Port</th><th>Source</th><th>Interface</th><th>Note</th><th></th></tr></thead><tbody>` +
                     custom.map(r => `<tr>
                         <td><span class="badge ${r.action === 'ACCEPT' ? 'badge-success' : 'badge-danger'}">${escHtml(r.action)}</span></td>
                         <td class="mono">${escHtml(r.protocol.toUpperCase())} ${escHtml(r.port)}</td>
@@ -166,7 +180,22 @@
                         <td class="mono">${escHtml(r.iface || 'any')}</td>
                         <td>${escHtml(r.comment || '—')}</td>
                         <td><button type="button" class="btn btn-danger btn-sm fw-del-btn" data-id="${r.id}" aria-label="Delete rule"><i data-lucide="trash-2" style="width:13px;height:13px;"></i></button></td>
-                    </tr>`).join('') + `</tbody></table></div>`;
+                    </tr>`).join('') + `</tbody></table></div>` +
+                    `<div class="mobile-cards-list">` +
+                    custom.map(r => `<div class="m-card">
+                        <div class="m-card-head">
+                            <div>
+                                <div class="m-card-title mono">${escHtml(r.protocol.toUpperCase())} ${escHtml(r.port)}</div>
+                                <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px;">${escHtml(r.comment || 'Custom rule')}</div>
+                            </div>
+                            <span class="badge ${r.action === 'ACCEPT' ? 'badge-success' : 'badge-danger'}">${escHtml(r.action)}</span>
+                        </div>
+                        <div class="m-card-meta mono">
+                            <span class="badge">src: ${escHtml(r.source || 'any')}</span>
+                            <span class="badge">if: ${escHtml(r.iface || 'any')}</span>
+                        </div>
+                        <div class="m-card-actions"><button type="button" class="btn btn-danger btn-sm fw-del-btn" data-id="${r.id}">Delete Rule</button></div>
+                    </div>`).join('') + `</div>`;
             }
 
             const jails = d.fail2ban_jails || [];

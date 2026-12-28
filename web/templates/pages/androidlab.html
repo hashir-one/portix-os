@@ -3,9 +3,13 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
     <style>
         .lab-grid {
@@ -53,7 +57,7 @@
         .mini-bar > div {
             height: 100%;
             border-radius: 99px;
-            background: #38bdf8;
+            background: var(--accent-primary);
             transition: width 0.3s ease;
         }
         .check-grid {
@@ -90,20 +94,24 @@
         .log-tabs {
             display: flex;
             gap: 8px;
-            flex-wrap: wrap;
+            overflow-x: auto;
+            scrollbar-width: none;
             align-items: center;
+            max-width: 100%;
         }
+        .log-tabs::-webkit-scrollbar { display: none; }
+        .log-tabs > * { flex-shrink: 0; }
         .log-tab.active {
-            background: rgba(2, 132, 199, 0.22);
-            border-color: rgba(56, 189, 248, 0.5);
-            color: #e0f2fe;
+            background: var(--accent-glow);
+            border-color: var(--accent-primary-border);
+            color: var(--accent-soft-text);
         }
         .lab-console {
-            background: var(--bg-primary);
-            border: 1px solid var(--border-color);
+            background: var(--console-bg);
+            border: 1px solid var(--console-border);
             border-radius: 10px;
             padding: 14px;
-            color: #cbd5e1;
+            color: var(--console-text);
             font-family: 'JetBrains Mono', monospace;
             font-size: 0.76rem;
             max-height: 290px;
@@ -118,13 +126,13 @@
             gap: 8px;
             padding: 7px 12px;
             border-radius: var(--radius-sm);
-            border: 1px dashed rgba(56, 189, 248, 0.42);
+            border: 1px dashed var(--accent-primary-border);
             background: var(--glass-subcard);
             color: var(--text-secondary);
             font-size: 0.82rem;
             cursor: pointer;
         }
-        .apk-picker:hover { border-color: var(--accent-primary); color: #e0f2fe; }
+        .apk-picker:hover { border-color: var(--accent-primary); color: var(--text-primary); }
     </style>
 </head>
 <body>
@@ -154,10 +162,10 @@
                     <div class="mini-bar"><div id="bat-bar" style="width:0%; background:#10b981;"></div></div>
                 </div>
                 <div class="lab-stat">
-                    <div class="lbl"><span>Temperature</span><i data-lucide="thermometer" style="width:15px;height:15px;color:#38bdf8;"></i></div>
+                    <div class="lbl"><span>Temperature</span><i data-lucide="thermometer" style="width:15px;height:15px;color:var(--accent-primary);"></i></div>
                     <div class="val" id="bat-temp">--</div>
                     <div class="sub" id="bat-health">--</div>
-                    <div class="mini-bar"><div id="temp-bar" style="width:0%; background:#38bdf8;"></div></div>
+                    <div class="mini-bar"><div id="temp-bar" style="width:0%; background:var(--accent-primary);"></div></div>
                 </div>
                 <div class="lab-stat">
                     <div class="lbl"><span>RAM Free</span><i data-lucide="memory-stick" style="width:15px;height:15px;color:#2dd4bf;"></i></div>
@@ -177,7 +185,7 @@
                     <div class="sub" id="ka-source">--</div>
                 </div>
                 <div class="lab-stat">
-                    <div class="lbl"><span>Device</span><i data-lucide="smartphone" style="width:15px;height:15px;color:#38bdf8;"></i></div>
+                    <div class="lbl"><span>Device</span><i data-lucide="smartphone" style="width:15px;height:15px;color:var(--accent-primary);"></i></div>
                     <div class="val" id="dev-model" style="font-size:1.15rem;">--</div>
                     <div class="sub" id="dev-ip">--</div>
                 </div>
@@ -247,7 +255,7 @@
 
 <div class="toast-container" id="toastContainer"></div>
 <script src="/static/js/api.js"></script>
-<script src="/static/js/app.js?v=glass2"></script>
+<script src="/static/js/app.js?v=mob1"></script>
 <script>
 let currentLogName = 'portix-panel-tunnel';
 
@@ -294,7 +302,7 @@ async function refreshAll() {
     document.getElementById('bat-health').textContent = t.thermal_critical ? 'CRITICAL (≥46°C)' : (t.thermal_warning ? 'Warm (Docker pauses at 45°C)' : ((t.battery_health || 'Good') + ' • Guard: 45°C / 46°C'));
     const tempPct = Math.min(100, Math.max(0, (temp - 20) / 30 * 100));
     document.getElementById('temp-bar').style.width = tempPct + '%';
-    document.getElementById('temp-bar').style.background = temp >= 45 ? '#ef4444' : (temp >= 42 ? '#f59e0b' : '#38bdf8');
+    document.getElementById('temp-bar').style.background = temp >= 45 ? '#ef4444' : (temp >= 42 ? '#f59e0b' : 'var(--accent-primary)');
 
     if (t.total_ram_bytes > 0) {
         const usedPct = Math.round((1 - t.avail_ram_bytes / t.total_ram_bytes) * 100);

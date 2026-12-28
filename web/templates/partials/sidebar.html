@@ -101,28 +101,175 @@
                 <div class="user-name">{{.Username}}</div>
                 <div class="user-role">Administrator</div>
             </div>
+            <button type="button" class="theme-toggle-btn" data-theme-quick onclick="portixTheme.toggleMode()" aria-label="Toggle light or dark mode" title="Toggle theme">
+                <i data-lucide="sun" style="width:15px;height:15px;" aria-hidden="true"></i>
+            </button>
             <button type="button" onclick="logout()" class="btn btn-ghost btn-sm" title="Logout" aria-label="Log out" style="padding:6px;">
                 <i data-lucide="log-out" style="width:15px;height:15px;" aria-hidden="true"></i>
             </button>
         </div>
-        <div style="text-align:center; padding:8px 0 0; font-size:0.68rem; color:var(--text-muted); opacity:0.7;">
+        <div style="text-align:center; padding:8px 0 0; font-size:0.68rem; color:var(--text-muted); opacity:0.8;">
             <a href="https://hashir.one" target="_blank" rel="noopener" style="color:inherit;">Portix by Hashir · hashir.one</a>
         </div>
     </div>
 </aside>
+
+<!-- Single Compact Mobile Topbar (<= 768px) -->
 <header class="mobile-topbar">
     <div class="mobile-topbar-brand">
         <span class="logo-icon" aria-hidden="true" style="width:30px;height:30px;">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
                 stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <rect x="3" y="4" width="18" height="6" rx="2" />
                 <rect x="3" y="14" width="18" height="6" rx="2" />
             </svg>
         </span>
-        <span>Portix</span>
+        <div class="mobile-topbar-meta">
+            <span class="mobile-topbar-title" id="mobileTopbarTitle">Portix</span>
+            <span class="mobile-topbar-sub">Portix · hashir.one</span>
+        </div>
     </div>
-    <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" onclick="toggleSidebar()" aria-label="Toggle navigation" aria-controls="sidebar" aria-expanded="false">
-        <i data-lucide="menu" style="width:18px;height:18px;" aria-hidden="true"></i>
-    </button>
+    <div class="mobile-topbar-actions">
+        <button type="button" class="theme-toggle-btn" data-theme-quick onclick="portixTheme.toggleMode()" aria-label="Toggle light or dark mode">
+            <i data-lucide="sun" style="width:15px;height:15px;" aria-hidden="true"></i>
+        </button>
+        <span class="mobile-live-dot" title="Connected" aria-hidden="true"></span>
+    </div>
 </header>
+
+<!-- Floating 5-Slot Bottom Tab Dock (<= 768px) -->
+<nav class="mobile-bottom-nav" aria-label="Mobile navigation">
+    <a href="/dashboard" class="bottom-nav-item {{if eq .Active "dashboard"}}active{{end}}" {{if eq .Active "dashboard"}}aria-current="page"{{end}}>
+        <i data-lucide="layout-dashboard" aria-hidden="true"></i>
+        <span>Home</span>
+    </a>
+    <a href="/sites" class="bottom-nav-item {{if eq .Active "sites"}}active{{end}}" {{if eq .Active "sites"}}aria-current="page"{{end}}>
+        <i data-lucide="globe" aria-hidden="true"></i>
+        <span>Sites</span>
+    </a>
+    <a href="/logs" class="bottom-nav-item {{if eq .Active "logs"}}active{{end}}" {{if eq .Active "logs"}}aria-current="page"{{end}}>
+        <i data-lucide="scroll-text" aria-hidden="true"></i>
+        <span>Logs</span>
+    </a>
+    <a href="/files" class="bottom-nav-item {{if eq .Active "files"}}active{{end}}" {{if eq .Active "files"}}aria-current="page"{{end}}>
+        <i data-lucide="folder" aria-hidden="true"></i>
+        <span>Files</span>
+    </a>
+    <button type="button" id="bottomNavMore" class="bottom-nav-item {{if or (eq .Active "docker") (eq .Active "databases") (eq .Active "supervisor") (eq .Active "tunnels") (eq .Active "firewall") (eq .Active "cron") (eq .Active "backups") (eq .Active "terminal") (eq .Active "android") (eq .Active "settings")}}active{{end}}" onclick="toggleMoreSheet()" aria-haspopup="dialog" aria-expanded="false" aria-controls="mobileMoreSheet">
+        <i data-lucide="layout-grid" aria-hidden="true"></i>
+        <span>More</span>
+    </button>
+</nav>
+
+<!-- Slide-Up More Drawer Sheet (<= 768px) -->
+<div class="mobile-more-backdrop" id="mobileMoreBackdrop" onclick="toggleMoreSheet(false)" aria-hidden="true"></div>
+<div class="mobile-more-sheet" id="mobileMoreSheet" role="dialog" aria-modal="true" aria-label="All tools and appearance">
+    <div class="sheet-grabber" aria-hidden="true"></div>
+    <div class="more-sheet-head">
+        <div>
+            <h3>All Tools</h3>
+            <p>Portix by Hashir · hashir.one</p>
+        </div>
+        <button type="button" class="modal-close" onclick="toggleMoreSheet(false)" aria-label="Close menu">&times;</button>
+    </div>
+    <div class="more-sheet-body">
+        <!-- Quick Appearance Picker -->
+        <div class="more-appearance">
+            <div class="more-appearance-row">
+                <span class="more-appearance-label">Appearance</span>
+                <div class="theme-mode-pills" role="group" aria-label="Surface mode">
+                    <button type="button" class="theme-mode-pill" data-set-theme="dark" onclick="portixTheme.setMode('dark')">Dark</button>
+                    <button type="button" class="theme-mode-pill" data-set-theme="light" onclick="portixTheme.setMode('light')">Light</button>
+                    <button type="button" class="theme-mode-pill" data-set-theme="system" onclick="portixTheme.setMode('system')">Auto</button>
+                </div>
+            </div>
+            <div class="accent-swatches" role="group" aria-label="Accent color">
+                <button type="button" class="accent-swatch" data-set-accent="gold" onclick="portixTheme.setAccent('gold')">
+                    <span class="accent-dot" style="background:linear-gradient(135deg,#e8b84b,#b47808);"></span>Gold
+                </button>
+                <button type="button" class="accent-swatch" data-set-accent="cyan" onclick="portixTheme.setAccent('cyan')">
+                    <span class="accent-dot" style="background:linear-gradient(135deg,#38bdf8,#0284c7);"></span>Cyan
+                </button>
+                <button type="button" class="accent-swatch" data-set-accent="emerald" onclick="portixTheme.setAccent('emerald')">
+                    <span class="accent-dot" style="background:linear-gradient(135deg,#34d399,#059669);"></span>Green
+                </button>
+                <button type="button" class="accent-swatch" data-set-accent="indigo" onclick="portixTheme.setAccent('indigo')">
+                    <span class="accent-dot" style="background:linear-gradient(135deg,#818cf8,#4f46e5);"></span>Indigo
+                </button>
+                <button type="button" class="accent-swatch" data-set-accent="coral" onclick="portixTheme.setAccent('coral')">
+                    <span class="accent-dot" style="background:linear-gradient(135deg,#fb7185,#e11d48);"></span>Coral
+                </button>
+            </div>
+        </div>
+
+        <div>
+            <div class="more-group-title">Hosting &amp; Apps</div>
+            <div class="more-tile-grid">
+                <a href="/databases" class="more-tile {{if eq .Active "databases"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="database" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Databases</span><span class="more-tile-desc">SQL &amp; users</span></span>
+                </a>
+                <a href="/docker" class="more-tile {{if eq .Active "docker"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="container" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Docker</span><span class="more-tile-desc">Apps &amp; deploy</span></span>
+                </a>
+                {{if not .IsAndroid}}
+                <a href="/supervisor" class="more-tile {{if eq .Active "supervisor"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="layers" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Supervisor</span><span class="more-tile-desc">Queue workers</span></span>
+                </a>
+                {{end}}
+                {{if .IsAndroid}}
+                <a href="/android" class="more-tile {{if eq .Active "android"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="smartphone" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Android Lab</span><span class="more-tile-desc">Keep-alive &amp; ADB</span></span>
+                </a>
+                {{end}}
+            </div>
+        </div>
+
+        <div>
+            <div class="more-group-title">Network &amp; Ops</div>
+            <div class="more-tile-grid">
+                <a href="/tunnels" class="more-tile {{if eq .Active "tunnels"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="cable" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Tunnels</span><span class="more-tile-desc">CF &amp; SSH</span></span>
+                </a>
+                {{if not .IsAndroid}}
+                <a href="/firewall" class="more-tile {{if eq .Active "firewall"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="shield" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Firewall</span><span class="more-tile-desc">Rules &amp; bans</span></span>
+                </a>
+                <a href="/cron" class="more-tile {{if eq .Active "cron"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="clock" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Cron Jobs</span><span class="more-tile-desc">Schedules</span></span>
+                </a>
+                <a href="/backups" class="more-tile {{if eq .Active "backups"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="archive" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Backups</span><span class="more-tile-desc">Snapshots</span></span>
+                </a>
+                {{end}}
+                <a href="/terminal" class="more-tile {{if eq .Active "terminal"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="terminal" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Terminal</span><span class="more-tile-desc">Web PTY shell</span></span>
+                </a>
+                <a href="/settings" class="more-tile {{if eq .Active "settings"}}active{{end}}">
+                    <span class="more-tile-icon"><i data-lucide="settings" style="width:16px;height:16px;"></i></span>
+                    <span class="more-tile-text"><span class="more-tile-name">Settings</span><span class="more-tile-desc">Theme &amp; clean</span></span>
+                </a>
+            </div>
+        </div>
+
+        <div class="sidebar-user">
+            <div class="avatar" aria-hidden="true">{{slice (printf "%s" .Username) 0 1}}</div>
+            <div class="user-info">
+                <div class="user-name">{{.Username}}</div>
+                <div class="user-role"><a href="https://hashir.one" target="_blank" rel="noopener" style="color:inherit;">hashir.one</a></div>
+            </div>
+            <button type="button" onclick="logout()" class="btn btn-danger btn-sm">
+                <i data-lucide="log-out" style="width:14px;height:14px;" aria-hidden="true"></i> Logout
+            </button>
+        </div>
+    </div>
+</div>
 {{end}}

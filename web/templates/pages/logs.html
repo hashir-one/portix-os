@@ -4,10 +4,25 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
+    <style>
+        .log-filter-bar { display:flex; gap:10px; flex-wrap:wrap; align-items:center; }
+        .log-filter-bar #logSearch { flex:1 1 200px; min-width:0; max-width:320px; }
+        .log-filter-bar #logLevel { width:150px; }
+        @media (max-width: 640px) {
+            .log-filter-bar #logSearch { max-width:none; flex:1 1 100%; }
+            .log-filter-bar #logLevel { flex:1 1 120px; width:auto; }
+            #logTabs { margin:0 -14px 12px; padding:0 14px 4px; }
+            #logViewer { max-height:60dvh !important; font-size:0.75rem !important; }
+        }
+    </style>
 </head>
 
 <body>
@@ -30,22 +45,22 @@
             <div class="page-body">
                 <div class="card" style="margin-bottom:14px;">
                     <div class="card-body" style="padding:14px;">
-                        <div id="logTabs" style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;"></div>
-                        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
-                            <input type="search" class="form-control" id="logSearch" placeholder="Search log lines..." style="max-width:300px;" oninput="debounceLoad()">
-                            <select class="form-control" id="logLevel" style="max-width:160px;" onchange="loadLog()">
+                        <div id="logTabs" class="chip-rail" style="margin-bottom:12px;"></div>
+                        <div class="log-filter-bar">
+                            <input type="search" class="form-control" id="logSearch" placeholder="Search log lines..." oninput="debounceLoad()">
+                            <select class="form-control" id="logLevel" onchange="loadLog()">
                                 <option value="all">All levels</option>
                                 <option value="error">Errors only</option>
                                 <option value="warn">Warnings only</option>
                                 <option value="ok">Healthy / OK</option>
                             </select>
-                            <span id="logCounts" style="font-size:0.8rem; color:var(--text-muted);"></span>
+                            <span id="logCounts" style="font-size:0.8rem; color:var(--text-muted); display:inline-flex; gap:6px; align-items:center;"></span>
                         </div>
                     </div>
                 </div>
                 <div class="card">
                     <div class="card-body" style="padding:0;">
-                        <div id="logViewer" class="mono" style="background:rgba(3,5,10,0.92); padding:14px 16px; border-radius:14px; max-height:66vh; overflow:auto; font-size:0.78rem; line-height:1.6;">
+                        <div id="logViewer" class="portix-console" style="border:none; border-radius:14px; padding:14px 16px; max-height:66dvh; font-size:0.78rem;">
                             <span style="color:var(--text-muted);">Loading logs...</span>
                         </div>
                     </div>
@@ -55,7 +70,7 @@
     </div>
     <div class="toast-container" id="toastContainer"></div>
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass3"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
     <script>
         let logSources = [];
         let activeSource = 'panel';
@@ -118,9 +133,9 @@
                 viewer.innerHTML = '<span style="color:var(--text-muted);">(no matching log lines)</span>';
                 return;
             }
-            const colors = { error: '#fda4af', warn: '#fcd34d', ok: '#6ee7b7', info: '#94a3b8' };
+            const colors = { error: 'var(--log-error)', warn: 'var(--log-warn)', ok: 'var(--log-ok)', info: 'var(--log-info)' };
             viewer.innerHTML = lines.map(ln =>
-                `<div style="color:${colors[ln.level] || '#94a3b8'}; border-bottom:1px solid rgba(255,255,255,0.04); padding:2px 0; white-space:pre-wrap; word-break:break-word;">${escHtml(ln.text)}</div>`
+                `<div style="color:${colors[ln.level] || 'var(--log-info)'}; border-bottom:1px solid var(--console-row-border); padding:3px 0; white-space:pre-wrap; word-break:break-word;">${escHtml(ln.text)}</div>`
             ).join('');
             viewer.scrollTop = viewer.scrollHeight;
         }

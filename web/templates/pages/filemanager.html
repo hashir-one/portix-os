@@ -4,9 +4,13 @@
 
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <meta name="theme-color" content="#06090f">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <title>{{.Title}}</title>
-    <link rel="stylesheet" href="/static/css/main.css?v=glass1">
+    <script>(function(){try{var r=document.documentElement,m=localStorage.getItem('portix-theme')||'dark',a=localStorage.getItem('portix-accent')||'gold',t=m==='system'?(matchMedia('(prefers-color-scheme:light)').matches?'light':'dark'):m;r.dataset.theme=t;r.dataset.themeMode=m;r.dataset.accent=a;var tc=document.querySelector('meta[name="theme-color"]');if(tc)tc.content=t==='light'?'#f3f5f9':'#06090f';}catch(e){}})();</script>
+    <link rel="stylesheet" href="/static/css/main.css?v=mob1">
     <script src="/static/vendor/lucide.min.js"></script>
     <style>
         .fm-toolbar {
@@ -55,12 +59,12 @@
 
         .fm-table td {
             padding: 8px 12px;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.03);
+            border-bottom: 1px solid var(--table-row-border);
             font-size: 0.85rem;
         }
 
         .fm-table tr:hover {
-            background: rgba(255, 255, 255, 0.03);
+            background: var(--table-hover-bg);
         }
 
         .fm-table .name {
@@ -104,21 +108,84 @@
         }
 
         .fm-actions button:hover {
-            background: rgba(255, 255, 255, 0.05);
+            background: var(--glass-input-hover);
             color: var(--text-primary);
         }
 
-        .fm-info {
+        .fm-row-card {
             display: flex;
-            gap: 16px;
-            font-size: 0.75rem;
-            color: var(--text-muted);
-            margin-bottom: 8px;
+            align-items: center;
+            gap: 11px;
+            padding: 11px 14px;
+            border-bottom: 1px solid var(--table-row-border);
         }
+        .fm-row-card:last-child { border-bottom: none; }
+        .fm-row-tile {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            border: 1px solid var(--border-color);
+            background: var(--glass-input);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            flex-shrink: 0;
+        }
+        .fm-row-main {
+            flex: 1;
+            min-width: 0;
+            background: none;
+            border: none;
+            padding: 0;
+            text-align: left;
+            color: inherit;
+            font: inherit;
+            cursor: pointer;
+        }
+        .fm-row-name {
+            display: block;
+            font-size: 0.9rem;
+            font-weight: 600;
+            color: var(--text-primary);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .fm-row-meta {
+            display: block;
+            font-size: 0.72rem;
+            font-family: var(--font-mono);
+            color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            margin-top: 2px;
+        }
+        .fm-more-btn {
+            width: 40px;
+            height: 40px;
+            border-radius: 10px;
+            border: 1px solid var(--border-color);
+            background: var(--glass-input);
+            color: var(--text-primary);
+            font-size: 1.15rem;
+            line-height: 1;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+        .fm-sheet-actions { display: grid; gap: 8px; }
+        .fm-sheet-actions .btn { justify-content: flex-start; min-height: 46px; }
 
-        .fm-search {
-            display: flex;
-            gap: 8px;
+        .fm-search { display: flex; gap: 8px; align-items: center; }
+        .fm-search #searchInput { width: 200px; height: 34px; font-size: 0.85rem; }
+        @media (max-width: 640px) {
+            .fm-search { width: 100%; }
+            .fm-search #searchInput { flex: 1; width: auto; height: 42px; }
+            .fm-breadcrumb { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; width: 100%; margin-bottom: 6px; }
+            .fm-breadcrumb::-webkit-scrollbar { display: none; }
+            .fm-breadcrumb > * { flex-shrink: 0; }
+            .fm-info { width: 100%; margin-left: 0 !important; margin-bottom: 0; }
+            .editor-textarea { min-height: 55dvh; font-size: 15px; }
         }
 
         .editor-container {
@@ -169,9 +236,8 @@
                         <div class="card-header">
                             <div class="fm-breadcrumb" id="breadcrumb"></div>
                             <div class="fm-search">
-                                <input type="text" class="form-control" id="searchInput" placeholder="Search files..."
-                                    style="width:200px; height:32px; font-size:0.85rem;">
-                                <button class="btn btn-ghost btn-sm" onclick="searchFiles()"><i data-lucide="search"
+                                <input type="text" class="form-control" id="searchInput" placeholder="Search files...">
+                                <button class="btn btn-ghost btn-sm" onclick="searchFiles()" aria-label="Search files"><i data-lucide="search"
                                         style="width:14px;height:14px;"></i></button>
                             </div>
                         </div>
@@ -193,7 +259,7 @@
                                         style="width:14px;height:14px;"></i> Zip Selected</button>
                                 <div class="fm-info" id="dirInfo" style="margin-left:auto;"></div>
                             </div>
-                            <div class="table-container">
+                            <div class="table-container desktop-table-wrap">
                                 <table class="fm-table">
                                     <thead>
                                         <tr>
@@ -208,6 +274,7 @@
                                     <tbody id="fileList"></tbody>
                                 </table>
                             </div>
+                            <div class="fm-mobile-list" id="fileCards"></div>
                         </div>
                     </div>
                 </div>
@@ -302,7 +369,7 @@
 
     <!-- Unzip Modal -->
     <div class="modal-overlay" id="unzipModal">
-        <div class="modal" style="max-width:460px;">
+        <div class="modal modal-sm">
             <div class="modal-header">
                 <h3>Extract Zip Archive</h3>
                 <button class="modal-close" aria-label="Close modal" onclick="closeModal('unzipModal')">✕</button>
@@ -321,10 +388,23 @@
         </div>
     </div>
 
+    <!-- Mobile File Action Sheet -->
+    <div class="modal-overlay" id="fmActionSheet">
+        <div class="modal modal-sm" role="dialog" aria-modal="true" aria-labelledby="fmSheetTitle">
+            <div class="modal-header">
+                <h3 id="fmSheetTitle" style="word-break:break-all;">File Actions</h3>
+                <button type="button" class="modal-close" aria-label="Close actions" onclick="closeModal('fmActionSheet')">✕</button>
+            </div>
+            <div class="modal-body">
+                <div class="fm-sheet-actions" id="fmSheetButtons"></div>
+            </div>
+        </div>
+    </div>
+
     <div class="toast-container" id="toastContainer"></div>
 
     <script src="/static/js/api.js"></script>
-    <script src="/static/js/app.js?v=glass2"></script>
+    <script src="/static/js/app.js?v=mob1"></script>
     <script>
         const defaultRoot = '{{.DefaultPath}}';
         let currentPath = defaultRoot || '/';
@@ -375,8 +455,10 @@
 
             // File list
             const body = document.getElementById('fileList');
+            const cards = document.getElementById('fileCards');
             if (r.items.length === 0) {
                 body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>Empty directory</p></div></td></tr>';
+                if (cards) cards.innerHTML = '<div class="empty-state"><p>Empty directory</p></div>';
                 return;
             }
             const selAll = document.getElementById('fmSelectAll');
@@ -409,6 +491,25 @@
                     </td>
                 </tr>`;
             }).join('');
+
+            if (cards) {
+                cards.innerHTML = r.items.map(f => {
+                    const icon = getFileIcon(f.extension, f.is_dir);
+                    const meta = (f.is_dir ? 'folder' : formatBytes(f.size)) + ' · ' + (f.mode || '');
+                    const pSafe = escHtml(f.path);
+                    const nSafe = escHtml(f.name);
+                    const openAct = f.is_dir ? 'dir' : 'edit';
+                    const isZip = !f.is_dir && (f.extension || '').toLowerCase() === 'zip';
+                    return `<div class="fm-row-card">
+                        <div class="fm-row-tile">${icon}</div>
+                        <button type="button" class="fm-row-main fm-open-btn" data-act="${openAct}" data-path="${pSafe}">
+                            <span class="fm-row-name">${nSafe}${f.is_symlink ? ' →' : ''}</span>
+                            <span class="fm-row-meta">${escHtml(meta)}</span>
+                        </button>
+                        <button type="button" class="fm-more-btn fm-sheet-trigger" data-path="${pSafe}" data-name="${nSafe}" data-dir="${f.is_dir ? '1' : '0'}" data-zip="${isZip ? '1' : '0'}" aria-label="Actions for ${nSafe}">⋯</button>
+                    </div>`;
+                }).join('');
+            }
             lucide.createIcons();
         }
 
@@ -453,7 +554,40 @@
             }
         }
 
+        function openFileActionSheet(path, name, isDir, isZip) {
+            document.getElementById('fmSheetTitle').textContent = name;
+            const pSafe = escHtml(path);
+            const nSafe = escHtml(name);
+            const wrap = document.getElementById('fmSheetButtons');
+            wrap.innerHTML =
+                `<button type="button" class="btn btn-ghost fm-sheet-act" data-act="${isDir ? 'dir' : 'edit'}" data-path="${pSafe}" data-name="${nSafe}">${isDir ? 'Open Folder' : 'Edit File'}</button>` +
+                (isZip ? `<button type="button" class="btn btn-ghost fm-sheet-act" data-act="unzip" data-path="${pSafe}" data-name="${nSafe}">Extract Zip Archive</button>` : '') +
+                `<button type="button" class="btn btn-ghost fm-sheet-act" data-act="zip" data-path="${pSafe}" data-name="${nSafe}">Compress to .zip</button>` +
+                `<button type="button" class="btn btn-ghost fm-sheet-act" data-act="rename" data-path="${pSafe}" data-name="${nSafe}">Rename</button>` +
+                `<button type="button" class="btn btn-ghost fm-sheet-act" data-act="download" data-path="${pSafe}" data-name="${nSafe}">Download</button>` +
+                `<button type="button" class="btn btn-danger fm-sheet-act" data-act="delete" data-path="${pSafe}" data-name="${nSafe}">Delete</button>`;
+            document.getElementById('fmActionSheet').classList.add('active');
+        }
+
         document.addEventListener('click', (e) => {
+            const trig = e.target.closest('.fm-sheet-trigger');
+            if (trig) {
+                openFileActionSheet(trig.dataset.path, trig.dataset.name, trig.dataset.dir === '1', trig.dataset.zip === '1');
+                return;
+            }
+            const sheetAct = e.target.closest('.fm-sheet-act');
+            if (sheetAct) {
+                closeModal('fmActionSheet');
+                const act = sheetAct.dataset.act;
+                if (act === 'dir') loadDir(sheetAct.dataset.path);
+                else if (act === 'edit') editFile(sheetAct.dataset.path);
+                else if (act === 'rename') showRenameModal(sheetAct.dataset.path, sheetAct.dataset.name);
+                else if (act === 'zip') zipSingle(sheetAct.dataset.path, sheetAct.dataset.name);
+                else if (act === 'unzip') showUnzipModal(sheetAct.dataset.path);
+                else if (act === 'download') downloadItem(sheetAct.dataset.path);
+                else if (act === 'delete') deleteItem(sheetAct.dataset.path, sheetAct.dataset.name);
+                return;
+            }
             const openBtn = e.target.closest('.fm-open-btn');
             if (openBtn) {
                 e.preventDefault();
@@ -574,8 +708,10 @@
             if (!data.success) { showToast(data.error, 'error'); return; }
 
             const body = document.getElementById('fileList');
+            const cards = document.getElementById('fileCards');
             if (!data.data || data.data.length === 0) {
                 body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>No results for "' + escHtml(query) + '"</p></div></td></tr>';
+                if (cards) cards.innerHTML = '<div class="empty-state"><p>No results for "' + escHtml(query) + '"</p></div>';
                 return;
             }
             body.innerHTML = data.data.map(f => `<tr>
@@ -586,6 +722,19 @@
                 <td style="color:var(--text-muted); font-size:0.8rem;">${escHtml(f.mod_time || '')}</td>
                 <td><span style="font-size:0.75rem; color:var(--text-muted);">${escHtml(f.path)}</span></td>
             </tr>`).join('');
+            if (cards) {
+                cards.innerHTML = data.data.map(f => {
+                    const pSafe = escHtml(f.path);
+                    const nSafe = escHtml(f.name);
+                    return `<div class="fm-row-card">
+                        <div class="fm-row-tile">${getFileIcon(f.extension, f.is_dir)}</div>
+                        <button type="button" class="fm-row-main fm-open-btn" data-act="${f.is_dir ? 'dir' : 'edit'}" data-path="${pSafe}">
+                            <span class="fm-row-name">${nSafe}</span>
+                            <span class="fm-row-meta">${pSafe}</span>
+                        </button>
+                    </div>`;
+                }).join('');
+            }
             lucide.createIcons();
         }
 
