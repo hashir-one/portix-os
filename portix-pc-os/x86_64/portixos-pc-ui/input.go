@@ -26,16 +26,21 @@ const (
 	keyEnter      = 28
 	keyLeftShift  = 42
 	keyRightShift = 54
+	keyCapsLock   = 58
 	keyKpEnter    = 96
 	keyUp         = 103
+	keyPageUp     = 104
 	keyLeft       = 105
 	keyRight      = 106
 	keyDown       = 108
+	keyPageDown   = 109
+	keyDelete     = 111
 	btnLeft       = 272
 	btnTouch      = 330
 
-	relX = 0
-	relY = 1
+	relX     = 0
+	relY     = 1
+	relWheel = 8
 
 	absX   = 0
 	absY   = 1
@@ -70,6 +75,7 @@ type InputManager struct {
 	maxW       int
 	maxH       int
 	shiftDown  bool
+	capsLock   bool
 	lastMoveAt time.Time
 	files      []*os.File
 	stop       chan struct{}
@@ -161,8 +167,22 @@ func mapAbs(val, minV, maxV int32, span int) int {
 	return int(int64(val-minV) * int64(span-1) / int64(maxV-minV))
 }
 
+func touchpadDelta(cur, prev int32, hasPrev bool, span int32, screenDim int) (int, bool) {
+	if !hasPrev || span <= 0 {
+		return 0, true
+	}
+	d := int(float64(cur-prev) * float64(screenDim) / float64(span) * 1.35)
+	if d > 120 {
+		d = 120
+	} else if d < -120 {
+		d = -120
+	}
+	return d, true
+}
+
 func (im *InputManager) readLoop(f *os.File) {
-	// Query absolute coordinate bounds (VMware VMMouse, VirtualBox, QEMU usb-tablet, touchpads)
+	// Detect laptop touchpads (ALPS/Synaptics) vs absolute VM tablets (VMMouse/usb-tablet)
+	isPad := isTouchpadDevice(f)
 	minX, maxX, hasAbsX := getAbsRange(f, absX)
 	minY, maxY, hasAbsY := getAbsRange(f, absY)
 	if !hasAbsX {
@@ -171,6 +191,9 @@ func (im *InputManager) readLoop(f *os.File) {
 	if !hasAbsY {
 		minY, maxY, hasAbsY = getAbsRange(f, absMTY)
 	}
+	var prevPX, prevPY int32
+	hasPX, hasPY := false, false
+	spanX, spanY := maxX-minX, maxY-minY
 
 	// Linux 64-bit struct input_event is 24 bytes: sec(8), usec(8), type(2), code(2), value(4)
 	buf := make([]byte, 24)
@@ -187,13 +210,25 @@ func (im *InputManager) readLoop(f *os.File) {
 		case evAbs:
 			if (code == absX || code == absMTX) && hasAbsX {
 				im.mu.Lock()
-				im.curX = mapAbs(val, minX, maxX, im.maxW)
+				if isPad {
+					dx, _ := touchpadDelta(val, prevPX, hasPX, spanX, im.maxW)
+					prevPX, hasPX = val, true
+					im.curX = max(0, min(im.maxW-1, im.curX+dx))
+				} else {
+					im.curX = mapAbs(val, minX, maxX, im.maxW)
+				}
 				cx, cy := im.curX, im.curY
 				im.mu.Unlock()
 				im.emitMove(cx, cy)
 			} else if (code == absY || code == absMTY) && hasAbsY {
 				im.mu.Lock()
-				im.curY = mapAbs(val, minY, maxY, im.maxH)
+				if isPad {
+					dy, _ := touchpadDelta(val, prevPY, hasPY, spanY, im.maxH)
+					prevPY, hasPY = val, true
+					im.curY = max(0, min(im.maxH-1, im.curY+dy))
+				} else {
+					im.curY = mapAbs(val, minY, maxY, im.maxH)
+				}
 				cx, cy := im.curX, im.curY
 				im.mu.Unlock()
 				im.emitMove(cx, cy)
@@ -209,6 +244,12 @@ func (im *InputManager) readLoop(f *os.File) {
 				cx, cy := im.curX, im.curY
 				im.mu.Unlock()
 				im.emitMove(cx, cy)
+			} else if code == relWheel && val != 0 {
+				dir := "scroll-up"
+				if val < 0 {
+					dir = "scroll-down"
+				}
+				im.emit(InputEvent{Kind: "key", Key: dir})
 			}
 		case evKey:
 			if code == keyLeftShift || code == keyRightShift {
@@ -217,10 +258,20 @@ func (im *InputManager) readLoop(f *os.File) {
 				im.mu.Unlock()
 				continue
 			}
+			if code == keyCapsLock && val == 1 {
+				im.mu.Lock()
+				im.capsLock = !im.capsLock
+				im.mu.Unlock()
+				continue
+			}
+			if code == btnTouch && val == 0 {
+				hasPX, hasPY = false, false
+				continue
+			}
 			if val == 0 {
 				continue // key release
 			}
-			if (code == btnLeft || code == btnTouch) && val == 1 {
+			if (code == btnLeft || (code == btnTouch && !isPad)) && val == 1 {
 				cx, cy := im.Cursor()
 				im.emit(InputEvent{Kind: "click", X: cx, Y: cy})
 				continue
@@ -234,6 +285,12 @@ func (im *InputManager) readLoop(f *os.File) {
 				im.emit(InputEvent{Kind: "key", Key: "left"})
 			case keyRight:
 				im.emit(InputEvent{Kind: "key", Key: "right"})
+			case keyPageUp:
+				im.emit(InputEvent{Kind: "key", Key: "scroll-up"})
+			case keyPageDown:
+				im.emit(InputEvent{Kind: "key", Key: "scroll-down"})
+			case keyDelete:
+				im.emit(InputEvent{Kind: "key", Key: "delete"})
 			case keyEnter, keyKpEnter:
 				im.emit(InputEvent{Kind: "key", Key: "enter"})
 			case keyTab:
@@ -252,12 +309,16 @@ func (im *InputManager) readLoop(f *os.File) {
 			default:
 				im.mu.Lock()
 				sh := im.shiftDown
+				cl := im.capsLock
 				im.mu.Unlock()
 				if sh {
 					if r, ok := keyShiftMap[code]; ok {
 						im.emit(InputEvent{Kind: "key", Key: string(r)})
 					}
 				} else if r, ok := keyCharMap[code]; ok {
+					if cl && r >= 'a' && r <= 'z' {
+						r -= 32
+					}
 					im.emit(InputEvent{Kind: "key", Key: string(r)})
 				}
 			}

@@ -18,28 +18,108 @@ const (
 	powerModeFile = "/etc/portix/power-mode"
 )
 
+// WifiStatus describes live wireless adapter, rfkill & diagnostic state.
+type WifiStatus struct {
+	Iface         string   `json:"iface"`
+	Chip          string   `json:"chip"`
+	Driver        string   `json:"driver"`
+	SoftBlocked   bool     `json:"soft_blocked"`
+	HardBlocked   bool     `json:"hard_blocked"`
+	ConnectedSSID string   `json:"connected_ssid"`
+	SignalDBm     int      `json:"signal_dbm"`
+	IP            string   `json:"ip"`
+	PowerSave     string   `json:"power_save"`
+	Diag          string   `json:"diag"`
+	SavedSSIDs    []string `json:"saved_ssids"`
+}
+
+// NetStatus describes live routing, DNS, mDNS, and NIC link info.
+type NetStatus struct {
+	Gateway string       `json:"gateway"`
+	DNS     string       `json:"dns"`
+	MDNS    bool         `json:"mdns"`
+	NICs    []NICDetail  `json:"nics"`
+}
+
+type NICDetail struct {
+	Name  string `json:"name"`
+	Up    bool   `json:"up"`
+	Wifi  bool   `json:"wifi"`
+	IP    string `json:"ip"`
+	CIDR  string `json:"cidr"`
+	Speed string `json:"speed"`
+	WoL   string `json:"wol"`
+	Mode  string `json:"mode"`
+}
+
+type NetTestResult struct {
+	Gateway bool `json:"gateway"`
+	DNS     bool `json:"dns"`
+	HTTPS   bool `json:"https"`
+}
+
+// HostSettings stores editable post-setup OS settings.
+type HostSettings struct {
+	Hostname     string `json:"hostname"`
+	Timezone     string `json:"timezone"`
+	Keymap       string `json:"keymap"`
+	ClockFmt     string `json:"clock_fmt"`
+	LidPolicy    string `json:"lid_policy"`
+	PowerMode    string `json:"power_mode"`
+	Brightness   int    `json:"brightness"`
+	IdleBlankSec int    `json:"idle_blank_sec"`
+	BatteryCap   int    `json:"battery_cap"`
+	Profile      string `json:"profile"`
+	Firewall     bool   `json:"firewall"`
+	SSHPwAuth    bool   `json:"ssh_pw_auth"`
+	SSHEnabled   bool   `json:"ssh_enabled"`
+	MDNS         bool   `json:"mdns"`
+	NTPSynced    bool   `json:"ntp_synced"`
+}
+
+// ExtPart describes an attachable/removable USB storage partition.
+type ExtPart struct {
+	Path   string
+	Label  string
+	FSType string
+	SizeG  float64
+	Mount  string
+}
+
 // SysSnapshot captures live PC/laptop metrics for the Server HUD.
 type SysSnapshot struct {
-	Hostname   string
-	CPUModel   string
-	CPUCores   int
-	CPUPct     float64
-	TempC      int
-	MemTotalMB uint64
-	MemUsedMB  uint64
-	ZramMB     uint64
-	DiskTotalG float64
-	DiskUsedG  float64
-	PrimaryIP  string
-	PrimaryNIC string
-	Uptime     string
-	ACOnline   bool
-	BatteryPct int
-	LidPolicy  string // server | ignore | suspend
-	PowerMode  string // eco | balanced | turbo | auto
-	Services   []ServiceState
-	Disks      []DiskItem
-	Logs       []string
+	Hostname      string
+	CPUModel      string
+	CPUCores      int
+	CPUPct        float64
+	CPUMHz        int
+	TempC         int
+	MemTotalMB    uint64
+	MemUsedMB     uint64
+	ZramMB        uint64
+	DiskTotalG    float64
+	DiskUsedG     float64
+	DiskReadMBs   float64
+	DiskWriteMBs  float64
+	NetRxKBs      float64
+	NetTxKBs      float64
+	PrimaryIP     string
+	PrimaryNIC    string
+	Uptime        string
+	ACOnline      bool
+	BatteryPct    int
+	BatteryHealth int
+	BatteryMV     int
+	BatteryStatus string
+	LidPolicy     string // server | ignore | suspend
+	PowerMode     string // eco | balanced | turbo | auto
+	Wifi          WifiStatus
+	Net           NetStatus
+	Settings      HostSettings
+	ExtParts      []ExtPart
+	Services      []ServiceState
+	Disks         []DiskItem
+	Logs          []string
 }
 
 type ServiceState struct {
@@ -61,41 +141,90 @@ type DiskItem struct {
 
 var coreServices = []string{
 	"portix", "portix-panel-tunnel", "portix-apps-tunnel",
-	"nginx", "php-fpm83", "mariadb", "docker", "sshd", "fail2ban", "portixos-powerd",
+	"nginx", "php-fpm83", "mariadb", "docker", "sshd", "fail2ban", "portixos-powerd", "portixos-wifi", "avahi-daemon",
 }
 
 // DemoSnapshot powers headless PNG preview tests on Windows/WSL.
 func DemoSnapshot() SysSnapshot {
 	return SysSnapshot{
-		Hostname:   "toshiba-a505",
-		CPUModel:   "Intel Core 2 Duo T6600",
-		CPUCores:   2,
-		CPUPct:     14.2,
-		TempC:      46,
-		MemTotalMB: 3960,
-		MemUsedMB:  684,
-		ZramMB:     1980,
-		DiskTotalG: 29.3,
-		DiskUsedG:  2.1,
-		PrimaryIP:  "192.168.1.48",
-		PrimaryNIC: "eth0",
-		Uptime:     "2h 14m",
-		ACOnline:   true,
-		BatteryPct: 98,
-		LidPolicy:  "server",
-		PowerMode:  "balanced",
+		Hostname:      "toshiba-a505",
+		CPUModel:      "Intel Core 2 Duo T6600",
+		CPUCores:      2,
+		CPUPct:        18.4,
+		CPUMHz:        1830,
+		TempC:         46,
+		MemTotalMB:    3960,
+		MemUsedMB:     712,
+		ZramMB:        1980,
+		DiskTotalG:    57.3,
+		DiskUsedG:     2.4,
+		DiskReadMBs:   12.6,
+		DiskWriteMBs:  3.2,
+		NetRxKBs:      148.5,
+		NetTxKBs:      64.2,
+		PrimaryIP:     "192.168.1.48",
+		PrimaryNIC:    "wlan0",
+		Uptime:        "2h 14m",
+		ACOnline:      true,
+		BatteryPct:    98,
+		BatteryHealth: 86,
+		BatteryMV:     12380,
+		BatteryStatus: "Charging",
+		LidPolicy:     "server",
+		PowerMode:     "balanced",
+		Wifi: WifiStatus{
+			Iface:         "wlan0",
+			Chip:          "Realtek RTL8191SEvB Wireless LAN",
+			Driver:        "rtl8192se",
+			ConnectedSSID: "HomeFiber-2.4G",
+			SignalDBm:     -54,
+			IP:            "192.168.1.48",
+			PowerSave:     "off",
+			SavedSSIDs:    []string{"HomeFiber-2.4G"},
+		},
+		Net: NetStatus{
+			Gateway: "192.168.1.1",
+			DNS:     "1.1.1.1, 8.8.8.8",
+			MDNS:    true,
+			NICs: []NICDetail{
+				{Name: "eth0", Up: false, Wifi: false, Speed: "100Mb/s", WoL: "off", Mode: "dhcp"},
+				{Name: "wlan0", Up: true, Wifi: true, IP: "192.168.1.48", CIDR: "192.168.1.48/24", Mode: "dhcp"},
+			},
+		},
+		Settings: HostSettings{
+			Hostname:     "toshiba-a505",
+			Timezone:     "Asia/Kolkata",
+			Keymap:       "us",
+			ClockFmt:     "24h",
+			LidPolicy:    "server",
+			PowerMode:    "balanced",
+			Brightness:   75,
+			IdleBlankSec: 300,
+			BatteryCap:   80,
+			Profile:      "full",
+			Firewall:     true,
+			SSHPwAuth:    true,
+			SSHEnabled:   true,
+			MDNS:         true,
+			NTPSynced:    true,
+		},
+		ExtParts: []ExtPart{
+			{Path: "/dev/sdc1", Label: "BACKUP_NTFS", FSType: "ntfs", SizeG: 128.0, Mount: "/mnt/usb/sdc1"},
+		},
 		Services: []ServiceState{
 			{"portix", true}, {"portix-panel-tunnel", true}, {"portix-apps-tunnel", true},
 			{"nginx", true}, {"php-fpm83", true}, {"mariadb", true},
 			{"docker", true}, {"sshd", true}, {"fail2ban", true}, {"portixos-powerd", true},
+			{"portixos-wifi", true}, {"avahi-daemon", true},
 		},
 		Disks: []DiskItem{
-			{Path: "/dev/sdb", Model: "SanDisk Ultra USB 3.0", SizeBytes: 32 << 30, Tran: "usb", Mount: "/", Smart: "ACTIVE", TempC: 34, IsBoot: true},
+			{Path: "/dev/sdb", Model: "SanDisk Ultra USB 3.0", SizeBytes: 60 << 30, Tran: "usb", Mount: "/", Smart: "ACTIVE", TempC: 34, IsBoot: true},
 			{Path: "/dev/sda", Model: "Toshiba MK5055GSX", SizeBytes: 500 << 30, Tran: "sata", Mount: "", Smart: "PASSED", TempC: 37, IsBoot: false},
 		},
 		Logs: []string{
+			"[INF] portixos-wifi: wlan0 up (rtl8192se, fw=rtl8192sefw.bin.zst, power_save=off)",
 			"[INF] portixos-pc-early: applied portix-seed.env (hostname=toshiba-a505)",
-			"[INF] portixos-pc-early: expanded /dev/sdb2 ext4 -> 29.3 GB OK",
+			"[INF] portixos-pc-early: expanded /dev/sdb2 ext4 -> 57.3 GB OK",
 			"[INF] acpid: lid-close protection active (policy=server, backlight=0%)",
 			"[INF] cloudflared: tunnel panel registered 4/4 connections (protocol=quic)",
 			"[INF] portixos-firewall-pc: multi-NIC PORTIX_INPUT active on eth0, wlan0",
@@ -103,33 +232,424 @@ func DemoSnapshot() SysSnapshot {
 	}
 }
 
-var lastCPUIdle, lastCPUTot uint64
+var (
+	lastCPUIdle, lastCPUTot  uint64
+	lastDiskReadS, lastDiskWriteS uint64
+	lastDiskSampleAt         time.Time
+	lastNetRxB, lastNetTxB   uint64
+	lastNetSampleAt          time.Time
+)
 
-// CollectSnapshot reads real Linux /proc, /sys, OpenRC, and smartctl stats.
-func CollectSnapshot() SysSnapshot {
-	s := SysSnapshot{
-		LidPolicy: readTrim(lidPolicyFile, "server"),
-		PowerMode: readTrim(powerModeFile, "balanced"),
-		Uptime:    readUptime(),
+// CollectFastMetrics reads pure /proc + /sys telemetry with ZERO subprocess forks (<0.5ms!).
+func CollectFastMetrics(prev SysSnapshot) SysSnapshot {
+	s := prev
+	s.LidPolicy = readTrim(lidPolicyFile, "server")
+	s.PowerMode = readTrim(powerModeFile, "balanced")
+	s.Uptime = readUptime()
+	if hn, err := os.Hostname(); err == nil && hn != "" {
+		s.Hostname = hn
 	}
-	s.Hostname, _ = os.Hostname()
-	if s.Hostname == "" {
-		s.Hostname = "portix-pc"
+	if s.CPUModel == "" {
+		s.CPUModel, s.CPUCores = readCPUInfo()
 	}
-	s.CPUModel, s.CPUCores = readCPUInfo()
 	s.CPUPct = readCPUPct()
+	s.CPUMHz = readCPUFreqMHz()
 	s.TempC = readMaxTemp()
 	s.MemTotalMB, s.MemUsedMB, s.ZramMB = readMemMB()
 	s.DiskTotalG, s.DiskUsedG = readRootDiskGB()
+	s.DiskReadMBs, s.DiskWriteMBs = readDiskIO()
+	s.NetRxKBs, s.NetTxKBs = readNetThroughput()
 	s.PrimaryNIC, s.PrimaryIP = readPrimaryIP()
 	s.ACOnline, s.BatteryPct = readPowerSupply()
-	for _, svc := range coreServices {
-		_, err := exec.Command("rc-service", svc, "status").CombinedOutput()
-		s.Services = append(s.Services, ServiceState{Name: svc, Active: err == nil})
+	s.BatteryHealth, s.BatteryMV, s.BatteryStatus = readBatteryHealth()
+	return s
+}
+
+func readCPUFreqMHz() int {
+	b, err := os.ReadFile("/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq")
+	if err != nil {
+		return 0
 	}
+	khz, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || khz <= 0 {
+		return 0
+	}
+	return khz / 1000
+}
+
+func readDiskIO() (readMBs, writeMBs float64) {
+	b, err := os.ReadFile("/proc/diskstats")
+	if err != nil {
+		return 0, 0
+	}
+	var rs, ws uint64
+	for _, ln := range strings.Split(string(b), "\n") {
+		f := strings.Fields(ln)
+		if len(f) < 10 {
+			continue
+		}
+		name := f[2]
+		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "zram") || strings.HasPrefix(name, "sr") {
+			continue
+		}
+		// Count whole disks only (sda, sdb, nvme0n1) to avoid double counting partitions
+		if len(name) == 3 && (strings.HasPrefix(name, "sd") || strings.HasPrefix(name, "vd")) ||
+			(strings.HasPrefix(name, "nvme") && !strings.Contains(name, "p")) {
+			r, _ := strconv.ParseUint(f[5], 10, 64)
+			w, _ := strconv.ParseUint(f[9], 10, 64)
+			rs += r
+			ws += w
+		}
+	}
+	now := time.Now()
+	dt := now.Sub(lastDiskSampleAt).Seconds()
+	if !lastDiskSampleAt.IsZero() && dt > 0.1 {
+		if rs >= lastDiskReadS {
+			readMBs = float64(rs-lastDiskReadS) * 512.0 / (1024 * 1024) / dt
+		}
+		if ws >= lastDiskWriteS {
+			writeMBs = float64(ws-lastDiskWriteS) * 512.0 / (1024 * 1024) / dt
+		}
+	}
+	lastDiskReadS, lastDiskWriteS, lastDiskSampleAt = rs, ws, now
+	return readMBs, writeMBs
+}
+
+func readNetThroughput() (rxKBs, txKBs float64) {
+	b, err := os.ReadFile("/proc/net/dev")
+	if err != nil {
+		return 0, 0
+	}
+	var rx, tx uint64
+	for _, ln := range strings.Split(string(b), "\n") {
+		if !strings.Contains(ln, ":") {
+			continue
+		}
+		parts := strings.SplitN(ln, ":", 2)
+		name := strings.TrimSpace(parts[0])
+		if name == "lo" || strings.HasPrefix(name, "docker") || strings.HasPrefix(name, "br-") || strings.HasPrefix(name, "veth") {
+			continue
+		}
+		f := strings.Fields(parts[1])
+		if len(f) < 9 {
+			continue
+		}
+		rb, _ := strconv.ParseUint(f[0], 10, 64)
+		tb, _ := strconv.ParseUint(f[8], 10, 64)
+		rx += rb
+		tx += tb
+	}
+	now := time.Now()
+	dt := now.Sub(lastNetSampleAt).Seconds()
+	if !lastNetSampleAt.IsZero() && dt > 0.1 {
+		if rx >= lastNetRxB {
+			rxKBs = float64(rx-lastNetRxB) / 1024.0 / dt
+		}
+		if tx >= lastNetTxB {
+			txKBs = float64(tx-lastNetTxB) / 1024.0 / dt
+		}
+	}
+	lastNetRxB, lastNetTxB, lastNetSampleAt = rx, tx, now
+	return rxKBs, txKBs
+}
+
+func readBatteryHealth() (healthPct int, mv int, status string) {
+	healthPct = -1
+	dirs, _ := filepath.Glob("/sys/class/power_supply/BAT*")
+	if len(dirs) == 0 {
+		return -1, 0, ""
+	}
+	d := dirs[0]
+	status = readTrim(filepath.Join(d, "status"), "")
+	if uv, err := strconv.Atoi(readTrim(filepath.Join(d, "voltage_now"), "0")); err == nil && uv > 0 {
+		mv = uv / 1000
+	}
+	ef, _ := strconv.ParseInt(readTrim(filepath.Join(d, "energy_full"), "0"), 10, 64)
+	ed, _ := strconv.ParseInt(readTrim(filepath.Join(d, "energy_full_design"), "0"), 10, 64)
+	if ed <= 0 {
+		ef, _ = strconv.ParseInt(readTrim(filepath.Join(d, "charge_full"), "0"), 10, 64)
+		ed, _ = strconv.ParseInt(readTrim(filepath.Join(d, "charge_full_design"), "0"), 10, 64)
+	}
+	if ed > 0 && ef > 0 {
+		healthPct = int(ef * 100 / ed)
+		if healthPct > 100 {
+			healthPct = 100
+		}
+	}
+	return healthPct, mv, status
+}
+
+// CollectServiceStates gathers all OpenRC service states in a SINGLE fork (`rc-status --servicelist`).
+func CollectServiceStates() []ServiceState {
+	activeMap := map[string]bool{}
+	out, err := exec.Command("rc-status", "--servicelist").Output()
+	if err == nil {
+		for _, ln := range strings.Split(string(out), "\n") {
+			f := strings.Fields(ln)
+			if len(f) >= 2 && strings.Contains(ln, "started") {
+				activeMap[f[0]] = true
+			}
+		}
+	} else {
+		for _, svc := range coreServices {
+			_, serr := exec.Command("rc-service", svc, "status").CombinedOutput()
+			activeMap[svc] = serr == nil
+		}
+	}
+	res := make([]ServiceState, 0, len(coreServices))
+	for _, svc := range coreServices {
+		res = append(res, ServiceState{Name: svc, Active: activeMap[svc]})
+	}
+	return res
+}
+
+// CollectSnapshot reads initial full telemetry (used once at startup / wizard / tests).
+func CollectSnapshot() SysSnapshot {
+	s := CollectFastMetrics(SysSnapshot{})
+	s.Services = CollectServiceStates()
 	s.Disks = ListBlockDisks()
+	s.Wifi = CollectWifiStatus()
+	s.Net = CollectNetStatus()
+	s.Settings = CollectHostSettings()
 	s.Logs = ReadLogTail(12)
 	return s
+}
+
+func runCtl(args ...string) ([]byte, error) {
+	return exec.Command("/usr/local/bin/portixos-ctl", args...).CombinedOutput()
+}
+
+// ParseWifiStatusJSON parses `portixos-ctl wifi status` output safely.
+func ParseWifiStatusJSON(raw []byte) WifiStatus {
+	var ws WifiStatus
+	_ = json.Unmarshal(raw, &ws)
+	return ws
+}
+
+// ParseIwScanJSON parses `portixos-ctl wifi scan` JSON output sorted strongest-first.
+func ParseIwScanJSON(raw []byte) []WifiNet {
+	var parsed []struct {
+		SSID      string `json:"ssid"`
+		SignalDBm int    `json:"signal_dbm"`
+		Secured   bool   `json:"secured"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	out := make([]WifiNet, 0, len(parsed))
+	for _, p := range parsed {
+		if strings.TrimSpace(p.SSID) == "" {
+			continue
+		}
+		out = append(out, WifiNet{SSID: p.SSID, SignalDBm: p.SignalDBm, Secured: p.Secured})
+	}
+	// Sort strongest signal first
+	for i := 0; i < len(out); i++ {
+		for j := i + 1; j < len(out); j++ {
+			if out[j].SignalDBm > out[i].SignalDBm {
+				out[i], out[j] = out[j], out[i]
+			}
+		}
+	}
+	return out
+}
+
+func CollectWifiStatus() WifiStatus {
+	out, err := exec.Command("/usr/local/bin/portixos-ctl", "wifi", "status").Output()
+	if err == nil && len(out) > 0 {
+		return ParseWifiStatusJSON(out)
+	}
+	return WifiStatus{Iface: FindWifiIface()}
+}
+
+func CollectNetStatus() NetStatus {
+	out, err := exec.Command("/usr/local/bin/portixos-ctl", "net", "status").Output()
+	var ns NetStatus
+	if err == nil && json.Unmarshal(out, &ns) == nil {
+		return ns
+	}
+	for _, n := range ListNICs() {
+		ns.NICs = append(ns.NICs, NICDetail{Name: n.Name, Up: n.Up, IP: n.IP, Wifi: strings.HasPrefix(n.Name, "wl")})
+	}
+	return ns
+}
+
+func CollectHostSettings() HostSettings {
+	out, err := exec.Command("/usr/local/bin/portixos-ctl", "sys", "get").Output()
+	var hs HostSettings
+	if err == nil && json.Unmarshal(out, &hs) == nil {
+		return hs
+	}
+	hn, _ := os.Hostname()
+	return HostSettings{
+		Hostname:     hn,
+		Timezone:     readTrim("/etc/portix/timezone", "UTC"),
+		Keymap:       readTrim("/etc/portix/keymap", "us"),
+		ClockFmt:     readTrim("/etc/portix/clock-fmt", "24h"),
+		LidPolicy:    readTrim(lidPolicyFile, "server"),
+		PowerMode:    readTrim(powerModeFile, "balanced"),
+		Brightness:   75,
+		IdleBlankSec: 300,
+		BatteryCap:   80,
+		Profile:      readTrim("/etc/portix/profile", "full"),
+		Firewall:     true,
+		SSHPwAuth:    true,
+		SSHEnabled:   true,
+		MDNS:         true,
+	}
+}
+
+func ListExtPartitions() []ExtPart {
+	out, err := exec.Command("lsblk", "-J", "-b", "-o", "NAME,PATH,LABEL,FSTYPE,SIZE,MOUNTPOINT,TRAN").Output()
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		BlockDevices []struct {
+			Name       string `json:"name"`
+			Path       string `json:"path"`
+			Label      string `json:"label"`
+			FSType     string `json:"fstype"`
+			Size       int64  `json:"size"`
+			MountPoint string `json:"mountpoint"`
+			Tran       string `json:"tran"`
+			Children   []struct {
+				Path       string `json:"path"`
+				Label      string `json:"label"`
+				FSType     string `json:"fstype"`
+				Size       int64  `json:"size"`
+				MountPoint string `json:"mountpoint"`
+			} `json:"children"`
+		} `json:"blockdevices"`
+	}
+	if json.Unmarshal(out, &parsed) != nil {
+		return nil
+	}
+	var parts []ExtPart
+	for _, d := range parsed.BlockDevices {
+		if d.Tran != "usb" {
+			continue
+		}
+		for _, ch := range d.Children {
+			if ch.MountPoint == "/" || ch.MountPoint == "/boot" || ch.Label == "BOOT" || ch.Label == "PORTIX_DATA" {
+				continue
+			}
+			if ch.FSType == "" {
+				continue
+			}
+			parts = append(parts, ExtPart{
+				Path:   ch.Path,
+				Label:  ch.Label,
+				FSType: ch.FSType,
+				SizeG:  float64(ch.Size) / float64(1<<30),
+				Mount:  ch.MountPoint,
+			})
+		}
+	}
+	return parts
+}
+
+func CtlWifiUnblock() error {
+	_, err := runCtl("wifi", "unblock")
+	return err
+}
+
+func CtlWifiDisconnect() error {
+	_, err := runCtl("wifi", "disconnect")
+	return err
+}
+
+func CtlWifiForget() error {
+	_, err := runCtl("wifi", "forget")
+	return err
+}
+
+func CtlWifiPowerSave(on bool) error {
+	v := "off"
+	if on {
+		v = "on"
+	}
+	_, err := runCtl("wifi", "powersave", v)
+	return err
+}
+
+func CtlNetTest() NetTestResult {
+	out, err := exec.Command("/usr/local/bin/portixos-ctl", "net", "test").Output()
+	var r NetTestResult
+	if err == nil {
+		_ = json.Unmarshal(out, &r)
+	}
+	return r
+}
+
+func CtlNetDHCP(iface string) error {
+	_, err := runCtl("net", "dhcp", iface)
+	return err
+}
+
+func CtlNetStatic(iface, cidr, gw, dns string) error {
+	_, err := runCtl("net", "static", iface, cidr, gw, dns)
+	return err
+}
+
+func CtlNetWoL(iface string, on bool) error {
+	v := "off"
+	if on {
+		v = "on"
+	}
+	_, err := runCtl("net", "wol", iface, v)
+	return err
+}
+
+func CtlSysSet(key, val string) error {
+	out, err := runCtl("sys", "set", key, val)
+	if err != nil {
+		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func CtlPasswd(pw string) error {
+	cmd := exec.Command("/usr/local/bin/portixos-ctl", "sys", "passwd")
+	cmd.Stdin = strings.NewReader(pw + "\n")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func CtlStorageMount(dev string) (string, error) {
+	out, err := runCtl("storage", "mount", dev)
+	return strings.TrimSpace(string(out)), err
+}
+
+func CtlStorageUnmount(dev string) error {
+	_, err := runCtl("storage", "unmount", dev)
+	return err
+}
+
+func CtlStorageClean() error {
+	_, err := runCtl("storage", "clean")
+	return err
+}
+
+func CtlBackupCreate() (string, error) {
+	out, err := runCtl("backup")
+	return strings.TrimSpace(string(out)), err
+}
+
+func CtlUpdatesCheck() string {
+	out, err := runCtl("updates", "check")
+	if err != nil {
+		return "?"
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func CtlDiag() (string, error) {
+	out, err := runCtl("diag")
+	return strings.TrimSpace(string(out)), err
 }
 
 func readTrim(path, fallback string) string {
@@ -476,12 +996,19 @@ func FindWifiIface() string {
 	return ""
 }
 
-// ScanWifiNetworks scans nearby SSIDs via `iw dev <iface> scan` (non-fatal if no Wi-Fi card).
+// ScanWifiNetworks unblocks rfkill, brings interface UP, and scans via portixos-ctl (non-fatal fallback to iw).
 func ScanWifiNetworks() []WifiNet {
+	if out, err := exec.Command("/usr/local/bin/portixos-ctl", "wifi", "scan").Output(); err == nil && len(out) > 0 {
+		if list := ParseIwScanJSON(out); list != nil {
+			return list
+		}
+	}
 	iface := FindWifiIface()
 	if iface == "" {
 		return nil
 	}
+	_ = exec.Command("rfkill", "unblock", "wifi").Run()
+	_ = exec.Command("ip", "link", "set", iface, "up").Run()
 	out, err := exec.Command("iw", "dev", iface, "scan").Output()
 	if err != nil {
 		return nil
@@ -519,25 +1046,64 @@ func ScanWifiNetworks() []WifiNet {
 	for _, v := range seen {
 		list = append(list, v)
 	}
+	for i := 0; i < len(list); i++ {
+		for j := i + 1; j < len(list); j++ {
+			if list[j].SignalDBm > list[i].SignalDBm {
+				list[i], list[j] = list[j], list[i]
+			}
+		}
+	}
 	return list
 }
 
-// ConnectWifi writes wpa_supplicant.conf safely via wpa_passphrase and triggers dhcpcd.
+// ConnectWifi delegates to portixos-ctl (persistent, strips #psk=, supports hidden SSID & dhcpcd/udhcpc).
 func ConnectWifi(ssid, psk string) error {
+	return ConnectWifiHidden(ssid, psk, false)
+}
+
+func ConnectWifiHidden(ssid, psk string, hidden bool) error {
+	args := []string{"wifi", "connect", ssid, psk}
+	if hidden {
+		args = append(args, "--hidden")
+	}
+	if _, err := os.Stat("/usr/local/bin/portixos-ctl"); err == nil {
+		out, cerr := runCtl(args...)
+		if cerr != nil {
+			return fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
 	iface := FindWifiIface()
 	if iface == "" {
 		return fmt.Errorf("no wireless adapter found")
 	}
+	_ = exec.Command("rfkill", "unblock", "wifi").Run()
+	_ = exec.Command("ip", "link", "set", iface, "up").Run()
 	_ = os.MkdirAll("/etc/wpa_supplicant", 0700)
 	var conf []byte
 	if psk == "" {
-		conf = []byte(fmt.Sprintf("network={\n  ssid=%q\n  key_mgmt=NONE\n}\n", ssid))
+		h := ""
+		if hidden {
+			h = "  scan_ssid=1\n"
+		}
+		conf = []byte(fmt.Sprintf("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n  ssid=%q\n  key_mgmt=NONE\n%s}\n", ssid, h))
 	} else {
 		out, err := exec.Command("wpa_passphrase", ssid, psk).Output()
 		if err != nil {
 			return fmt.Errorf("wpa_passphrase failed: %w", err)
 		}
-		conf = out
+		var sb strings.Builder
+		sb.WriteString("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\n")
+		for _, ln := range strings.Split(string(out), "\n") {
+			if strings.Contains(ln, "#psk=") {
+				continue
+			}
+			sb.WriteString(ln + "\n")
+			if hidden && strings.Contains(ln, "psk=") {
+				sb.WriteString("    scan_ssid=1\n")
+			}
+		}
+		conf = []byte(sb.String())
 	}
 	if err := os.WriteFile("/etc/wpa_supplicant/wpa_supplicant.conf", conf, 0600); err != nil {
 		return err
@@ -590,6 +1156,22 @@ func PasswordStrength(pw string) (score int, label string) {
 
 // ReadLogTailSource returns the tail of a specific PortixOS log source.
 func ReadLogTailSource(source string, maxLines int) []string {
+	if source == "dmesg" {
+		out, err := exec.Command("dmesg").Output()
+		if err != nil {
+			return []string{"[INF] dmesg unavailable."}
+		}
+		var lines []string
+		for _, ln := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if t := strings.TrimSpace(ln); t != "" {
+				lines = append(lines, t)
+			}
+		}
+		if len(lines) > maxLines {
+			lines = lines[len(lines)-maxLines:]
+		}
+		return lines
+	}
 	var path string
 	switch source {
 	case "nginx":
@@ -598,6 +1180,8 @@ func ReadLogTailSource(source string, maxLines int) []string {
 		path = "/var/log/portix/tunnel-panel.log"
 	case "apps-tunnel":
 		path = "/var/log/portix/tunnel-apps.log"
+	case "wifi":
+		path = "/run/portixos-wifi-diag"
 	case "system":
 		path = "/var/log/messages"
 	default:

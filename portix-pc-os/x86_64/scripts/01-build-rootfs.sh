@@ -62,6 +62,17 @@ chroot "$RF" apk add --no-cache $PKGS || {
     done
 }
 
+# Ensure Alpine 3.21 split firmware for Toshiba A505-S6980 RTL8191SE & rfkill are really present
+if ! ls "$RF"/lib/firmware/rtlwifi/rtl8192sefw.bin* >/dev/null 2>&1; then
+    echo "ERROR: linux-firmware-rtlwifi missing rtl8192sefw.bin* (required for Toshiba A505-S6980!)" >&2
+    exit 1
+fi
+if ! chroot "$RF" command -v rfkill >/dev/null 2>&1; then
+    echo "ERROR: rfkill missing (should come from util-linux-misc)" >&2
+    exit 1
+fi
+echo "[OK] Verified rtl8192sefw.bin* and rfkill inside rootfs."
+
 # Ensure initramfs includes ext4, vfat, usb_storage, uas, ahci, i915, virtio, vmwgfx, e1000, r8169, nvme, overlay, isofs, squashfs, loop
 mkdir -p "$RF/etc/mkinitfs/features.d"
 cat > "$RF/etc/mkinitfs/features.d/portix-live.modules" <<'EOF'
@@ -91,6 +102,7 @@ install -m 0755 "$CF_CACHE" "$RF/usr/local/bin/cloudflared"
 install -m 0755 "$SCRIPT_DIR/portixos-lid.sh" "$RF/usr/local/bin/portixos-lid"
 install -m 0755 "$SCRIPT_DIR/portixos-firewall-pc.sh" "$RF/usr/local/bin/portixos-firewall"
 install -m 0755 "$SCRIPT_DIR/portixos-powerd-pc.sh" "$RF/usr/local/bin/portixos-powerd"
+install -m 0755 "$SCRIPT_DIR/portixos-ctl.sh" "$RF/usr/local/bin/portixos-ctl"
 install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-install"
 [ -f "$TUNNEL_RUN_SH" ] && install -m 0755 "$TUNNEL_RUN_SH" "$RF/usr/local/bin/portixos-tunnel-run"
 [ -f "$BACKUP_SH" ] && install -m 0755 "$BACKUP_SH" "$RF/usr/local/bin/portixos-backup"
@@ -122,6 +134,76 @@ cat > "$RF/etc/hosts" <<'EOF'
 EOF
 echo "server" > "$RF/etc/portix/lid-policy"
 echo "balanced" > "$RF/etc/portix/power-mode"
+echo "75" > "$RF/etc/portix/screen-brightness"
+echo "300" > "$RF/etc/portix/idle-blank-sec"
+echo "24h" > "$RF/etc/portix/clock-fmt"
+echo "us" > "$RF/etc/portix/keymap"
+
+# Toshiba A505-S6980 RTL8191SE stability fix (prevents sleep drops) + Core 2 Duo thermal/cpufreq modules
+mkdir -p "$RF/etc/modprobe.d"
+cat > "$RF/etc/modprobe.d/rtl8192se.conf" <<'EOF'
+options rtl8192se swenc=1 fwlps=0 ips=0
+EOF
+touch "$RF/etc/modules"
+for mod in coretemp acpi-cpufreq; do
+    grep -qx "$mod" "$RF/etc/modules" 2>/dev/null || echo "$mod" >> "$RF/etc/modules"
+done
+# Keep RTC synced cleanly from chrony
+[ -f "$RF/etc/chrony/chrony.conf" ] && ! grep -q '^rtcsync' "$RF/etc/chrony/chrony.conf" && echo "rtcsync" >> "$RF/etc/chrony/chrony.conf"
+
+# OpenRC service: portixos-wifi (unblocks rfkill, waits for wl*, disables power_save, starts wpa_supplicant + DHCP/static)
+cat > "$RF/etc/init.d/portixos-wifi" <<'EOF'
+#!/sbin/openrc-run
+name="portixos-wifi"
+description="PortixOS PC Wi-Fi unblock, power-save off & auto-connect"
+depend() {
+    after udev-settle portixos-pc-early
+    before portix portix-panel-tunnel portix-apps-tunnel
+}
+start() {
+    ebegin "Initializing PortixOS PC Wi-Fi"
+    command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi 2>/dev/null || true
+    WL=""
+    i=0
+    while [ "$i" -lt 10 ]; do
+        for p in /sys/class/net/*; do
+            if [ -e "$p/wireless" ] || [ -e "$p/phy80211" ]; then
+                WL="$(basename "$p")"
+                break
+            fi
+        done
+        [ -n "$WL" ] && break
+        sleep 1
+        i=$((i + 1))
+    done
+    if [ -n "$WL" ]; then
+        ip link set "$WL" up 2>/dev/null || true
+        command -v iw >/dev/null 2>&1 && iw dev "$WL" set power_save off 2>/dev/null || true
+        if [ -s /etc/wpa_supplicant/wpa_supplicant.conf ]; then
+            grep -q '^ctrl_interface=' /etc/wpa_supplicant/wpa_supplicant.conf || {
+                tmp="/tmp/.wpa-boot.$$"
+                printf 'ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\n' > "$tmp"
+                cat /etc/wpa_supplicant/wpa_supplicant.conf >> "$tmp"
+                chmod 0600 "$tmp"
+                mv -f "$tmp" /etc/wpa_supplicant/wpa_supplicant.conf
+            }
+            killall wpa_supplicant 2>/dev/null || true
+            rm -f "/run/wpa_supplicant/$WL" 2>/dev/null || true
+            wpa_supplicant -B -i "$WL" -c /etc/wpa_supplicant/wpa_supplicant.conf -P /run/wpa_supplicant.pid 2>/dev/null || true
+            if [ -f "/etc/portix/static-net.$WL" ]; then
+                . "/etc/portix/static-net.$WL" 2>/dev/null || true
+                [ -n "${CIDR:-}" ] && ip addr replace "$CIDR" dev "$WL" 2>/dev/null || true
+                [ -n "${GW:-}" ] && ip route replace default via "$GW" 2>/dev/null || true
+            elif command -v dhcpcd >/dev/null 2>&1; then
+                dhcpcd -b "$WL" >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+    /usr/local/bin/portixos-ctl wifi status > /run/portixos-wifi-diag 2>/dev/null || true
+    eend 0
+}
+EOF
+chmod 0755 "$RF/etc/init.d/portixos-wifi"
 
 # Bind Portix Control Panel to 0.0.0.0:8443 for LAN access (still guarded by PORTIX_INPUT RFC1918 firewall!)
 cat > "$RF/etc/portix/config.json" <<'EOF'
@@ -335,7 +417,7 @@ fi
 for s in modules loopback sysctl hostname bootmisc syslog urandom acpid dhcpcd portixos-pc-early; do
     [ -e "$RF/etc/init.d/$s" ] && ln -sf "/etc/init.d/$s" "$RF/etc/runlevels/boot/$s"
 done
-for s in dbus avahi-daemon chronyd crond sshd fail2ban mariadb nginx php-fpm83 docker portix portix-panel-tunnel portix-apps-tunnel portixos-powerd local; do
+for s in dbus avahi-daemon chronyd crond sshd fail2ban portixos-wifi mariadb nginx php-fpm83 docker portix portix-panel-tunnel portix-apps-tunnel portixos-powerd local; do
     [ -e "$RF/etc/init.d/$s" ] && ln -sf "/etc/init.d/$s" "$RF/etc/runlevels/default/$s"
 done
 

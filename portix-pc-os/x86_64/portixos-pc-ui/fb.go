@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -136,18 +138,39 @@ func (fb *Framebuffer) Close() {
 	}
 }
 
-// IsLidClosed reports whether acpid flagged the laptop lid shut.
+var (
+	lidCacheMu   sync.Mutex
+	lidCacheAt   time.Time
+	lidCacheVal  bool
+)
+
+// IsLidClosed reports whether acpid flagged the laptop lid shut (cached 250ms to avoid 30 sysfs reads/sec).
 func IsLidClosed() bool {
-	if b, err := os.ReadFile(lidStatePath); err == nil {
-		return strings.Contains(strings.ToLower(string(b)), "closed")
+	lidCacheMu.Lock()
+	if time.Since(lidCacheAt) < 250*time.Millisecond {
+		v := lidCacheVal
+		lidCacheMu.Unlock()
+		return v
 	}
-	matches, _ := filepath.Glob("/proc/acpi/button/lid/*/state")
-	for _, m := range matches {
-		if b, err := os.ReadFile(m); err == nil && strings.Contains(strings.ToLower(string(b)), "closed") {
-			return true
+	lidCacheMu.Unlock()
+
+	closed := false
+	if b, err := os.ReadFile(lidStatePath); err == nil {
+		closed = strings.Contains(strings.ToLower(string(b)), "closed")
+	} else {
+		matches, _ := filepath.Glob("/proc/acpi/button/lid/*/state")
+		for _, m := range matches {
+			if b, err := os.ReadFile(m); err == nil && strings.Contains(strings.ToLower(string(b)), "closed") {
+				closed = true
+				break
+			}
 		}
 	}
-	return false
+	lidCacheMu.Lock()
+	lidCacheVal = closed
+	lidCacheAt = time.Now()
+	lidCacheMu.Unlock()
+	return closed
 }
 
 // Wake restores backlight and unblanks /dev/fb0.
@@ -177,6 +200,13 @@ func (fb *Framebuffer) Sleep() {
 }
 
 func setAllBacklights(on bool) {
+	pct := 75
+	if b, err := os.ReadFile("/etc/portix/screen-brightness"); err == nil {
+		v := 0
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &v); err == nil && v >= 10 && v <= 100 {
+			pct = v
+		}
+	}
 	dirs, _ := filepath.Glob("/sys/class/backlight/*")
 	for _, d := range dirs {
 		if on {
@@ -185,7 +215,11 @@ func setAllBacklights(on bool) {
 			if b, err := os.ReadFile(filepath.Join(d, "max_brightness")); err == nil {
 				fmt.Sscanf(strings.TrimSpace(string(b)), "%d", &mx)
 			}
-			_ = os.WriteFile(filepath.Join(d, "brightness"), []byte(fmt.Sprintf("%d\n", (mx*75)/100)), 0644)
+			val := (mx * pct) / 100
+			if val < 1 {
+				val = 1
+			}
+			_ = os.WriteFile(filepath.Join(d, "brightness"), []byte(fmt.Sprintf("%d\n", val)), 0644)
 		} else {
 			_ = os.WriteFile(filepath.Join(d, "brightness"), []byte("0\n"), 0644)
 			_ = os.WriteFile(filepath.Join(d, "bl_power"), []byte("4\n"), 0644)
@@ -193,7 +227,7 @@ func setAllBacklights(on bool) {
 	}
 }
 
-// Present converts Canvas rows to the active PixelFormat, copies to /dev/fb0,
+// Present converts Canvas rows to the active PixelFormat via L2-cached rowBuf burst copy,
 // and cleanly overlays the dirty-rect cursor sprite without mutating Canvas.
 func (fb *Framebuffer) Present() {
 	fb.mu.Lock()
@@ -203,19 +237,21 @@ func (fb *Framebuffer) Present() {
 	}
 	bppBytes := fb.bppBytes()
 	rowBytes := fb.Width * bppBytes
+	if cap(fb.rowBuf) < rowBytes {
+		fb.rowBuf = make([]byte, rowBytes)
+	}
+	rb := fb.rowBuf[:rowBytes]
 	for y := 0; y < fb.Height; y++ {
 		dstOff := y * fb.LineLen
 		if dstOff+rowBytes > len(fb.mem) {
 			break
 		}
 		srcOff := y * fb.Canvas.Stride
-		PackRow(fb.Canvas.Pix[srcOff:srcOff+fb.Width*4], fb.mem[dstOff:dstOff+rowBytes], fb.Width, fb.Format)
+		PackRow(fb.Canvas.Pix[srcOff:srcOff+fb.Width*4], rb, fb.Width, fb.Format)
+		copy(fb.mem[dstOff:dstOff+rowBytes], rb)
 	}
 	fb.cursorDrawn = false
 	if fb.cursorShow {
 		fb.drawCursorPatchLocked(fb.cursorX, fb.cursorY)
 	}
-	binary.LittleEndian.PutUint32(fb.vinfo[16:20], 0)
-	binary.LittleEndian.PutUint32(fb.vinfo[20:24], 0)
-	_ = ioctlPtr(fb.file.Fd(), fbioPanDisplay, unsafe.Pointer(&fb.vinfo[0]))
 }

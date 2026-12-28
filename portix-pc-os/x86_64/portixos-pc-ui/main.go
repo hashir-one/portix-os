@@ -12,7 +12,8 @@ func main() {
 	mode := flag.String("mode", "auto", "auto | bootanim | setup | installer | hud | shutdown | reboot")
 	fbPath := flag.String("fb", "/dev/fb0", "Framebuffer device path")
 	testRender := flag.String("test-render", "", "Render one frame offscreen to PNG path (hud/installer/setup/bootanim) and exit")
-	step := flag.Int("step", 0, "Installer step for --test-render (0..5)")
+	step := flag.Int("step", 0, "Installer step for --test-render (0..7)")
+	tab := flag.Int("tab", 0, "HUD tab for --test-render (0..6)")
 	width := flag.Int("w", 1366, "Offscreen width for --test-render (Toshiba A505 native: 1366)")
 	height := flag.Int("h", 768, "Offscreen height for --test-render (Toshiba A505 native: 768)")
 	flag.Parse()
@@ -41,11 +42,14 @@ func main() {
 			}
 			RenderInstaller(fb, st)
 		case "setup":
-			RenderWizard(fb, NewWizardState(), snap)
+			ws := NewWizardState()
+			ws.CurX, ws.CurY = *width-180, *height-90
+			ws.ShowCursor = true
+			RenderWizard(fb, ws, snap)
 		case "bootanim":
 			RenderBootFrame(fb, 0.72, "Starting Docker overlay2, Nginx, PHP 8.3 & Portix Panel...", "PortixOS PC")
 		default:
-			RenderHUD(fb, snap, 0, *width/2, *height/2, true)
+			RenderHUD(fb, snap, *tab, *width/2, *height/2, true)
 		}
 		if err := fb.SavePNG(*testRender); err != nil {
 			fmt.Fprintf(os.Stderr, "SavePNG failed: %v\n", err)

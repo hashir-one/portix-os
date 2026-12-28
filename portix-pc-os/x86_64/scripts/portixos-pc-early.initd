@@ -20,24 +20,43 @@ start() {
     if [ -n "$BOOT_DEV" ] && mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; then
         if [ -f /mnt/boot/portix-seed.env ] && [ ! -f /etc/portix/.seed-applied ]; then
             echo "[portixos-pc-early] Applying portix-seed.env..."
-            . /mnt/boot/portix-seed.env 2>/dev/null || true
+            # Strip Windows CRLF so Notepad-edited seed files source cleanly
+            tr -d '\r' < /mnt/boot/portix-seed.env > /tmp/portix-seed.clean
+            . /tmp/portix-seed.clean 2>/dev/null || true
+            rm -f /tmp/portix-seed.clean
             if [ -n "${PORTIX_HOSTNAME:-}" ]; then
                 echo "$PORTIX_HOSTNAME" > /etc/hostname
                 hostname "$PORTIX_HOSTNAME" 2>/dev/null || true
                 sed -i "s|portix-pc|$PORTIX_HOSTNAME|g" /etc/hosts 2>/dev/null || true
             fi
+            if [ -n "${PORTIX_TIMEZONE:-}" ] && [ -f "/usr/share/zoneinfo/$PORTIX_TIMEZONE" ]; then
+                ln -sf "/usr/share/zoneinfo/$PORTIX_TIMEZONE" /etc/localtime
+                echo "$PORTIX_TIMEZONE" > /etc/portix/timezone
+            fi
+            if [ -n "${PORTIX_LID_POLICY:-}" ]; then
+                case "$PORTIX_LID_POLICY" in server|ignore|suspend) echo "$PORTIX_LID_POLICY" > /etc/portix/lid-policy ;; esac
+            fi
+            if [ -n "${PORTIX_ROOT_PASS:-}" ]; then
+                printf 'root:%s\n' "$PORTIX_ROOT_PASS" | chpasswd 2>/dev/null || true
+            fi
             if [ -n "${PORTIX_WIFI_SSID:-}" ]; then
                 mkdir -p /etc/wpa_supplicant
-                if command -v wpa_passphrase >/dev/null 2>&1 && [ -n "${PORTIX_WIFI_PSK:-}" ]; then
-                    wpa_passphrase "$PORTIX_WIFI_SSID" "$PORTIX_WIFI_PSK" > /etc/wpa_supplicant/wpa_supplicant.conf
-                else
-                    printf 'network={\n  ssid="%s"\n  key_mgmt=NONE\n}\n' "$PORTIX_WIFI_SSID" > /etc/wpa_supplicant/wpa_supplicant.conf
-                fi
+                {
+                    echo "ctrl_interface=/run/wpa_supplicant"
+                    echo "update_config=1"
+                    echo "country=IN"
+                    echo ""
+                    if command -v wpa_passphrase >/dev/null 2>&1 && [ -n "${PORTIX_WIFI_PSK:-}" ]; then
+                        wpa_passphrase "$PORTIX_WIFI_SSID" "$PORTIX_WIFI_PSK" | grep -v '#psk='
+                    else
+                        printf 'network={\n    ssid="%s"\n    key_mgmt=NONE\n}\n' "$PORTIX_WIFI_SSID"
+                    fi
+                } > /etc/wpa_supplicant/wpa_supplicant.conf
                 chmod 0600 /etc/wpa_supplicant/wpa_supplicant.conf
             fi
             touch /etc/portix/.seed-applied
-            # Scrub plaintext Wi-Fi PSK from FAT32 seed after importing
-            sed -i 's/^PORTIX_WIFI_PSK=.*/PORTIX_WIFI_PSK=""/' /mnt/boot/portix-seed.env 2>/dev/null || true
+            # Scrub plaintext secrets from FAT32 seed after importing
+            sed -i 's/^PORTIX_WIFI_PSK=.*/PORTIX_WIFI_PSK=""/; s/^PORTIX_ROOT_PASS=.*/PORTIX_ROOT_PASS=""/' /mnt/boot/portix-seed.env 2>/dev/null || true
         fi
         umount /mnt/boot 2>/dev/null || true
     fi
@@ -89,9 +108,16 @@ start() {
         mariadb-install-db --user=mysql --datadir=/var/lib/mysql >/var/log/portix/mariadb-init.log 2>&1 || true
     fi
 
-    # 6. Apply initial lid state & power-save off for Wi-Fi
+    # 6. Apply initial lid state, unblock Wi-Fi & disable power-save on ALL wl* interfaces
     /usr/local/bin/portixos-lid 2>/dev/null || true
-    command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
+    command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi 2>/dev/null || true
+    if command -v iw >/dev/null 2>&1; then
+        for wp in /sys/class/net/*; do
+            if [ -e "$wp/wireless" ] || [ -e "$wp/phy80211" ]; then
+                iw dev "$(basename "$wp")" set power_save off 2>/dev/null || true
+            fi
+        done
+    fi
 
     # 7. Start graphical framebuffer HUD/Setup on tty1 (wait briefly for KMS/vmwgfx/i915 fb0)
     echo "75|Starting PortixOS PC services..." > /run/portixos-boot-stage

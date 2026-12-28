@@ -100,7 +100,25 @@ while true; do
         eff="BALANCED"
     fi
 
-    printf '{"state":"%s","mode":"%s","cpu_pct":%s,"temp_c":%s,"ac_online":%s}\n' \
-        "$eff" "$mode" "$cpu" "$temp" "$ac" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
+    cpu_mhz=0
+    for cf in /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq; do
+        [ -r "$cf" ] && cpu_mhz="$(( $(cat "$cf" 2>/dev/null || echo 0) / 1000 ))"
+    done
+    bat_health=-1
+    bat_mv=0
+    for bd in /sys/class/power_supply/BAT*; do
+        [ -d "$bd" ] || continue
+        ef="$(cat "$bd/energy_full" 2>/dev/null || cat "$bd/charge_full" 2>/dev/null || echo 0)"
+        ed="$(cat "$bd/energy_full_design" 2>/dev/null || cat "$bd/charge_full_design" 2>/dev/null || echo 0)"
+        if [ "$ed" -gt 0 ] 2>/dev/null && [ "$ef" -gt 0 ] 2>/dev/null; then
+            bat_health="$(( (ef * 100) / ed ))"
+            [ "$bat_health" -gt 100 ] && bat_health=100
+        fi
+        uv="$(cat "$bd/voltage_now" 2>/dev/null || echo 0)"
+        [ "$uv" -gt 0 ] 2>/dev/null && bat_mv="$(( uv / 1000 ))"
+        break
+    done
+    printf '{"state":"%s","mode":"%s","cpu_pct":%s,"cpu_mhz":%s,"temp_c":%s,"ac_online":%s,"bat_health":%s,"bat_mv":%s}\n' \
+        "$eff" "$mode" "$cpu" "$cpu_mhz" "$temp" "$ac" "$bat_health" "$bat_mv" > "$STATE_FILE.tmp" && mv -f "$STATE_FILE.tmp" "$STATE_FILE"
     sleep 4
 done
