@@ -1,0 +1,164 @@
+name: Build PortixOS Server (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without server-x86_64-v prefix)"
+        required: true
+        default: "1.0.0-alpha.1"
+      publish_release:
+        description: "Publish pre-release server-x86_64-v<version>"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-server-os:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout main (monorepo)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          path: repo
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Debian bootstrap, ISO & disk-image tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap grub-pc-bin grub-efi-amd64-bin grub2-common xorriso mtools \
+            dosfstools e2fsprogs squashfs-tools parted xz-utils curl cpio nftables
+
+      - name: Build unified Swiss Graphite React UI -> serverd/internal/api/webdist
+        run: |
+          cd repo/portix-server-os/x86_64/ui
+          npm install --no-audit --no-fund
+          npx tsc --noEmit
+          npm run build
+
+      - name: Test & cross-compile unified portixosd (GOAMD64=v1)
+        run: |
+          mkdir -p repo/portix-server-os/x86_64/out
+          cd repo/portix-server-os/x86_64/serverd
+          go test -v ./...
+          GOAMD64=v1 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+            go build -trimpath -ldflags="-s -w" -o ../out/portixosd .
+          ls -lh ../out/portixosd
+
+      - name: Build Debian 12 (bookworm) rootfs (01-build-rootfs.sh)
+        run: |
+          chmod +x repo/portix-server-os/x86_64/scripts/*.sh
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/01-build-rootfs.sh
+
+      - name: Build Mode 1 Hybrid Installer ISO (02-build-iso.sh)
+        run: |
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/02-build-iso.sh
+
+      - name: Build Mode 2 Portable Persistent USB .img.xz (03-build-portable-img.sh)
+        run: |
+          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/03-build-portable-img.sh
+
+      - name: Verify both images with Portix Studio InspectImage()
+        run: |
+          cd repo/portix-studio/internal/usb
+          cat > verify_srv_ci_test.go <<'EOF'
+          package usb
+
+          import (
+          	"os"
+          	"path/filepath"
+          	"testing"
+          )
+
+          func TestVerifyBuiltServerImages(t *testing.T) {
+          	rel := filepath.Join("..", "..", "..", "portix-server-os", "x86_64", "out", "release")
+          	ver := os.Getenv("SRV_VER")
+          	iso := filepath.Join(rel, "portix-os-server-x86_64-"+ver+".iso")
+          	img := filepath.Join(rel, "portix-os-server-x86_64-portable-"+ver+".img.xz")
+          	insISO, err := InspectImage(iso)
+          	if err != nil {
+          		t.Errorf("ISO inspect failed: %v", err)
+          	} else {
+          		t.Logf("ISO: %+v", insISO)
+          		if !insISO.IsIsohybrid || !insISO.HasMBR || !insISO.HasActiveMBR || !insISO.HasElTorito {
+          			t.Errorf("ISO failed hybrid/MBR check: %+v", insISO)
+          		}
+          	}
+          	insImg, err := InspectImage(img)
+          	if err != nil {
+          		t.Errorf("Portable img.xz inspect failed: %v", err)
+          	} else {
+          		t.Logf("PORTABLE: %+v", insImg)
+          		if !insImg.IsPortableDual || !insImg.HasMBR || !insImg.HasActiveMBR || insImg.Compression != "xz" {
+          			t.Errorf("Portable image failed dual MBR check: %+v", insImg)
+          		}
+          	}
+          }
+          EOF
+          SRV_VER="${{ inputs.version }}" go test -v -run TestVerifyBuiltServerImages .
+          rm -f verify_srv_ci_test.go
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" repo/portix-server-os/x86_64/out/release
+          chmod -R a+rX repo/portix-server-os/x86_64/out/release
+          cd repo/portix-server-os/x86_64/out/release
+          rm -f SHA256SUMS.txt
+          sha256sum portix-os-server-x86_64-*.iso portix-os-server-x86_64-portable-*.img.xz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: portix-os-server-x86_64-${{ inputs.version }}
+          path: repo/portix-server-os/x86_64/out/release/*
+
+      - name: Publish GitHub Pre-Release server-x86_64-v${{ inputs.version }}
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="server-x86_64-v${{ inputs.version }}"
+          REL_DIR="repo/portix-server-os/x86_64/out/release"
+          gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
+          cat > /tmp/srv-notes.md <<'NOTES'
+          # PortixOS Server (x86_64) — v${{ inputs.version }}
+
+          All-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
+
+          - **Base OS:** Debian 12 (`bookworm`, `systemd`, `glibc`, `apt`, zero Snap bloat) targeting `x86-64-v1` (Legacy BIOS/MBR + UEFI).
+          - **Unified Desktop & Web Console (`:8443`):** `cage` (Wayland kiosk, auto `pixman` fallback for GMA 4500MHD) + `cog` (WPEWebKit) rendering the **Swiss Precision Graphite** React/TypeScript console with a built-in touchpad **On-Screen Keyboard** (`ABC` / `SYM` / `123`).
+          - **Network & Firewall Controller:** Mode selector (`Host Only`, `Single-NIC GW`, `Dual-NIC GW`), per-device DL/UL/burst shaping (`tc` HTB + `fq_codel` + `ifb0`), persistent Daily/Monthly data quotas (SQLite WAL), atomic `nftables` ACLs with Diff/Commit/60s auto-revert/Rollback, `802.1Q` VLANs, NAT/Port Forward, DNS ad/domain filtering, and native `NetworkManager` multi-Wi-Fi priority failover.
+          - **Hosting Stack:** Docker (`overlay2`), Nginx, PHP-FPM (+ Laravel extensions & Composer), MariaDB, Fail2ban, Avahi (`portix.local`), Chrony NTP, ZRAM, and laptop lid-close protection.
+
+          ## Downloads
+          - **`portix-os-server-x86_64-${{ inputs.version }}.iso`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
+          - **`portix-os-server-x86_64-portable-${{ inputs.version }}.img.xz`** — Portable Persistent USB (auto-expanding `PORTIX_DATA`)
+          - **`SHA256SUMS.txt`** — Verification digests
+
+          ## Defaults
+          - Console: `http://portix.local:8443` (local laptop kiosk auto-logs in via loopback token)
+          - SSH: `root / portixos` (**change during install or in Settings!**)
+          NOTES
+          gh release create "$TAG" "$REL_DIR"/* \
+            --repo "${{ github.repository }}" \
+            --target main \
+            --title "PortixOS Server (x86_64) v${{ inputs.version }} — All-in-One Debian 12 + Firewall" \
+            --notes-file /tmp/srv-notes.md \
+            --prerelease \
+            --latest=false

@@ -1,0 +1,13 @@
+{
+  "id": "server-x86_64",
+  "name": "PortixOS Server",
+  "subtitle": "x86_64 • All-in-One Server, Firewall & Bandwidth Controller (Debian 12 LTS • BIOS/MBR + UEFI)",
+  "base_os": "Debian 12 (bookworm)",
+  "arch": "x86_64",
+  "goamd64": "v1",
+  "boot_modes": ["legacy-bios-mbr", "uefi-x64"],
+  "display": "cage + cog (WPEWebKit, pixman fallback)",
+  "panel_port": 8443,
+  "maintainer": "Muhammed Hashir M (https://hashir.one)",
+  "repo": "https://github.com/hashir-one/portix-os"
+}

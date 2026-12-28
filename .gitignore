@@ -19,6 +19,8 @@ device-backup/
 **/portixos-ui/*.bin
 portix-studio/build/bin/
 portix-studio/internal/usb/embedded/*.exe
+**/node_modules/
+portix-server-os/**/ui/dist/
 
 # Credentials & runtime configs
 wpa_supplicant*
