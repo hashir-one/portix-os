@@ -67,7 +67,7 @@ if ! ls "$RF"/lib/firmware/rtlwifi/rtl8192sefw.bin* >/dev/null 2>&1; then
     echo "ERROR: linux-firmware-rtlwifi missing rtl8192sefw.bin* (required for Toshiba A505-S6980!)" >&2
     exit 1
 fi
-if ! chroot "$RF" command -v rfkill >/dev/null 2>&1; then
+if ! chroot "$RF" /bin/sh -c 'command -v rfkill >/dev/null 2>&1'; then
     echo "ERROR: rfkill missing (should come from util-linux-misc)" >&2
     exit 1
 fi
