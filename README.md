@@ -34,11 +34,10 @@ Turn a spare or display-cracked **Samsung Galaxy J5 Prime (`SM-G570F`, Exynos 75
 - **Lifecycle & Networking:** Early-boot hardware init (`portixos-early`), auto-initialized MariaDB & random phpMyAdmin secret on first boot, `chronyd` NTP sync, graceful ordered shutdown (`portixos-shutdown`), 1 GiB LZ4/LZO `zram0`, `noop` eMMC scheduler, USB-Ethernet RNDIS rescue (`172.16.42.1/24` + DHCP), `PORTIX_INPUT` default-DROP firewall (`iptables-legacy`, preserves Docker chains), `fail2ban`, and `crond` nightly backups.
 
 ### Web Control Panel ([`panel`](https://github.com/hashir-one/portix-os/tree/panel) branch)
-- **Websites:** Zone-locked Cloudflare subdomain picker with live DNS conflict checking, presets (`Default PHP`, **`Laravel (/public)`**, `WordPress`, `Static / SPA`, `Reverse Proxy`, `Redirect 301/302`), raw Nginx config editor with mandatory `nginx -t` + auto-rollback, and per-site error log links.
-- **Databases:** MariaDB CRUD, users, phpMyAdmin auto-tunnel, and 1-click **`.sql.gz` Export & `.sql`/`.sql.gz` Import**.
-- **Process Supervisor:** Lightweight background worker manager using native Alpine OpenRC `supervise-daemon` (Laravel queues/scheduler, Node, Python, Go — zero Python Supervisor RAM bloat).
-- **Docker:** Native container management on Linux (`vfs` / `overlay2` as supported) plus PaaS-style deploy workflow & `.env` importer.
-- **Operations & Security:** **Cron Jobs** UI, **Backups & Restore** Center, **Firewall & `fail2ban`** UI, **SSH over Cloudflare Tunnel** manager (with key-only lockout guard), unified **Logs Center**, **Junk Cleaner**, **Web Terminal**, and **File Manager** with pure-Go **Zip / Unzip** (zip-slip protected).
+- **Websites:** Zone-locked Cloudflare subdomain picker with live DNS conflict checking, presets (`Default PHP`, **`Laravel (/public)`**, `WordPress`, `Static / SPA`, `Reverse Proxy`, `Redirect 301/302`), **per-site PHP version switcher**, **per-site Web Terminal** (scoped `php` + `composer` shims + 1-tap Artisan bar), raw Nginx config editor with mandatory `nginx -t` + auto-rollback, and per-site error log links.
+- **Mobile-First UI & App Store:** Responsive bottom-dock app shell, **Obsidian Dark / Porcelain Light / System Auto**, **5 WCAG-tuned accents** (Gold default), and built-in **Alpine App Store (`/store`)** (PHP `8.2`/`8.3`/`8.4`, extensions, Redis, PostgreSQL, Node.js, etc.).
+- **Resilient Cloudflare Tunnels:** Supervised via OpenRC `supervise-daemon` (`QUIC` primary with automatic `HTTP/2` fallback), offline DNS backoff wrapper, non-destructive watchdog (never auto-deletes tunnels), atomic config/credential writes, cached API status, and manual Stop pause markers.
+- **Operations & Security:** **Cron Jobs** UI, **Backups & Restore** Center, **Firewall & `fail2ban`** UI, **SSH over Cloudflare Tunnel** manager (with key-only lockout guard), unified **Logs Center**, **Junk Cleaner**, **Web Terminal**, and **File Manager** with streaming uploads & pure-Go **Zip / Unzip** (`50,000` entries / `1 GB`, auto `www-data` ownership).
 
 ---
 
@@ -106,9 +105,10 @@ bash scripts/06-pack-twrp-zip.sh
 ```
 
 Release outputs land in `out/release/`:
-- `portix-os-v1.0.2-on5xelte-twrp.zip` — Complete self-contained TWRP flashable package (branded for Muhammed Hashir M / `hashir.one`; PHP 8.3, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, iptables-legacy, zero personal MACs/keys/DBs)
-- `portix-os-boot-oc1690.img` — Boot image with `lpcharge` touch bypass + `1690 MHz` DVFS unlocked
-- `portix-os-boot-stock1586.img` — Stock `1586 MHz` fallback boot image
+- `portix-os-v1.0.3-on5xelte-twrp.zip` — Complete sanitized TWRP flashable package (branded for Muhammed Hashir M / `hashir.one`; mobile UI, App Store, per-site PHP terminal, hardened supervised tunnels, fixed USB RNDIS MAC, PHP 8.3, MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd, UTC default, zero personal MACs/keys/DBs/proprietary Wi-Fi blobs)
+- `portix-os-boot-oc1690.img` — Boot image with `lpcharge` touch bypass + `1690 MHz` DVFS unlocked + fixed USB RNDIS rescue initramfs
+- `portix-os-boot-stock1586.img` — Stock `1586 MHz` fallback boot image + fixed USB RNDIS rescue initramfs
+- `portix-flasher-windows-amd64.exe` / `portix-flasher-linux-amd64` — Guided single-binary flasher & updater wizard (`flasher/`)
 - `SHA256SUMS.txt` — Verification checksums
 
 ---

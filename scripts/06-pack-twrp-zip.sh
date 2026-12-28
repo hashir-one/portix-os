@@ -3,7 +3,7 @@
 # plus SHA256SUMS.txt inside out/release/.
 set -euo pipefail
 
-VERSION="${VERSION:-v1.0.1}"
+VERSION="${VERSION:-v1.0.3}"
 OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-twrp-stage"
@@ -18,7 +18,7 @@ done
 rm -rf "$STAGE" "$REL_DIR"
 mkdir -p "$STAGE/META-INF/com/google/android" "$REL_DIR"
 
-echo "[1/4] Sanitizing rootfs.tar.gz (removing device-specific MACs, keys, DB state, blowfish secret)..."
+echo "[1/4] Sanitizing rootfs.tar.gz (removing device-specific MACs, Wi-Fi blobs, keys, logs, DB state, blowfish secret)..."
 WORK_RF="/tmp/portix-rf-clean"
 rm -rf "$WORK_RF"
 mkdir -p "$WORK_RF"
@@ -30,17 +30,44 @@ rm -f "$WORK_RF/efs/wifi/.mac.info" "$WORK_RF/efs/wifi/.mac.cob" \
       "$WORK_RF/etc/portix/portix-"*.json \
       "$WORK_RF/etc/portix/.battery-care-state" \
       "$WORK_RF/etc/portix/.oc-enabled" \
+      "$WORK_RF/etc/portix/.setup-done" \
+      "$WORK_RF/etc/portix/.ui-prefs" \
+      "$WORK_RF/etc/portix/tunnel-protocol" \
       "$WORK_RF/etc/portix/firewall-custom.conf" \
+      "$WORK_RF/etc/portix/workers/"* \
+      "$WORK_RF/etc/nginx/sites-enabled/"* \
       "$WORK_RF/root/.ssh/authorized_keys" \
       "$WORK_RF/etc/ssh/ssh_host_"* \
+      "$WORK_RF/var/log/portix/"* \
+      "$WORK_RF/var/log/portixos"* \
+      "$WORK_RF/var/log/messages"* \
       "$WORK_RF/usr/bin/qemu-aarch64"*
-# Reset MariaDB datadir & phpMyAdmin blowfish_secret so every fresh phone initializes its own
-rm -rf "$WORK_RF/var/lib/mysql/"*
+# Strip proprietary Samsung Wi-Fi firmware from public release ZIP (copied from device /system|/vendor at flash time)
+rm -rf "$WORK_RF/system/etc/wifi/"* "$WORK_RF/vendor/etc/wifi/"*
+# Reset user web roots & MariaDB datadir & phpMyAdmin blowfish_secret so every fresh phone initializes cleanly
+rm -rf "$WORK_RF/var/lib/mysql/"* "$WORK_RF/var/www/"*
 if [ -f "$WORK_RF/etc/phpmyadmin/config.inc.php" ]; then
   sed -i "s|\['blowfish_secret'\] = '.*';|['blowfish_secret'] = '';|" "$WORK_RF/etc/phpmyadmin/config.inc.php"
 fi
-mkdir -p "$WORK_RF/efs/wifi" "$WORK_RF/etc/portix/workers" "$WORK_RF/var/log/portix" \
-         "$WORK_RF/var/backups/portixos" "$WORK_RF/var/lib/mysql" "$WORK_RF/var/www"
+mkdir -p "$WORK_RF/efs/wifi" "$WORK_RF/system/etc/wifi" "$WORK_RF/vendor/etc/wifi" \
+         "$WORK_RF/etc/portix/workers" "$WORK_RF/etc/nginx/sites-enabled" \
+         "$WORK_RF/var/log/portix" "$WORK_RF/var/backups/portixos" \
+         "$WORK_RF/var/lib/mysql" "$WORK_RF/var/www"
+
+# Hard leak audit — abort immediately if any personal/device artifact remains
+for forbidden in \
+  "efs/wifi/.mac.info" "efs/wifi/.mac.cob" \
+  "etc/portix/wpa_supplicant.conf" "etc/portix/panel.db" \
+  "etc/portix/portix-apps-creds.json" "etc/portix/portix-panel-creds.json" \
+  "etc/portix/portix-apps.yml" "etc/portix/portix-panel.yml" \
+  "etc/portix/.oc-enabled" "root/.ssh/authorized_keys" \
+  "system/etc/wifi/mx140.bin" "vendor/etc/wifi/mx140.bin"; do
+  if [ -e "$WORK_RF/$forbidden" ]; then
+    echo "LEAK AUDIT FAILED: forbidden file present: $forbidden" >&2
+    exit 1
+  fi
+done
+echo "[OK] Leak audit passed (0 forbidden artifacts)."
 tar -C "$WORK_RF" -czf "$STAGE/rootfs.tar.gz" .
 rm -rf "$WORK_RF"
 
@@ -129,12 +156,14 @@ TARGET="/data/portixos"
 KEEP="/data/portixos-keep"
 rm -rf "$KEEP"
 if [ -f "$TARGET/etc/portix/panel.db" ] || [ -f "$TARGET/etc/portix/wpa_supplicant.conf" ]; then
-  ui_print "Upgrade detected — preserving configs, DB, SSH keys, and Wi-Fi..."
-  mkdir -p "$KEEP/etc-portix" "$KEEP/root-ssh" "$KEEP/mysql" "$KEEP/pma"
+  ui_print "Upgrade detected — preserving configs, DB, nginx sites, SSH keys, and Wi-Fi..."
+  mkdir -p "$KEEP/etc-portix" "$KEEP/root-ssh" "$KEEP/mysql" "$KEEP/pma" "$KEEP/nginx-sites" "$KEEP/wifi"
   cp -a "$TARGET/etc/portix/." "$KEEP/etc-portix/" 2>/dev/null || true
   [ -d "$TARGET/root/.ssh" ] && cp -a "$TARGET/root/.ssh/." "$KEEP/root-ssh/" 2>/dev/null || true
   [ -d "$TARGET/var/lib/mysql/mysql" ] && cp -a "$TARGET/var/lib/mysql/." "$KEEP/mysql/" 2>/dev/null || true
   [ -f "$TARGET/etc/phpmyadmin/config.inc.php" ] && cp -a "$TARGET/etc/phpmyadmin/config.inc.php" "$KEEP/pma/" 2>/dev/null || true
+  [ -d "$TARGET/etc/nginx/sites-enabled" ] && cp -a "$TARGET/etc/nginx/sites-enabled/." "$KEEP/nginx-sites/" 2>/dev/null || true
+  [ -f "$TARGET/system/etc/wifi/mx140.bin" ] && cp -a "$TARGET/system/etc/wifi/." "$KEEP/wifi/" 2>/dev/null || true
 fi
 
 # 6. Stream rootfs.tar.gz directly into /data/portixos (gzip -dc compatible with older BusyBox tar)
@@ -161,25 +190,39 @@ fi
 if [ -f "$KEEP/pma/config.inc.php" ]; then
   cp -a "$KEEP/pma/config.inc.php" "$TARGET/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
 fi
+if [ -d "$KEEP/nginx-sites" ]; then
+  mkdir -p "$TARGET/etc/nginx/sites-enabled"
+  cp -a "$KEEP/nginx-sites/." "$TARGET/etc/nginx/sites-enabled/" 2>/dev/null || true
+fi
+if [ -f "$KEEP/wifi/mx140.bin" ]; then
+  mkdir -p "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi"
+  cp -a "$KEEP/wifi/." "$TARGET/system/etc/wifi/" 2>/dev/null || true
+  cp -a "$KEEP/wifi/." "$TARGET/vendor/etc/wifi/" 2>/dev/null || true
+  chmod -R a+rX "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi" 2>/dev/null || true
+fi
 rm -rf "$KEEP"
 
-# Opportunistically copy stock Wi-Fi firmware from /system if missing
+# Copy stock Wi-Fi firmware from device /system partition (supports Android 6/7/8 layouts)
 if [ ! -f "$TARGET/system/etc/wifi/mx140.bin" ]; then
   mkdir -p /tmp/sysmnt
-  for s in /dev/block/platform/13540000.dwmmc0/by-name/SYSTEM /dev/block/mmcblk0p20 /dev/mmcblk0p20; do
+  for s in /dev/block/platform/13540000.dwmmc0/by-name/SYSTEM /dev/block/bootdevice/by-name/SYSTEM /dev/block/mmcblk0p20 /dev/mmcblk0p20; do
     if [ -b "$s" ] && mount -t ext4 -o ro "$s" /tmp/sysmnt 2>/dev/null; then
-      if [ -d /tmp/sysmnt/system/etc/wifi ]; then
-        mkdir -p "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi"
-        cp -a /tmp/sysmnt/system/etc/wifi/. "$TARGET/system/etc/wifi/" 2>/dev/null || true
-        cp -a /tmp/sysmnt/system/etc/wifi/. "$TARGET/vendor/etc/wifi/" 2>/dev/null || true
-        chmod -R a+rX "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi" 2>/dev/null || true
-        ui_print "Copied stock Wi-Fi firmware from /system"
-      fi
+      for wdir in /tmp/sysmnt/vendor/etc/wifi /tmp/sysmnt/etc/wifi /tmp/sysmnt/system/vendor/etc/wifi /tmp/sysmnt/system/etc/wifi; do
+        if [ -f "$wdir/mx140.bin" ]; then
+          mkdir -p "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi"
+          cp -a "$wdir/." "$TARGET/system/etc/wifi/" 2>/dev/null || true
+          cp -a "$wdir/." "$TARGET/vendor/etc/wifi/" 2>/dev/null || true
+          chmod -R a+rX "$TARGET/system/etc/wifi" "$TARGET/vendor/etc/wifi" 2>/dev/null || true
+          ui_print "Copied stock Wi-Fi firmware from $wdir"
+          break
+        fi
+      done
       umount /tmp/sysmnt 2>/dev/null || true
-      break
+      [ -f "$TARGET/system/etc/wifi/mx140.bin" ] && break
     fi
   done
   rmdir /tmp/sysmnt 2>/dev/null || true
+  [ -f "$TARGET/system/etc/wifi/mx140.bin" ] || ui_print "WARNING: mx140.bin not found on /system; Wi-Fi firmware must be added manually."
 fi
 
 # 7. Extract, validate, flash, and read-back verify boot.img
@@ -219,11 +262,25 @@ Built by Muhammed Hashir M (Hashir) — Cloud, AI & Systems Engineer
 Website: https://hashir.one  |  Email: hi@hashir.one
 GitHub:  https://github.com/hashir-one/portix-os
 ===================================================================================
-Includes full stack out of the box: Portix Panel, PortixOS HUD, Nginx, PHP 8.3
-(+ Composer & Laravel extensions), MariaDB, phpMyAdmin, Docker, fail2ban, crond,
-chronyd (NTP), iptables-legacy, cloudflared, and OpenRC boot/shutdown/powerd.
+Includes full stack out of the box: Portix Panel (mobile-first Dark/Light + 5 accents,
+App Store, per-site PHP/Composer terminal), PortixOS HUD, Nginx, PHP 8.3 (+ Composer &
+Laravel extensions), MariaDB, phpMyAdmin, Docker, fail2ban, crond, chronyd (NTP),
+iptables-legacy, cloudflared (supervised QUIC/HTTP2 fallback + offline DNS backoff),
+logrotate, and OpenRC boot/shutdown/powerd.
 
-1. Boot into TWRP recovery (Vol Up + Home + Power).
+New in ${VERSION}:
+- Mobile-first UI redesign + Porcelain Light/Obsidian Dark + 5 accent themes
+- Alpine App Store (/store) + per-site PHP version switcher
+- Streaming File Manager upload (progress bar, 100 MB) & 50,000-entry/1 GB zip limits
+- Auto www-data ownership on /var/www writes/extracts (fixes Laravel tempnam())
+- Per-site Web Terminal scoped to site PHP/Composer versions + Artisan bar
+- Global openModal() fix (Supervisor, Cron, Firewall, Backups)
+- Hardened App/Panel Tunnel lifecycle (supervise-daemon, DNS backoff, atomic YAML/creds,
+  cached CF status, non-destructive watchdog, manual Stop pause, 127.0.0.1 ingress)
+- Fixed USB RNDIS zero-MAC bug breaking DHCP on Windows (172.16.42.1 works out of box)
+- Default timezone UTC (change via /etc/localtime); proprietary mx140.bin copied from phone
+
+1. Boot into TWRP recovery (Vol Up + Home + Power) — or run portix-flasher.exe.
 2. Back up EFS, BOOT, and RECOVERY before flashing.
 3. Flash this ZIP via Install -> select zip -> Swipe to confirm.
    - Zero-wipe dual-boot install into /data/portixos/

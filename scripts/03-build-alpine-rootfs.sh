@@ -114,6 +114,16 @@ chroot "$WORK/rootfs" $CHROOT_EMU /bin/sh -ec '
   sed -i "s/^#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config
   sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config
 
+  # Create www-data user/group (UID/GID matching Alpine nginx/php ecosystems) and cross-add nginx <-> www-data
+  getent group www-data >/dev/null 2>&1 || addgroup -g 82 -S www-data
+  getent passwd www-data >/dev/null 2>&1 || adduser -u 82 -D -S -G www-data www-data
+  addgroup nginx www-data 2>/dev/null || true
+  addgroup www-data nginx 2>/dev/null || true
+
+  # Universal UTC default timezone (users can switch via ln -sf /usr/share/zoneinfo/<Zone> /etc/localtime)
+  ln -sf /usr/share/zoneinfo/UTC /etc/localtime
+  echo "UTC" > /etc/timezone
+
   # Enable OpenRC services at boot
   rc-update add devfs sysinit
   rc-update add dmesg sysinit
@@ -124,11 +134,17 @@ chroot "$WORK/rootfs" $CHROOT_EMU /bin/sh -ec '
   rc-update add sysctl boot
   rc-update add hostname boot
   rc-update add bootmisc boot
+  rc-update add syslog boot
   rc-update add local default
   rc-update add sshd default
   rc-update add networking default
-  # Keep docker manual until verified on 3.18.140 kernel:
-  # rc-update add docker default
+  rc-update add chronyd default
+  rc-update add crond default
+  rc-update add fail2ban default
+  rc-update add mariadb default
+  rc-update add nginx default
+  rc-update add php-fpm83 default
+  rc-update add docker default
 '
 
 echo "[4/5] Installing Portix, PortixOS UI, cloudflared, OpenRC services & systemctl shims..."
@@ -295,9 +311,82 @@ echo "No log file for ${SVC}"
 EOF
 chmod 0755 "$WORK/rootfs/usr/local/bin/journalctl"
 
-# Finalize boot stage & ensure services are ready (early hardware + bootanim live in portixos-early)
+# Local.d scripts: finalize boot stage, runtime dirs, and host firewall
 cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/00-portixos-init.start "$WORK/rootfs/etc/local.d/00-portixos-init.start"
 chmod 0755 "$WORK/rootfs/etc/local.d/00-portixos-init.start"
+
+cat > "$WORK/rootfs/etc/local.d/01-portixos-stack.start" <<'EOF'
+#!/bin/sh
+mkdir -p /var/run/php /run/nginx /var/log/nginx
+chown www-data:www-data /var/run/php 2>/dev/null || true
+chmod 0775 /var/run/php
+EOF
+chmod 0755 "$WORK/rootfs/etc/local.d/01-portixos-stack.start"
+
+cat > "$WORK/rootfs/etc/local.d/02-portixos-firewall.start" <<'EOF'
+#!/bin/sh
+/usr/local/bin/portixos-firewall
+EOF
+chmod 0755 "$WORK/rootfs/etc/local.d/02-portixos-firewall.start"
+
+# Ensure Nginx includes /etc/nginx/sites-enabled/*.conf
+mkdir -p "$WORK/rootfs/etc/nginx/sites-enabled"
+if [ -f "$WORK/rootfs/etc/nginx/nginx.conf" ] && ! grep -q 'sites-enabled' "$WORK/rootfs/etc/nginx/nginx.conf"; then
+  sed -i 's|include /etc/nginx/http.d/\*.conf;|include /etc/nginx/http.d/*.conf;\n\tinclude /etc/nginx/sites-enabled/*.conf;|' "$WORK/rootfs/etc/nginx/nginx.conf"
+fi
+
+# MariaDB tuned for 1.8 GB RAM & localhost-only binding
+mkdir -p "$WORK/rootfs/etc/my.cnf.d"
+cat > "$WORK/rootfs/etc/my.cnf.d/portixos.cnf" <<'EOF'
+[mysqld]
+bind-address = 127.0.0.1
+innodb_buffer_pool_size = 64M
+max_connections = 40
+EOF
+
+# Docker daemon config (vfs driver compatible with 3.18.140 kernel + bounded logs)
+mkdir -p "$WORK/rootfs/etc/docker"
+cat > "$WORK/rootfs/etc/docker/daemon.json" <<'EOF'
+{
+  "storage-driver": "vfs",
+  "iptables": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "10m", "max-file": "2" }
+}
+EOF
+
+# fail2ban SSH protection (protects USB rescue subnet from accidental lockout)
+mkdir -p "$WORK/rootfs/etc/fail2ban/jail.d"
+cat > "$WORK/rootfs/etc/fail2ban/jail.d/portixos.local" <<'EOF'
+[DEFAULT]
+bantime  = 1h
+findtime = 10m
+maxretry = 5
+ignoreip = 127.0.0.1/8 ::1 172.16.42.0/24
+banaction = iptables-multiport
+
+[sshd]
+enabled = true
+port    = ssh
+backend = polling
+logpath = /var/log/messages
+EOF
+
+# Clean phpMyAdmin config with empty blowfish_secret (populated uniquely on first boot by portixos-early)
+mkdir -p "$WORK/rootfs/etc/phpmyadmin" "$WORK/rootfs/var/lib/phpmyadmin/tmp" "$WORK/rootfs/usr/share/webapps/phpmyadmin/tmp"
+if [ -f "$WORK/rootfs/etc/phpmyadmin/config.inc.php" ]; then
+  sed -i "s|\['blowfish_secret'\] = '.*';|['blowfish_secret'] = '';|" "$WORK/rootfs/etc/phpmyadmin/config.inc.php"
+fi
+chmod 0640 "$WORK/rootfs/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
+chown root:www-data "$WORK/rootfs/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
+
+# Daily automated backup cron script
+mkdir -p "$WORK/rootfs/etc/periodic/daily"
+cat > "$WORK/rootfs/etc/periodic/daily/portixos-backup" <<'EOF'
+#!/bin/sh
+/usr/local/bin/portixos-backup
+EOF
+chmod 0755 "$WORK/rootfs/etc/periodic/daily/portixos-backup"
 
 # Early-boot hardware/cgroups/zram/RNDIS/Wi-Fi/bootanim + graceful shutdown/reboot sequence
 cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-early.initd "$WORK/rootfs/etc/init.d/portixos-early"
@@ -330,6 +419,12 @@ cat > "$WORK/rootfs/etc/logrotate.d/portixos" <<'EOF'
 }
 EOF
 if [ -f "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" ]; then
+  sed -i 's/^user = .*/user = www-data/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
+  sed -i 's/^group = .*/group = www-data/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
+  sed -i 's|^listen = .*|listen = /var/run/php/php8.3-fpm.sock|' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
+  sed -i 's/^;*listen.owner = .*/listen.owner = nginx/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
+  sed -i 's/^;*listen.group = .*/listen.group = www-data/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
+  sed -i 's/^;*listen.mode = .*/listen.mode = 0660/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
   sed -i 's/^pm.max_children = .*/pm.max_children = 10/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
   grep -q '^pm.max_requests' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" || echo 'pm.max_requests = 500' >> "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
 fi
@@ -350,8 +445,10 @@ ln -sf /etc/init.d/killprocs "$WORK/rootfs/etc/runlevels/shutdown/killprocs"
 ln -sf /etc/init.d/savecache "$WORK/rootfs/etc/runlevels/shutdown/savecache"
 ln -sf /etc/init.d/mount-ro "$WORK/rootfs/etc/runlevels/shutdown/mount-ro"
 
-# Enable Portix OpenRC service at default runlevel
+# Enable Portix & Cloudflare tunnel OpenRC services at default runlevel
 ln -sf /etc/init.d/portix "$WORK/rootfs/etc/runlevels/default/portix"
+ln -sf /etc/init.d/portix-panel-tunnel "$WORK/rootfs/etc/runlevels/default/portix-panel-tunnel"
+ln -sf /etc/init.d/portix-apps-tunnel "$WORK/rootfs/etc/runlevels/default/portix-apps-tunnel"
 
 # Helpful status CLI
 cat > "$WORK/rootfs/etc/motd" <<'EOF'

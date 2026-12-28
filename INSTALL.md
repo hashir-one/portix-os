@@ -11,7 +11,7 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 - Battery charged above **60%** and inspected (no swelling or physical damage).
 - Good **micro-USB data cable** and a Windows/Linux PC.
 - **Downloads:**
-  - Latest `portix-os-v1.0.2-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
+  - Latest `portix-os-v1.0.3-on5xelte-twrp.zip` (and `SHA256SUMS.txt`) from **[GitHub Releases](https://github.com/hashir-one/portix-os/releases)**
   - **TWRP** for `on5xelte` (`.tar` for Odin)
   - **Odin3** (Windows) or **Heimdall** (Linux/macOS)
   - **ADB / Fastboot** (`platform-tools`)
@@ -49,16 +49,19 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 
 ## Step 3 — Verify Checksum & Flash PortixOS ZIP
 
-### Option A — TWRP On-Screen Install (Recommended)
+### Option C — Guided One-Click Flasher (Easiest!)
+Download **`portix-flasher-windows-amd64.exe`** (or `portix-flasher-linux-amd64`) from [GitHub Releases](https://github.com/hashir-one/portix-os/releases), run it with the phone plugged in under TWRP (or already running PortixOS over USB RNDIS `172.16.42.1`), and follow the browser wizard: it verifies `SM-G570F`, backs up `EFS`/`BOOT`/`RECOVERY`, downloads & SHA-256-verifies the latest ZIP, flashes, and opens Setup automatically.
+
+### Option A — TWRP On-Screen Install
 1. Verify `SHA256SUMS.txt` on your PC:
    ```powershell
-   Get-FileHash .\portix-os-v1.0.2-on5xelte-twrp.zip -Algorithm SHA256
+   Get-FileHash .\portix-os-v1.0.3-on5xelte-twrp.zip -Algorithm SHA256
    ```
 2. Copy the ZIP to the phone (or push via ADB in TWRP):
    ```bash
-   adb push portix-os-v1.0.2-on5xelte-twrp.zip /tmp/
+   adb push portix-os-v1.0.3-on5xelte-twrp.zip /tmp/
    ```
-3. In TWRP: **Install** → select `portix-os-v1.0.2-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
+3. In TWRP: **Install** → select `portix-os-v1.0.3-on5xelte-twrp.zip` → **Swipe to confirm Flash**.
    - What the installer automatically does:
      1. Verifies device is `on5xelte` / `SM-G570F`.
      2. Checks `/data` is mountable ext4 with `>= 1 GB` free *(if `/data` is encrypted and won't mount, run **Wipe → Format Data → yes** first, then reboot recovery)*.
@@ -71,7 +74,7 @@ Complete step-by-step instructions to flash, configure, update, and safely roll 
 ### Option B — Headless ADB Install (If Your Display/Touch Is Broken)
 While connected in TWRP recovery:
 ```bash
-adb push portix-os-v1.0.2-on5xelte-twrp.zip /tmp/portixos.zip
+adb push portix-os-v1.0.3-on5xelte-twrp.zip /tmp/portixos.zip
 adb shell "twrp install /tmp/portixos.zip"
 adb reboot
 ```
@@ -88,7 +91,7 @@ First boot takes **~25–45 seconds** and shows the animated PortixOS splash scr
 
 ### Method 2 — USB-Ethernet Rescue (Works Without Wi-Fi or Screen!)
 1. Plug the phone into your PC over micro-USB.
-2. It enumerates as a USB **RNDIS network adapter** and serves DHCP (`172.16.42.2–20`) with the phone at **`172.16.42.1`**.
+2. It enumerates as a USB **RNDIS network adapter** (with fixed valid MAC) and serves DHCP (`172.16.42.2–250`, no DNS hijack) with the phone at **`172.16.42.1`**.
 3. SSH in:
    ```bash
    ssh root@172.16.42.1
