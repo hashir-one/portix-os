@@ -33,13 +33,17 @@ set_backlight() {
             [ -w "$bl/brightness" ] && echo 0 > "$bl/brightness" 2>/dev/null || true
         else
             [ -w "$bl/bl_power" ] && echo 0 > "$bl/bl_power" 2>/dev/null || true
-            saved="128"
+            pref="$(cat /etc/portix/screen-brightness 2>/dev/null || echo 75)"
+            case "$pref" in ""|*[!0-9]*) pref=75 ;; esac
+            saved=""
             if [ -f "$SAVED_BL.$(basename "$bl")" ]; then
-                saved="$(cat "$SAVED_BL.$(basename "$bl")" 2>/dev/null || echo 128)"
-            elif [ -f "$bl/max_brightness" ]; then
-                mx="$(cat "$bl/max_brightness" 2>/dev/null || echo 255)"
-                saved="$(( (mx * 70) / 100 ))"
+                saved="$(cat "$SAVED_BL.$(basename "$bl")" 2>/dev/null || true)"
             fi
+            if [ -z "$saved" ] && [ -f "$bl/max_brightness" ]; then
+                mx="$(cat "$bl/max_brightness" 2>/dev/null || echo 255)"
+                saved="$(( (mx * pref) / 100 ))"
+            fi
+            [ -z "$saved" ] && saved=128
             [ "$saved" -lt 10 ] 2>/dev/null && saved=50
             [ -w "$bl/brightness" ] && echo "$saved" > "$bl/brightness" 2>/dev/null || true
             rm -f "$SAVED_BL.$(basename "$bl")" 2>/dev/null || true

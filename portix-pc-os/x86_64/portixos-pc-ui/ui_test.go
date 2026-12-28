@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestMoveCursorFastRestoresBackground(t *testing.T) {
@@ -123,5 +124,95 @@ func TestOffscreenRenders(t *testing.T) {
 	RenderInstaller(fb, NewInstallerState(snap.Disks))
 	if err := fb.SavePNG(filepath.Join(tmp, "installer.png")); err != nil {
 		t.Fatal(err)
+	}
+	RenderWizard(fb, NewWizardState(), snap)
+	if err := fb.SavePNG(filepath.Join(tmp, "wizard.png")); err != nil {
+		t.Fatal(err)
+	}
+	for _, tab := range []int{2, 3, 5, 6} {
+		RenderHUD(fb, snap, tab, 0, 0, false)
+	}
+}
+
+func TestPresentRectUpdatesOnlyDirtyRegion(t *testing.T) {
+	fb := NewOffscreenFB(200, 120)
+	fb.mem = make([]byte, fb.Width*fb.Height*4)
+	fb.PresentRect(20, 10, 40, 30)
+	if fb.lastRectX != 20 || fb.lastRectY != 10 || fb.lastRectW != 40 || fb.lastRectH != 30 {
+		t.Fatalf("unexpected dirty rect bounds: %d,%d %dx%d", fb.lastRectX, fb.lastRectY, fb.lastRectW, fb.lastRectH)
+	}
+	// Mutate pixel inside and outside rect on Canvas
+	fb.Canvas.Pix[(15*fb.Canvas.Stride)+25*4] = 0xAA // inside
+	fb.Canvas.Pix[(80*fb.Canvas.Stride)+150*4] = 0xBB // outside
+	fb.PresentRect(20, 10, 40, 30)
+	if fb.mem[(15*fb.LineLen)+25*4+2] != 0xAA { // BGRA R is +2
+		t.Fatal("expected inside pixel flushed to fb.mem")
+	}
+	if fb.mem[(80*fb.LineLen)+150*4+2] != 0x00 {
+		t.Fatal("expected outside pixel untouched by PresentRect")
+	}
+}
+
+func TestQRCacheReusesBitmap(t *testing.T) {
+	qrCacheMu.Lock()
+	qrCacheKey = ""
+	qrCacheImg = nil
+	qrCacheHits = 0
+	qrCacheMu.Unlock()
+	a := getCachedQR("http://192.168.1.48:8443", 116)
+	b := getCachedQR("http://192.168.1.48:8443", 116)
+	if a == nil || a != b || qrCacheHits < 1 {
+		t.Fatalf("expected QR cache reuse, hits=%d", qrCacheHits)
+	}
+}
+
+func TestTouchpadRelativeDeltaVsTablet(t *testing.T) {
+	dx0, _ := touchpadDelta(500, 0, false, 4000, 1366)
+	if dx0 != 0 {
+		t.Fatalf("expected 0 delta on initial finger touchdown (no teleport!), got %d", dx0)
+	}
+	dx1, _ := touchpadDelta(600, 500, true, 4000, 1366)
+	if dx1 <= 0 || dx1 > 120 {
+		t.Fatalf("expected smooth positive glide delta, got %d", dx1)
+	}
+}
+
+func TestParseWifiStatusAndScan(t *testing.T) {
+	ws := ParseWifiStatusJSON([]byte(`{"iface":"wlan0","chip":"Realtek RTL8191SE","driver":"rtl8192se","hard_blocked":true,"diag":"press Fn+F8"}`))
+	if ws.Iface != "wlan0" || ws.Driver != "rtl8192se" || !ws.HardBlocked {
+		t.Fatalf("unexpected wifi status parse: %+v", ws)
+	}
+	list := ParseIwScanJSON([]byte(`[{"ssid":"WeakNet","signal_dbm":-82,"secured":true},{"ssid":"StrongNet","signal_dbm":-45,"secured":false}]`))
+	if len(list) != 2 || list[0].SSID != "StrongNet" || list[1].SSID != "WeakNet" {
+		t.Fatalf("expected strongest-first Wi-Fi sort, got %+v", list)
+	}
+}
+
+func TestHUDFrameBudget(t *testing.T) {
+	snap := DemoSnapshot()
+	fb := NewOffscreenFB(1366, 768)
+	fb.mem = make([]byte, fb.Width*fb.Height*4)
+	hs := newHUDState(snap)
+	renderHUDState(fb, snap, hs)
+	fb.Present()
+
+	start := time.Now()
+	const frames = 20
+	for i := 0; i < frames; i++ {
+		hs.radarAng += 0.032
+		hs.ioAng += 0.08
+		hs.pulsePhase += 0.033
+		for _, r := range []HitRect{hs.rectClockColon, hs.rectHealthRing, hs.rectStorageIO, hs.rectTopoPulse} {
+			restoreSubRect(fb.Canvas, hs.baseCanvas, r)
+		}
+		drawOverviewDynamicSprites(fb.Canvas, snap, hs, len(snap.Services), ColEmerald)
+		for _, r := range []HitRect{hs.rectClockColon, hs.rectHealthRing, hs.rectStorageIO, hs.rectTopoPulse} {
+			fb.PresentRect(r.X, r.Y, r.W, r.H)
+		}
+	}
+	avg := time.Since(start) / frames
+	t.Logf("Dirty-rect animated Overview frame avg: %v (%d frames)", avg, frames)
+	if avg > 15*time.Millisecond {
+		t.Fatalf("dirty-rect frame exceeded 15ms budget: %v", avg)
 	}
 }

@@ -37,13 +37,15 @@ kbd
 busybox-extras
 shadow
 
-# Disk, partitioning, filesystem & bootloaders (Legacy BIOS/MBR + UEFI)
+# Disk, partitioning, filesystem & bootloaders (Legacy BIOS/MBR + UEFI + external NTFS/exFAT)
 parted
 sfdisk
 lsblk
 e2fsprogs
 e2fsprogs-extra
 dosfstools
+exfatprogs
+ntfs-3g
 mtools
 squashfs-tools
 grub
@@ -60,16 +62,22 @@ acpid
 lm-sensors
 pciutils
 usbutils
+util-linux-misc
 acpi
 powertop
 zram-init
 ethtool
 
-# Curated firmware (covers Toshiba A505 Intel 5100AGN / Realtek RTL8191SE / r8169 + 95% of laptops)
+# Curated firmware (covers Toshiba A505-S6980 RTL8191SE via rtlwifi + Intel 5100AGN + r8169 + USB Wi-Fi dongles)
 linux-firmware-intel
 linux-firmware-realtek
+linux-firmware-rtlwifi
+linux-firmware-ralink
+linux-firmware-mediatek
+linux-firmware-atheros
 linux-firmware-brcm
 linux-firmware-i915
+linux-firmware-other
 
 # Networking, mDNS, security & firewall
 iproute2

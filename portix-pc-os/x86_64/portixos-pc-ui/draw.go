@@ -509,23 +509,135 @@ func drawPolylinePartial(dst *image.RGBA, pts []ptF, frac, radius float64, colFn
 	}
 }
 
-// DrawRingGauge draws a crisp circular progress arc with rounded end caps (ported from mobile OS).
-func DrawRingGauge(dst *image.RGBA, cx, cy, radius, thick, frac float64, trackCol, fillCol color.RGBA) {
+// DrawRingGaugeAA renders a crisp SDF-antialiased circular progress arc clipped strictly to its bounding box.
+func DrawRingGaugeAA(dst *image.RGBA, cx, cy, radius, thick, frac float64, trackCol, fillCol color.RGBA) {
 	if frac < 0 {
 		frac = 0
 	}
 	if frac > 1 {
 		frac = 1
 	}
-	drawArcFast(dst, cx, cy, radius, thick, 0, math.Pi*2, trackCol)
-	if frac > 0.005 {
-		sweep := frac * math.Pi * 2
-		start := -math.Pi / 2
-		drawArcFast(dst, cx, cy, radius, thick, start, sweep, fillCol)
-		dotR := thick * 0.50
-		drawDotAA(dst, cx+math.Cos(start)*radius, cy+math.Sin(start)*radius, dotR, fillCol)
-		drawDotAA(dst, cx+math.Cos(start+sweep)*radius, cy+math.Sin(start+sweep)*radius, dotR, fillCol)
+	half := thick * 0.5
+	outer := radius + half + 1.0
+	pad := int(math.Ceil(outer))
+	b := dst.Bounds()
+	x0, y0 := max(0, int(math.Floor(cx))-pad), max(0, int(math.Floor(cy))-pad)
+	x1, y1 := min(b.Dx()-1, int(math.Ceil(cx))+pad), min(b.Dy()-1, int(math.Ceil(cy))+pad)
+	sweep := frac * math.Pi * 2
+	for py := y0; py <= y1; py++ {
+		dy := float64(py) - cy
+		for px := x0; px <= x1; px++ {
+			dx := float64(px) - cx
+			d := math.Hypot(dx, dy)
+			edgeDist := math.Abs(d - radius)
+			if edgeDist >= half+0.9 {
+				continue
+			}
+			cov := 1.0
+			if edgeDist > half-0.7 {
+				cov = (half + 0.9 - edgeDist) / 1.6
+				if cov < 0 {
+					cov = 0
+				} else if cov > 1 {
+					cov = 1
+				}
+			}
+			if trackCol.A > 0 {
+				blendPx(dst, px, py, color.RGBA{trackCol.R, trackCol.G, trackCol.B, uint8(float64(trackCol.A) * cov)})
+			}
+			if frac > 0.005 {
+				ang := math.Atan2(dy, dx) + math.Pi/2
+				if ang < 0 {
+					ang += math.Pi * 2
+				}
+				if ang <= sweep {
+					blendPx(dst, px, py, color.RGBA{fillCol.R, fillCol.G, fillCol.B, uint8(float64(fillCol.A) * cov)})
+				}
+			}
+		}
 	}
+	if frac > 0.005 && frac < 0.999 {
+		start := -math.Pi / 2
+		drawDotAA(dst, cx+math.Cos(start)*radius, cy+math.Sin(start)*radius, half, fillCol)
+		drawDotAA(dst, cx+math.Cos(start+sweep)*radius, cy+math.Sin(start+sweep)*radius, half, fillCol)
+	}
+}
+
+// DrawDashedArcAA renders a silky-smooth rotating SDF-antialiased dashed radar arc (zero pixel crawl!).
+func DrawDashedArcAA(dst *image.RGBA, cx, cy, radius, thick, startAng float64, segments int, duty float64, c color.RGBA) {
+	if c.A == 0 || segments <= 0 || radius <= 0 {
+		return
+	}
+	half := thick * 0.5
+	pad := int(math.Ceil(radius + half + 1.2))
+	b := dst.Bounds()
+	x0, y0 := max(0, int(math.Floor(cx))-pad), max(0, int(math.Floor(cy))-pad)
+	x1, y1 := min(b.Dx()-1, int(math.Ceil(cx))+pad), min(b.Dy()-1, int(math.Ceil(cy))+pad)
+	period := (math.Pi * 2) / float64(segments)
+	dash := period * duty
+	feather := 0.06
+	for py := y0; py <= y1; py++ {
+		dy := float64(py) - cy
+		for px := x0; px <= x1; px++ {
+			dx := float64(px) - cx
+			d := math.Hypot(dx, dy)
+			edgeDist := math.Abs(d - radius)
+			if edgeDist >= half+0.9 {
+				continue
+			}
+			rcov := 1.0
+			if edgeDist > half-0.6 {
+				rcov = (half + 0.9 - edgeDist) / 1.5
+			}
+			ang := math.Mod(math.Atan2(dy, dx)-startAng, math.Pi*2)
+			if ang < 0 {
+				ang += math.Pi * 2
+			}
+			phase := math.Mod(ang, period)
+			if phase > dash+feather && phase < period-feather {
+				continue
+			}
+			acov := 1.0
+			if phase > dash {
+				acov = 1.0 - (phase-dash)/feather
+			} else if phase > period-feather {
+				acov = (phase - (period - feather)) / feather
+			} else if phase < feather {
+				acov = 0.5 + 0.5*(phase/feather)
+			}
+			cov := rcov * acov
+			if cov > 0.02 {
+				blendPx(dst, px, py, color.RGBA{c.R, c.G, c.B, uint8(float64(c.A) * cov)})
+			}
+		}
+	}
+}
+
+// DrawRingGauge draws a crisp circular progress arc with rounded end caps (now SDF-AA!).
+func DrawRingGauge(dst *image.RGBA, cx, cy, radius, thick, frac float64, trackCol, fillCol color.RGBA) {
+	DrawRingGaugeAA(dst, cx, cy, radius, thick, frac, trackCol, fillCol)
+}
+
+// DrawSparklineAuto renders a translucent area + AA polyline auto-scaled nicely for idle/active loads.
+func DrawSparklineAuto(dst *image.RGBA, x, y, w, h int, vals []float64, col color.RGBA) {
+	if len(vals) < 2 || w <= 4 || h <= 4 {
+		return
+	}
+	hi := 30.0
+	for _, v := range vals {
+		if v > hi {
+			hi = v
+		}
+	}
+	hi = math.Min(100.0, hi*1.22)
+	scaled := make([]float64, len(vals))
+	for i, v := range vals {
+		if v < 0 {
+			v = 0
+		}
+		scaled[i] = math.Min(100.0, (v/hi)*100.0)
+	}
+	DrawSparkline(dst, x, y, w, h, scaled, col)
 }
 
 // DrawSparkline renders a translucent filled area + AA polyline over rolling telemetry samples (0..100).
@@ -649,6 +761,12 @@ func DrawNavIcon(dst *image.RGBA, kind string, cx, cy float64, col color.RGBA) {
 		drawSegAA(dst, cx-4, cy-2, cx-1, cy+0.5, 1.1, col)
 		drawSegAA(dst, cx-1, cy+0.5, cx-4, cy+3, 1.1, col)
 		drawSegAA(dst, cx+1, cy+3, cx+4.5, cy+3, 1.1, col)
+	case "settings":
+		drawArcFast(dst, cx, cy, 4.6, 1.5, 0, math.Pi*2, col)
+		for i := 0; i < 6; i++ {
+			a := float64(i) * math.Pi / 3.0
+			drawSegAA(dst, cx+math.Cos(a)*5.4, cy+math.Sin(a)*5.4, cx+math.Cos(a)*8.0, cy+math.Sin(a)*8.0, 1.25, col)
+		}
 	default: // power
 		drawArcFast(dst, cx, cy+0.5, 6.4, 1.5, -math.Pi/2+0.55, math.Pi*2-1.1, col)
 		drawSegAA(dst, cx, cy-7.5, cx, cy-1.0, 1.5, col)
@@ -812,29 +930,82 @@ func drawProgressBar(dst *image.RGBA, x, y, w, h int, frac float64, fg color.RGB
 	fillRoundRect(dst, x, y, fw, h, h/2, fg)
 }
 
-func drawQRCode(dst *image.RGBA, x, y, size int, payload string) {
+var (
+	qrCacheMu   sync.Mutex
+	qrCacheKey  string
+	qrCacheImg  *image.RGBA
+	qrCacheHits int
+)
+
+func getCachedQR(payload string, size int) *image.RGBA {
+	key := payload + "|" + string(rune(size))
+	qrCacheMu.Lock()
+	defer qrCacheMu.Unlock()
+	if qrCacheImg != nil && qrCacheKey == key {
+		qrCacheHits++
+		return qrCacheImg
+	}
 	q, err := qrcode.New(payload, qrcode.Medium)
 	if err != nil {
-		return
+		return nil
 	}
 	bm := q.Bitmap()
 	if len(bm) == 0 {
-		return
+		return nil
 	}
-	fillRoundRect(dst, x, y, size, size, 10, color.RGBA{248, 250, 252, 255})
+	img := image.NewRGBA(image.Rect(0, 0, size, size))
+	fillRoundRect(img, 0, 0, size, size, 10, color.RGBA{248, 250, 252, 255})
 	pad := 6
 	inner := size - pad*2
 	cell := max(1, inner/len(bm))
-	ox := x + (size-cell*len(bm))/2
-	oy := y + (size-cell*len(bm))/2
+	ox := (size - cell*len(bm)) / 2
+	oy := (size - cell*len(bm)) / 2
 	dark := color.RGBA{6, 9, 15, 255}
 	for r, row := range bm {
 		for c, on := range row {
 			if on {
-				fillRect(dst, ox+c*cell, oy+r*cell, cell, cell, dark)
+				fillRect(img, ox+c*cell, oy+r*cell, cell, cell, dark)
 			}
 		}
 	}
+	qrCacheKey = key
+	qrCacheImg = img
+	return img
+}
+
+func blitRGBA(dst *image.RGBA, x, y int, src *image.RGBA) {
+	if src == nil {
+		return
+	}
+	sb := src.Bounds()
+	db := dst.Bounds()
+	for sy := 0; sy < sb.Dy(); sy++ {
+		dy := y + sy
+		if dy < 0 || dy >= db.Dy() {
+			continue
+		}
+		for sx := 0; sx < sb.Dx(); sx++ {
+			dx := x + sx
+			if dx < 0 || dx >= db.Dx() {
+				continue
+			}
+			so := sy*src.Stride + sx*4
+			a := src.Pix[so+3]
+			if a == 0 {
+				continue
+			}
+			if a >= 253 {
+				do := dy*dst.Stride + dx*4
+				dst.Pix[do], dst.Pix[do+1], dst.Pix[do+2], dst.Pix[do+3] = src.Pix[so], src.Pix[so+1], src.Pix[so+2], 255
+			} else {
+				blendPx(dst, dx, dy, color.RGBA{src.Pix[so], src.Pix[so+1], src.Pix[so+2], a})
+			}
+		}
+	}
+}
+
+func drawQRCode(dst *image.RGBA, x, y, size int, payload string) {
+	blitRGBA(dst, x, y, getCachedQR(payload, size))
 }
 
 func drawCursor(dst *image.RGBA, x, y int) {
