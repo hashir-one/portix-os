@@ -33,6 +33,15 @@ mv -f "$LIVE_RD/init" "$LIVE_RD/init.alpine" 2>/dev/null || true
 cat > "$LIVE_RD/init" <<'LIVEINIT'
 #!/bin/sh
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+# CRITICAL: Alpine initramfs ships /bin/busybox without symlinks until installed!
+BB="/bin/busybox"
+[ -x "$BB" ] || BB="/usr/bin/busybox"
+if [ -x "$BB" ]; then
+    "$BB" mkdir -p /usr/bin /usr/sbin /bin /sbin /proc /sys /dev /media/live /ro /rw /newroot
+    "$BB" --install -s
+fi
+
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
@@ -44,10 +53,10 @@ for m in ahci libahci sd_mod sr_mod mptspi mptsas mpt3sas vmw_pvscsi usb-storage
 done
 echo "PortixOS PC Live: searching for live/portix-pc-rootfs.squashfs..."
 
-# Wait up to 12s for ISO medium (CD or USB pendrive labeled PORTIX_PC)
+# Wait up to 15s for ISO medium (CD or USB pendrive labeled PORTIX_PC)
 FOUND=""
 i=0
-while [ "$i" -lt 24 ]; do
+while [ "$i" -lt 30 ]; do
     for dev in /dev/sr* /dev/sd* /dev/nvme* /dev/vd*; do
         [ -b "$dev" ] || continue
         if mount -o ro "$dev" /media/live 2>/dev/null; then
@@ -59,23 +68,31 @@ while [ "$i" -lt 24 ]; do
         fi
     done
     [ -n "$FOUND" ] && break
-    sleep 0.5
+    sleep 0.5 2>/dev/null || sleep 1
     i=$((i + 1))
 done
 
 if [ -z "$FOUND" ]; then
     echo "PortixOS PC Live: could not locate live/portix-pc-rootfs.squashfs — dropping to shell."
+    ls -la /dev/sr* /dev/sd* /dev/nvme* /dev/vd* 2>/dev/null || true
     exec /bin/sh
 fi
 
-mount -t squashfs -o ro,loop /media/live/live/portix-pc-rootfs.squashfs /ro
+echo "PortixOS PC Live: found $FOUND — mounting squashfs + tmpfs overlay..."
+mount -t squashfs -o ro,loop /media/live/live/portix-pc-rootfs.squashfs /ro || {
+    echo "PortixOS PC Live: failed to mount squashfs (loop/squashfs module missing?)"
+    exec /bin/sh
+}
 mount -t tmpfs -o size=75% tmpfs /rw
 mkdir -p /rw/upper /rw/work
-mount -t overlay overlay -o lowerdir=/ro,upperdir=/rw/upper,workdir=/rw/work /newroot
+mount -t overlay overlay -o lowerdir=/ro,upperdir=/rw/upper,workdir=/rw/work /newroot || {
+    echo "PortixOS PC Live: failed to mount overlayfs"
+    exec /bin/sh
+}
 
 # Pass live SquashFS + kernel + initrd into /newroot/media/live so mounts survive switch_root
 mkdir -p /newroot/media/live /newroot/run /newroot/etc/portix
-mount --move /media/live /newroot/media/live 2>/dev/null || cp -f /media/live/live/portix-pc-rootfs.squashfs /newroot/media/live/
+(mount --move /media/live /newroot/media/live 2>/dev/null || mount -o move /media/live /newroot/media/live 2>/dev/null) || cp -f /media/live/live/portix-pc-rootfs.squashfs /newroot/media/live/
 if [ -d /newroot/media/live/live ]; then
     ln -sfn /media/live/live /newroot/run/live
 else
@@ -88,12 +105,22 @@ mkdir -p /newroot/boot
 cp -f /newroot/media/live/boot/vmlinuz-lts /newroot/boot/vmlinuz-lts 2>/dev/null || true
 cp -f /newroot/media/live/boot/initramfs-lts /newroot/boot/initramfs-lts 2>/dev/null || true
 
-mount --move /dev /newroot/dev 2>/dev/null || true
-mount --move /proc /newroot/proc 2>/dev/null || true
-mount --move /sys /newroot/sys 2>/dev/null || true
+echo "PortixOS PC Live: switching root to OpenRC..."
+(mount --move /dev /newroot/dev 2>/dev/null || mount -o move /dev /newroot/dev 2>/dev/null || true)
+(mount --move /proc /newroot/proc 2>/dev/null || mount -o move /proc /newroot/proc 2>/dev/null || true)
+(mount --move /sys /newroot/sys 2>/dev/null || mount -o move /sys /newroot/sys 2>/dev/null || true)
 exec switch_root /newroot /sbin/init
 LIVEINIT
 chmod 0755 "$LIVE_RD/init"
+echo "[info] Verifying live initramfs contents (busybox + key modules)..."
+[ -x "$LIVE_RD/bin/busybox" ] || [ -x "$LIVE_RD/usr/bin/busybox" ] || { echo "ERROR: busybox missing in initramfs-live!" >&2; exit 1; }
+for mod in overlay squashfs isofs loop; do
+    if ! find "$LIVE_RD/lib/modules" -name "${mod}.ko*" 2>/dev/null | grep -q .; then
+        echo "[warn] module not found in initramfs-live: $mod"
+    else
+        echo "[OK] initramfs-live has module: $mod"
+    fi
+done
 (cd "$LIVE_RD" && find . | cpio -H newc -o 2>/dev/null | gzip -6 > "$STAGE/boot/initramfs-live")
 cp -f "$OUT/initramfs-lts" "$STAGE/boot/initramfs-lts"
 rm -rf "$LIVE_RD"
