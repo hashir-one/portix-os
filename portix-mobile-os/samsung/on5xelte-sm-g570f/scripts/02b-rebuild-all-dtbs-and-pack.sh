@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 KDIR="$WORK/kernel"
-OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
+OUT="$MODEL_ROOT/out"
 HOST_CFLAGS="-O2 -fcommon -std=gnu11 -Wno-error -Wno-implicit-function-declaration -Wno-int-conversion -Wno-incompatible-pointer-types"
 
 export ARCH=arm64
@@ -28,4 +30,4 @@ cp -f arch/arm64/boot/dts/exynos7570-on5xelte*.dtb "$OUT/dtb/"
 scripts/dtbtool_exynos/dtbtool -o "$OUT/dt.img" -s 2048 "$OUT/dtb/"*.dtb
 
 echo "--- Packing boot.img ---"
-bash /mnt/d/PROJECS/portix-os-on5xelte/scripts/04-pack-bootimg.sh
+bash "$SCRIPT_DIR/04-pack-bootimg.sh"

@@ -4,7 +4,9 @@
 # device's own backed-up stock boot.img (via `abootimg -i stock-boot.img`) before flashing!
 set -euo pipefail
 
-OUT_WIN="/mnt/d/PROJECS/portix-os-on5xelte/out"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+OUT_WIN="$MODEL_ROOT/out"
 IMG="$OUT_WIN/Image"
 RD="$OUT_WIN/initramfs-portix.cpio.gz"
 DT="$OUT_WIN/dt.img"

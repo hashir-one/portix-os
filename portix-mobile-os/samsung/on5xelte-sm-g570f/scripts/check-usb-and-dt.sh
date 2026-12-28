@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd /root/portix-os/kernel
-OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
+OUT="$MODEL_ROOT/out"
 
 echo "--- RNDIS / USB GADGET CONFIG ---"
 grep -E "RNDIS|USB_F_|USB_ETH|ECM|NCM|G_ANDROID|USB_CONFIGFS" .config || true

@@ -3,8 +3,10 @@
 # plus SHA256SUMS.txt inside out/release/.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 VERSION="${VERSION:-v1.0.3}"
-OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
+OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-twrp-stage"
 ZIP_NAME="portix-os-${VERSION}-on5xelte-twrp.zip"

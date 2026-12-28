@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd /root/portix-os/kernel
-OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
+OUT="$MODEL_ROOT/out"
 
 echo "--- DTS MAKEFILE (on5xelte) ---"
 grep -n -C 2 "on5xelte" arch/arm64/boot/dts/Makefile || true

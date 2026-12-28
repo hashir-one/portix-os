@@ -4,8 +4,10 @@
 #   2. out/portix-os-rootfs.tar.gz    (full headless Alpine Linux aarch64 rootfs for PortixOS)
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
-OUT_WIN="/mnt/d/PROJECS/portix-os-on5xelte/out"
+OUT_WIN="$MODEL_ROOT/out"
 ALPINE_VER="${ALPINE_VER:-3.21}"
 ALPINE_POINT="${ALPINE_POINT:-3.21.3}"
 MINI_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/releases/aarch64/alpine-minirootfs-${ALPINE_POINT}-aarch64.tar.gz"
@@ -202,10 +204,10 @@ EOF
 chmod 0755 "$WORK/rootfs/etc/init.d/portix"
 
 # OpenRC services: Cloudflare tunnels (supervised with offline DNS backoff)
-install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-tunnel-run.sh "$WORK/rootfs/usr/local/bin/portixos-tunnel-run"
+install -m 0755 "$SCRIPT_DIR/portixos-tunnel-run.sh" "$WORK/rootfs/usr/local/bin/portixos-tunnel-run"
 mkdir -p "$WORK/rootfs/etc/udhcpc/post-bound" "$WORK/rootfs/etc/udhcpc/post-renew"
-install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/udhcpc-portix-dns.sh "$WORK/rootfs/etc/udhcpc/post-bound/99-portixos-dns"
-install -m 0755 /mnt/d/PROJECS/portix-os-on5xelte/scripts/udhcpc-portix-dns.sh "$WORK/rootfs/etc/udhcpc/post-renew/99-portixos-dns"
+install -m 0755 "$SCRIPT_DIR/udhcpc-portix-dns.sh" "$WORK/rootfs/etc/udhcpc/post-bound/99-portixos-dns"
+install -m 0755 "$SCRIPT_DIR/udhcpc-portix-dns.sh" "$WORK/rootfs/etc/udhcpc/post-renew/99-portixos-dns"
 
 for t in panel apps; do
   if [ "$t" = "panel" ]; then
@@ -312,7 +314,7 @@ EOF
 chmod 0755 "$WORK/rootfs/usr/local/bin/journalctl"
 
 # Local.d scripts: finalize boot stage, runtime dirs, and host firewall
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/00-portixos-init.start "$WORK/rootfs/etc/local.d/00-portixos-init.start"
+cp -f "$SCRIPT_DIR/00-portixos-init.start" "$WORK/rootfs/etc/local.d/00-portixos-init.start"
 chmod 0755 "$WORK/rootfs/etc/local.d/00-portixos-init.start"
 
 cat > "$WORK/rootfs/etc/local.d/01-portixos-stack.start" <<'EOF'
@@ -389,7 +391,7 @@ EOF
 chmod 0755 "$WORK/rootfs/etc/periodic/daily/portixos-backup"
 
 # Early-boot hardware/cgroups/zram/RNDIS/Wi-Fi/bootanim + graceful shutdown/reboot sequence
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-early.initd "$WORK/rootfs/etc/init.d/portixos-early"
+cp -f "$SCRIPT_DIR/portixos-early.initd" "$WORK/rootfs/etc/init.d/portixos-early"
 chmod 0755 "$WORK/rootfs/etc/init.d/portixos-early"
 ln -sf /etc/init.d/portixos-early "$WORK/rootfs/etc/runlevels/boot/portixos-early"
 
@@ -428,16 +430,16 @@ if [ -f "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" ]; then
   sed -i 's/^pm.max_children = .*/pm.max_children = 10/' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
   grep -q '^pm.max_requests' "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" || echo 'pm.max_requests = 500' >> "$WORK/rootfs/etc/php83/php-fpm.d/www.conf"
 fi
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-backup.sh "$WORK/rootfs/usr/local/bin/portixos-backup"
+cp -f "$SCRIPT_DIR/portixos-backup.sh" "$WORK/rootfs/usr/local/bin/portixos-backup"
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-backup"
-if [ -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-firewall.sh ]; then
-  cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-firewall.sh "$WORK/rootfs/usr/local/bin/portixos-firewall"
+if [ -f "$SCRIPT_DIR/portixos-firewall.sh" ]; then
+  cp -f "$SCRIPT_DIR/portixos-firewall.sh" "$WORK/rootfs/usr/local/bin/portixos-firewall"
   chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-firewall"
 fi
 
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-shutdown.sh "$WORK/rootfs/usr/local/bin/portixos-shutdown"
+cp -f "$SCRIPT_DIR/portixos-shutdown.sh" "$WORK/rootfs/usr/local/bin/portixos-shutdown"
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-shutdown"
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-shutdown.initd "$WORK/rootfs/etc/init.d/portixos-shutdown"
+cp -f "$SCRIPT_DIR/portixos-shutdown.initd" "$WORK/rootfs/etc/init.d/portixos-shutdown"
 chmod 0755 "$WORK/rootfs/etc/init.d/portixos-shutdown"
 mkdir -p "$WORK/rootfs/etc/runlevels/shutdown"
 ln -sf /etc/init.d/portixos-shutdown "$WORK/rootfs/etc/runlevels/shutdown/portixos-shutdown"
@@ -494,9 +496,9 @@ EOF
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-status"
 
 # Adaptive Power & Thermal Controller (portixos-powerd)
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-powerd.sh "$WORK/rootfs/usr/local/bin/portixos-powerd"
+cp -f "$SCRIPT_DIR/portixos-powerd.sh" "$WORK/rootfs/usr/local/bin/portixos-powerd"
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-powerd"
-cp -f /mnt/d/PROJECS/portix-os-on5xelte/scripts/portixos-powerd.initd "$WORK/rootfs/etc/init.d/portixos-powerd"
+cp -f "$SCRIPT_DIR/portixos-powerd.initd" "$WORK/rootfs/etc/init.d/portixos-powerd"
 chmod 0755 "$WORK/rootfs/etc/init.d/portixos-powerd"
 ln -sf /etc/init.d/portixos-powerd "$WORK/rootfs/etc/runlevels/default/portixos-powerd"
 mkdir -p "$WORK/rootfs/etc/periodic/15min"

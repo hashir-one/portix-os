@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 ROOTFS="$WORK/rootfs"
 INITRD="$WORK/initrd"
-BACKUP="/mnt/d/PROJECS/portix-os-on5xelte/device-backup"
-OUT="/mnt/d/PROJECS/portix-os-on5xelte/out"
+BACKUP="$MODEL_ROOT/device-backup"
+OUT="$MODEL_ROOT/out"
 
 echo "[1/4] Checking pulled Wi-Fi blobs..."
 if [ -d "$BACKUP/wifi/wifi" ]; then
@@ -183,7 +185,7 @@ echo "[4/4] Re-tarring portix-os-rootfs.tar.gz and re-packing portix-os-boot.img
 tar -C "$ROOTFS" -czf "$OUT/portix-os-rootfs.tar.gz" .
 # Use stock-like cmdline preserving hardware params & permissive selinux
 CMDLINE="console=null androidboot.hardware=samsungexynos7570 androidboot.selinux=permissive clk_ignore_unused selinux=0" \
-  bash /mnt/d/PROJECS/portix-os-on5xelte/scripts/04-pack-bootimg.sh
+  bash "$SCRIPT_DIR/04-pack-bootimg.sh"
 
 ls -lh "$OUT/initramfs-portix.cpio.gz" "$OUT/portix-os-rootfs.tar.gz" "$OUT/portix-os-boot.img"
 echo "[OK] Ready for zero-wipe deploy to SM-G570F!"

@@ -1,7 +1,7 @@
 param(
     [string]$Serial = "",
     [string]$AdbPath = "C:\Users\Hashir M\AppData\Local\Android\Sdk\platform-tools\adb.exe",
-    [string]$BackupDir = "D:\PROJECS\portix-os-on5xelte\device-backup"
+    [string]$BackupDir = (Join-Path (Split-Path -Parent $PSScriptRoot) "device-backup")
 )
 
 $ErrorActionPreference = "Continue"

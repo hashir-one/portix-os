@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 KDIR="$WORK/kernel"
 TC="$WORK/tc/bin/aarch64-linux-android-"
-OUT_WIN="/mnt/d/PROJECS/portix-os-on5xelte/out"
-FRAG="/mnt/d/PROJECS/portix-os-on5xelte/configs/portixos_on5xelte.fragment"
+OUT_WIN="$MODEL_ROOT/out"
+FRAG="$MODEL_ROOT/configs/portixos_on5xelte.fragment"
 JOBS="${JOBS:-8}"
 
 mkdir -p "$OUT_WIN"

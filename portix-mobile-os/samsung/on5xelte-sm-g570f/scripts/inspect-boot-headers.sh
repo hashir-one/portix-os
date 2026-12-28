@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-python3 - <<'PY'
-import struct
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+MODEL_ROOT="$MODEL_ROOT" python3 - <<'PY'
+import os, struct
 from pathlib import Path
 
+root = Path(os.environ["MODEL_ROOT"])
 for name in ("stock-boot.img", "stock-recovery.img", "portix-os-boot.img"):
-    p = Path("/mnt/d/PROJECS/portix-os-on5xelte/device-backup") / name
+    p = root / "device-backup" / name
     if not p.exists():
-        p = Path("/mnt/d/PROJECS/portix-os-on5xelte/out") / name
+        p = root / "out" / name
     data = p.read_bytes()
     hdr = struct.unpack("<8sIIIIIIIIII16s512s32s1024s", data[:1632])
     magic, ksz, kaddr, rsz, raddr, ssz, saddr, taddr, ps, u0, u1, pname, cmd, iid, ext = hdr

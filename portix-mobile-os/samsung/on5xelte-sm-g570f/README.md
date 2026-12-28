@@ -89,7 +89,7 @@ flowchart TB
 ```bash
 # 0. Cross-compile Portix panel from the `panel` branch
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" \
-  -o /mnt/d/PROJECS/portix-os-on5xelte/out/portix ./cmd/server
+  -o /mnt/d/PROJECS/portix-os/portix-mobile-os/samsung/on5xelte-sm-g570f/out/portix ./cmd/server
 
 # 1. Cross-compile framebuffer HUD
 cd portixos-ui
