@@ -20,17 +20,19 @@ type PixelFormat struct {
 
 // Framebuffer wraps /dev/fb0 (or an offscreen headless Canvas for PNG test renders).
 type Framebuffer struct {
-	mu      sync.Mutex
-	file    *os.File
-	mem     []byte
-	vinfo   [160]byte
-	Width   int
-	Height  int
-	LineLen int
-	SmemLen int
-	Format  PixelFormat
-	Canvas  *image.RGBA
-	awake   bool
+	mu          sync.Mutex
+	file        *os.File
+	ttyFile     *os.File
+	mem         []byte
+	vinfo       [160]byte
+	Width       int
+	Height      int
+	LineLen     int
+	SmemLen     int
+	Format      PixelFormat
+	Canvas      *image.RGBA
+	awake       bool
+	kdGraphics  bool
 }
 
 // NewOffscreenFB builds an in-memory canvas for unit tests and PNG preview renders.
@@ -44,15 +46,16 @@ func NewOffscreenFB(w, h int) *Framebuffer {
 	}
 }
 
-// DetectPixelFormat decodes fb_var_screeninfo bytes (BPP at 24..28, R/G/B bitfields at 56..104).
+// DetectPixelFormat decodes Linux fb_var_screeninfo bitfields:
+// bits_per_pixel@24, red.offset@32, green.offset@44, blue.offset@56.
 func DetectPixelFormat(vinfo []byte) PixelFormat {
-	if len(vinfo) < 104 {
+	if len(vinfo) < 68 {
 		return PixelFormat{BPP: 32, RedOffset: 16, GreenOffset: 8, BlueOffset: 0, IsBGRA: true}
 	}
 	bpp := int(binary.LittleEndian.Uint32(vinfo[24:28]))
-	rOff := binary.LittleEndian.Uint32(vinfo[56:60])
-	gOff := binary.LittleEndian.Uint32(vinfo[68:72])
-	bOff := binary.LittleEndian.Uint32(vinfo[80:84])
+	rOff := binary.LittleEndian.Uint32(vinfo[32:36])
+	gOff := binary.LittleEndian.Uint32(vinfo[44:48])
+	bOff := binary.LittleEndian.Uint32(vinfo[56:60])
 	pf := PixelFormat{
 		BPP:         bpp,
 		RedOffset:   rOff,

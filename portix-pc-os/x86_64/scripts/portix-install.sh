@@ -8,6 +8,9 @@ DISK=""
 SCHEME="mbr" # mbr (BIOS + UEFI, Toshiba A505 default!) | gpt (UEFI only)
 HOSTNAME="portix-pc"
 LID="server"
+TZ="Asia/Kolkata"
+PW_FILE=""
+ENABLE_FW="1"
 SQUASH="/run/live/portix-pc-rootfs.squashfs"
 
 while [ $# -gt 0 ]; do
@@ -16,6 +19,9 @@ while [ $# -gt 0 ]; do
         --scheme) SCHEME="$2"; shift 2 ;;
         --hostname) HOSTNAME="$2"; shift 2 ;;
         --lid) LID="$2"; shift 2 ;;
+        --tz) TZ="$2"; shift 2 ;;
+        --password-file) PW_FILE="$2"; shift 2 ;;
+        --no-firewall) ENABLE_FW="0"; shift 1 ;;
         --squash) SQUASH="$2"; shift 2 ;;
         *) shift ;;
     esac
@@ -31,10 +37,18 @@ die() {
 }
 
 [ -b "$DISK" ] || die "Invalid target disk: $DISK"
+if [ ! -f "$SQUASH" ]; then
+    for cand in /media/live/live/portix-pc-rootfs.squashfs /media/live/portix-pc-rootfs.squashfs /run/live/portix-pc-rootfs.squashfs; do
+        if [ -f "$cand" ]; then
+            SQUASH="$cand"
+            break
+        fi
+    done
+fi
 [ -f "$SQUASH" ] || die "Missing live rootfs squashfs: $SQUASH"
 
 # Hard safety guard: NEVER allow installing onto the live boot medium
-LIVE_SRC="$(findmnt -n -o SOURCE /run/live 2>/dev/null || findmnt -n -o SOURCE / 2>/dev/null || true)"
+LIVE_SRC="$(findmnt -n -o SOURCE /media/live 2>/dev/null || findmnt -n -o SOURCE /run/live 2>/dev/null || findmnt -n -o SOURCE / 2>/dev/null || true)"
 case "$LIVE_SRC" in
     "${DISK}"*) die "REFUSED: $DISK is the active boot media!" ;;
 esac
@@ -80,10 +94,23 @@ mount "$P1" "$TGT/boot"
 emit 50 "Extracting PortixOS PC rootfs (this takes ~25-60s)..."
 unsquashfs -f -d "$TGT" "$SQUASH" >/dev/null
 
-emit 75 "Configuring hostname, fstab, and laptop lid policy..."
+emit 75 "Configuring hostname, account, timezone & lid policy..."
 rm -f "$TGT/etc/portix/.live-iso" "$TGT/etc/portix/.needs-resize"
 echo "$HOSTNAME" > "$TGT/etc/hostname"
+sed -i "s|portix-pc|$HOSTNAME|g" "$TGT/etc/hosts" 2>/dev/null || true
 echo "$LID" > "$TGT/etc/portix/lid-policy"
+touch "$TGT/etc/portix/.setup-done"
+if [ -n "$TZ" ] && [ -f "$TGT/usr/share/zoneinfo/$TZ" ]; then
+    ln -sf "/usr/share/zoneinfo/$TZ" "$TGT/etc/localtime"
+    echo "$TZ" > "$TGT/etc/timezone"
+fi
+if [ -n "$PW_FILE" ] && [ -f "$PW_FILE" ]; then
+    PW="$(cat "$PW_FILE")"
+    printf 'root:%s\n' "$PW" | chroot "$TGT" chpasswd >/dev/null 2>&1 || true
+fi
+if [ "$ENABLE_FW" = "0" ]; then
+    rm -f "$TGT/etc/local.d/02-portixos-firewall.start"
+fi
 UUID_P1="$(blkid -s UUID -o value "$P1")"
 UUID_P2="$(blkid -s UUID -o value "$P2")"
 cat > "$TGT/etc/fstab" <<EOF
@@ -91,22 +118,24 @@ UUID=$UUID_P2  /      ext4  defaults,noatime  0 1
 UUID=$UUID_P1  /boot  vfat  defaults,umask=0077  0 2
 EOF
 cp -f /boot/vmlinuz-lts /boot/initramfs-lts "$TGT/boot/" 2>/dev/null || \
+    cp -f /media/live/boot/vmlinuz-lts /media/live/boot/initramfs-lts "$TGT/boot/" 2>/dev/null || \
     cp -f /run/live/vmlinuz-lts /run/live/initramfs-lts "$TGT/boot/"
 
 emit 86 "Installing dual GRUB bootloader ($SCHEME)..."
+mkdir -p "$TGT/var/log/portix"
 for d in dev proc sys run; do mount --bind "/$d" "$TGT/$d"; done
 if [ "$SCHEME" = "mbr" ]; then
-    chroot "$TGT" grub-install --target=i386-pc --recheck "$DISK" >/dev/null 2>&1 || die "GRUB BIOS install failed"
+    chroot "$TGT" grub-install --target=i386-pc --recheck "$DISK" >>"$TGT/var/log/portix/install.log" 2>&1 || die "GRUB BIOS install failed (see /var/log/portix/install.log)"
 fi
 if [ -d "$TGT/usr/lib/grub/x86_64-efi" ]; then
-    chroot "$TGT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram >/dev/null 2>&1 || true
+    chroot "$TGT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram >>"$TGT/var/log/portix/install.log" 2>&1 || true
 fi
 cat > "$TGT/boot/grub/grub.cfg" <<EOF
 set timeout=3
 set default=0
 menuentry "PortixOS PC ($HOSTNAME)" {
     search --no-floppy --fs-uuid --set=root $UUID_P1
-    linux /vmlinuz-lts root=UUID=$UUID_P2 rootwait rw quiet
+    linux /vmlinuz-lts root=UUID=$UUID_P2 rootwait rw loglevel=3 vt.global_cursor_default=0
     initrd /initramfs-lts
 }
 menuentry "PortixOS PC (Safe Console / Recovery)" {

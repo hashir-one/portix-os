@@ -4,12 +4,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 )
 
 func main() {
 	mode := flag.String("mode", "auto", "auto | bootanim | setup | installer | hud | shutdown | reboot")
 	fbPath := flag.String("fb", "/dev/fb0", "Framebuffer device path")
 	testRender := flag.String("test-render", "", "Render one frame offscreen to PNG path (hud/installer/setup/bootanim) and exit")
+	step := flag.Int("step", 0, "Installer step for --test-render (0..5)")
 	width := flag.Int("w", 1366, "Offscreen width for --test-render (Toshiba A505 native: 1366)")
 	height := flag.Int("h", 768, "Offscreen height for --test-render (Toshiba A505 native: 768)")
 	flag.Parse()
@@ -19,13 +22,27 @@ func main() {
 		snap := DemoSnapshot()
 		switch *mode {
 		case "installer":
-			RenderInstaller(fb, NewInstallerState(snap.Disks))
+			st := NewInstallerState(snap.Disks)
+			st.Step = *step
+			st.NICs = []NICInfo{{Name: "eth0", IP: "192.168.1.48", Up: true}, {Name: "wlan0", IP: "", Up: false}}
+			st.Firmware = "Legacy BIOS"
+			st.CPUModel = snap.CPUModel
+			st.MemTotalMB = snap.MemTotalMB
+			st.CurX, st.CurY = *width-210, *height-82
+			st.ShowCursor = true
+			if *step == 5 {
+				st.Pct = 62
+				st.Stage = "Copying PortixOS PC system & Docker stack..."
+				st.ShowDetails = true
+				st.Logs = []string{"[  8%] Unmounting /dev/sda...", "[ 16%] Created MBR layout (BOOT 512M + PORTIX_ROOT ext4)", "[ 28%] Formatting FAT32 BOOT & ext4 PORTIX_ROOT...", "[ 50%] Extracting rootfs squashfs..."}
+			}
+			RenderInstaller(fb, st)
 		case "setup":
 			RenderWizard(fb, NewWizardState(), snap)
 		case "bootanim":
 			RenderBootFrame(fb, 0.72, "Enabling laptop lid-close protection & multi-NIC firewall...", "PortixOS PC")
 		default:
-			RenderHUD(fb, snap, 0, 0, 0, false)
+			RenderHUD(fb, snap, 0, *width/2, *height/2, true)
 		}
 		if err := fb.SavePNG(*testRender); err != nil {
 			fmt.Fprintf(os.Stderr, "SavePNG failed: %v\n", err)
@@ -42,6 +59,15 @@ func main() {
 		os.Exit(0)
 	}
 	defer fb.Close()
+
+	// Ensure KD_TEXT is always restored if killed cleanly via SIGINT/SIGTERM
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		fb.Close()
+		os.Exit(0)
+	}()
 
 	switch *mode {
 	case "bootanim":

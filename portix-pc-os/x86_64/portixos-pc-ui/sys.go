@@ -346,7 +346,10 @@ func ListBlockDisks() []DiskItem {
 	if err != nil {
 		return nil
 	}
-	bootSrc, _ := exec.Command("findmnt", "-n", "-o", "SOURCE", "/run/live").Output()
+	bootSrc, _ := exec.Command("findmnt", "-n", "-o", "SOURCE", "/media/live").Output()
+	if len(strings.TrimSpace(string(bootSrc))) == 0 {
+		bootSrc, _ = exec.Command("findmnt", "-n", "-o", "SOURCE", "/run/live").Output()
+	}
 	if len(strings.TrimSpace(string(bootSrc))) == 0 {
 		bootSrc, _ = exec.Command("findmnt", "-n", "-o", "SOURCE", "/").Output()
 	}
@@ -408,6 +411,48 @@ func ReadLogTail(maxLines int) []string {
 func SetLidPolicy(policy string) {
 	_ = os.MkdirAll("/etc/portix", 0755)
 	_ = os.WriteFile(lidPolicyFile, []byte(policy+"\n"), 0644)
+}
+
+// FirmwareMode reports whether this PC booted via UEFI or Legacy BIOS.
+func FirmwareMode() string {
+	if _, err := os.Stat("/sys/firmware/efi"); err == nil {
+		return "UEFI"
+	}
+	return "Legacy BIOS"
+}
+
+// NICInfo describes a physical/virtual network adapter for the installer wizard.
+type NICInfo struct {
+	Name string
+	IP   string
+	Up   bool
+}
+
+// ListNICs enumerates real non-loopback, non-container network adapters.
+func ListNICs() []NICInfo {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var out []NICInfo
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if strings.HasPrefix(iface.Name, "docker") || strings.HasPrefix(iface.Name, "br-") || strings.HasPrefix(iface.Name, "veth") {
+			continue
+		}
+		info := NICInfo{Name: iface.Name, Up: iface.Flags&net.FlagUp != 0}
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.To4() != nil {
+				info.IP = ipnet.IP.String()
+				break
+			}
+		}
+		out = append(out, info)
+	}
+	return out
 }
 
 // SetPowerMode writes /etc/portix/power-mode ("eco" | "balanced" | "turbo" | "auto").

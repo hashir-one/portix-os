@@ -285,7 +285,13 @@ func RunHUD(fb *Framebuffer, in *InputManager) {
 				}
 				fb.Wake()
 				cx, cy := in.Cursor()
-				RenderHUD(fb, snap, activeTab, cx, cy, false)
+				RenderHUD(fb, snap, activeTab, cx, cy, true)
+				fb.Present()
+			} else if ev.Kind == "move" {
+				if IsLidClosed() {
+					continue
+				}
+				RenderHUD(fb, snap, activeTab, ev.X, ev.Y, true)
 				fb.Present()
 			} else if ev.Kind == "click" {
 				fb.Wake()
