@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -211,38 +213,113 @@ func (h *FileManagerHandler) Search(c *gin.Context) {
 	httputil.Success(c, results)
 }
 
-// Upload handles POST /api/files/upload (multipart form)
+// Upload handles POST /api/files/upload (streaming multipart form, low RAM)
 func (h *FileManagerHandler) Upload(c *gin.Context) {
-	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 100*1024*1024) // 100MB
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, filemanager.MaxUploadSize+2*1024*1024)
 
-	destDir := c.PostForm("path")
-	if destDir == "" {
-		if config.Get().Mode == config.ModeAndroid {
-			destDir = filepath.Join(config.Get().DataDir, "tmp")
-			_ = os.MkdirAll(destDir, 0700)
-		} else {
-			destDir = "/tmp"
+	mr, err := c.Request.MultipartReader()
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			httputil.Error(c, http.StatusRequestEntityTooLarge, "file exceeds max upload size (100 MB)")
+			return
 		}
-	}
-
-	file, header, err := c.Request.FormFile("file")
-	if err != nil {
-		httputil.Error(c, 400, "no file provided: "+err.Error())
+		httputil.Error(c, http.StatusBadRequest, "invalid multipart upload: "+err.Error())
 		return
 	}
-	defer file.Close()
 
-	savedPath, err := filemanager.SaveUpload(destDir, header.Filename, file)
-	if err != nil {
-		httputil.Error(c, 500, err.Error())
+	destDir := ""
+	savedPath := ""
+	filename := ""
+	var size int64
+
+	defaultTmp := "/tmp"
+	if config.Get().Mode == config.ModeAndroid {
+		defaultTmp = filepath.Join(config.Get().DataDir, "tmp")
+		_ = os.MkdirAll(defaultTmp, 0700)
+	}
+
+	for {
+		part, err := mr.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) || strings.Contains(err.Error(), "request body too large") {
+				if savedPath != "" {
+					_ = os.Remove(savedPath)
+				}
+				httputil.Error(c, http.StatusRequestEntityTooLarge, "file exceeds max upload size (100 MB)")
+				return
+			}
+			if savedPath != "" {
+				_ = os.Remove(savedPath)
+			}
+			httputil.Error(c, http.StatusBadRequest, "upload interrupted: "+err.Error())
+			return
+		}
+
+		if part.FormName() == "path" {
+			buf := make([]byte, 4096)
+			n, _ := io.ReadFull(part, buf)
+			destDir = strings.TrimSpace(string(buf[:n]))
+			_ = part.Close()
+			continue
+		}
+
+		if part.FormName() == "file" {
+			target := destDir
+			if target == "" {
+				target = defaultTmp
+			}
+			filename = part.FileName()
+			p, saveErr := filemanager.SaveUpload(target, filename, part)
+			_ = part.Close()
+			if saveErr != nil {
+				if strings.Contains(saveErr.Error(), "max upload size") || strings.Contains(saveErr.Error(), "request body too large") {
+					httputil.Error(c, http.StatusRequestEntityTooLarge, "file exceeds max upload size (100 MB)")
+					return
+				}
+				httputil.Error(c, http.StatusInternalServerError, saveErr.Error())
+				return
+			}
+			savedPath = p
+			if st, statErr := os.Stat(p); statErr == nil {
+				size = st.Size()
+			}
+			continue
+		}
+		_ = part.Close()
+	}
+
+	if savedPath == "" {
+		httputil.Error(c, http.StatusBadRequest, "no file provided")
 		return
+	}
+
+	// If a client sent 'file' before 'path', move from defaultTmp into destDir safely
+	if destDir != "" && filepath.Dir(savedPath) == filepath.Clean(defaultTmp) && filepath.Clean(destDir) != filepath.Clean(defaultTmp) {
+		f, openErr := os.Open(savedPath)
+		if openErr != nil {
+			httputil.Error(c, http.StatusInternalServerError, openErr.Error())
+			return
+		}
+		movedPath, moveErr := filemanager.SaveUpload(destDir, filename, f)
+		f.Close()
+		_ = os.Remove(savedPath)
+		if moveErr != nil {
+			httputil.Error(c, http.StatusInternalServerError, moveErr.Error())
+			return
+		}
+		savedPath = movedPath
 	}
 
 	httputil.Success(c, gin.H{
 		"message":  "uploaded",
 		"path":     savedPath,
-		"filename": header.Filename,
-		"size":     header.Size,
+		"filename": filepath.Base(filename),
+		"size":     size,
 	})
 }
 

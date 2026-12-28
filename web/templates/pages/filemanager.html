@@ -347,22 +347,28 @@
         <div class="modal">
             <div class="modal-header">
                 <h3>Upload File</h3>
-                <button class="modal-close" aria-label="Close modal" onclick="closeModal('uploadModal')">✕</button>
+                <button type="button" class="modal-close" aria-label="Close modal" onclick="cancelUploadModal()">✕</button>
             </div>
             <div class="modal-body">
-                <div class="form-group">
-                    <label>Select file</label>
-                    <input type="file" id="uploadFile" class="form-control">
+                <div class="form-group" style="margin-bottom:10px;">
+                    <label for="uploadFileInput">Select file (max 100 MB via Cloudflare Tunnel)</label>
+                    <input type="file" id="uploadFileInput" class="form-control" onchange="onUploadFileSelected()">
+                    <div id="uploadFileMeta" style="font-size:0.78rem; color:var(--text-muted); margin-top:6px;"></div>
                 </div>
-                <div id="uploadProgress" style="display:none;">
-                    <div class="stat-bar">
+                <div id="uploadProgress" style="display:none; margin-top:12px;">
+                    <div style="display:flex; justify-content:space-between; font-size:0.78rem; color:var(--text-secondary); margin-bottom:6px;" class="mono">
+                        <span id="uploadStatusText">Uploading...</span>
+                        <span id="uploadPctText">0%</span>
+                    </div>
+                    <div class="stat-bar" style="height:8px; margin-top:0;">
                         <div class="stat-bar-fill" id="uploadBar" style="width:0%"></div>
                     </div>
                 </div>
+                <div id="uploadError" style="display:none; margin-top:12px; padding:10px 12px; border-radius:8px; border:1px solid var(--accent-red-border); background:var(--accent-red-glow); color:var(--accent-red-text); font-size:0.82rem;"></div>
             </div>
             <div class="modal-footer">
-                <button class="btn btn-ghost" onclick="closeModal('uploadModal')">Cancel</button>
-                <button class="btn btn-primary" onclick="uploadFile()">Upload</button>
+                <button type="button" class="btn btn-ghost" onclick="cancelUploadModal()">Cancel</button>
+                <button type="button" class="btn btn-primary" id="uploadSubmitBtn" onclick="submitUpload()">Upload</button>
             </div>
         </div>
     </div>
@@ -685,20 +691,138 @@
             window.open('/api/files/download?path=' + encodeURIComponent(path), '_blank');
         }
 
-        function showUploadModal() { document.getElementById('uploadModal').classList.add('active'); }
+        let activeUploadXHR = null;
 
-        async function uploadFile() {
-            const input = document.getElementById('uploadFile');
-            if (!input.files.length) return;
+        function resetUploadUI() {
+            document.getElementById('uploadProgress').style.display = 'none';
+            document.getElementById('uploadBar').style.width = '0%';
+            document.getElementById('uploadStatusText').textContent = 'Uploading...';
+            document.getElementById('uploadPctText').textContent = '0%';
+            const errEl = document.getElementById('uploadError');
+            errEl.style.display = 'none';
+            errEl.textContent = '';
+            const btn = document.getElementById('uploadSubmitBtn');
+            btn.disabled = false;
+            btn.textContent = 'Upload';
+        }
+
+        function onUploadFileSelected() {
+            const input = document.getElementById('uploadFileInput');
+            const meta = document.getElementById('uploadFileMeta');
+            const errEl = document.getElementById('uploadError');
+            errEl.style.display = 'none';
+            if (!input.files.length) { meta.textContent = ''; return; }
+            const f = input.files[0];
+            meta.textContent = `${f.name} • ${formatBytes(f.size)} → ${currentPath}`;
+            if (f.size > 100 * 1024 * 1024) {
+                errEl.textContent = `File is ${formatBytes(f.size)} — exceeds the 100 MB limit (Cloudflare Tunnel free tier rejects larger uploads). Use scp/SFTP or split the archive.`;
+                errEl.style.display = 'block';
+            }
+        }
+
+        function showUploadModal() {
+            if (activeUploadXHR) { activeUploadXHR.abort(); activeUploadXHR = null; }
+            document.getElementById('uploadFileInput').value = '';
+            document.getElementById('uploadFileMeta').textContent = 'Destination: ' + currentPath;
+            resetUploadUI();
+            document.getElementById('uploadModal').classList.add('active');
+        }
+
+        function cancelUploadModal() {
+            if (activeUploadXHR) {
+                activeUploadXHR.abort();
+                activeUploadXHR = null;
+                showToast('Upload cancelled', 'warning');
+            }
+            resetUploadUI();
+            closeModal('uploadModal');
+        }
+
+        function submitUpload() {
+            const input = document.getElementById('uploadFileInput');
+            const errEl = document.getElementById('uploadError');
+            const btn = document.getElementById('uploadSubmitBtn');
+            errEl.style.display = 'none';
+
+            if (!input.files || !input.files.length) {
+                errEl.textContent = 'Please select a file first.';
+                errEl.style.display = 'block';
+                showToast('Please select a file first', 'warning');
+                return;
+            }
+            const file = input.files[0];
+            if (file.size > 100 * 1024 * 1024) {
+                errEl.textContent = `File is ${formatBytes(file.size)} — exceeds the 100 MB upload limit. Use scp/SFTP for larger archives.`;
+                errEl.style.display = 'block';
+                return;
+            }
 
             const formData = new FormData();
-            formData.append('file', input.files[0]);
             formData.append('path', currentPath);
+            formData.append('file', file);
 
-            const resp = await fetch('/api/files/upload', { method: 'POST', body: formData, credentials: 'same-origin' });
-            const data = await resp.json();
-            if (data.success) { showToast('Uploaded: ' + data.data.filename, 'success'); closeModal('uploadModal'); refreshDir(); }
-            else showToast(data.error, 'error');
+            const prog = document.getElementById('uploadProgress');
+            const bar = document.getElementById('uploadBar');
+            const statusTxt = document.getElementById('uploadStatusText');
+            const pctTxt = document.getElementById('uploadPctText');
+
+            prog.style.display = 'block';
+            bar.style.width = '0%';
+            statusTxt.textContent = `Uploading 0 B / ${formatBytes(file.size)}`;
+            pctTxt.textContent = '0%';
+            btn.disabled = true;
+            btn.textContent = 'Uploading...';
+
+            const xhr = new XMLHttpRequest();
+            activeUploadXHR = xhr;
+            xhr.open('POST', '/api/files/upload', true);
+            xhr.withCredentials = true;
+
+            xhr.upload.onprogress = (ev) => {
+                if (ev.lengthComputable) {
+                    const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+                    bar.style.width = pct + '%';
+                    pctTxt.textContent = pct + '%';
+                    statusTxt.textContent = pct >= 100
+                        ? 'Saving on server...'
+                        : `${formatBytes(ev.loaded)} / ${formatBytes(ev.total)}`;
+                }
+            };
+
+            xhr.onload = () => {
+                activeUploadXHR = null;
+                btn.disabled = false;
+                btn.textContent = 'Upload';
+                let data = null;
+                try { data = JSON.parse(xhr.responseText); } catch (e) {}
+                if (xhr.status >= 200 && xhr.status < 300 && data && data.success) {
+                    bar.style.width = '100%';
+                    pctTxt.textContent = '100%';
+                    showToast('Uploaded: ' + (data.data?.filename || file.name), 'success');
+                    closeModal('uploadModal');
+                    refreshDir();
+                } else {
+                    const msg = xhr.status === 413
+                        ? 'Upload rejected (413): file exceeds the 100 MB limit.'
+                        : (data && data.error) || `Upload failed (HTTP ${xhr.status}).`;
+                    errEl.textContent = msg;
+                    errEl.style.display = 'block';
+                    showToast(msg, 'error');
+                }
+            };
+
+            xhr.onerror = () => {
+                activeUploadXHR = null;
+                btn.disabled = false;
+                btn.textContent = 'Upload';
+                const msg = 'Network error during upload (connection dropped or blocked by tunnel limit).';
+                errEl.textContent = msg;
+                errEl.style.display = 'block';
+                showToast(msg, 'error');
+            };
+
+            xhr.onabort = () => { activeUploadXHR = null; };
+            xhr.send(formData);
         }
 
         async function searchFiles() {
