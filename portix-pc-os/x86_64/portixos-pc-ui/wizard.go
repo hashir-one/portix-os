@@ -35,25 +35,25 @@ func NewWizardState() *WizardState {
 func RenderWizard(fb *Framebuffer, ws *WizardState, snap SysSnapshot) {
 	dst := fb.Canvas
 	w, h := fb.Width, fb.Height
-	fillRect(dst, 0, 0, w, h, ColBg)
+	blitAmbientBg(dst)
 
 	cw := min(760, w-64)
 	ch := min(490, h-64)
 	cx := (w - cw) / 2
 	cy := (h - ch) / 2
 
-	drawCard(dst, cx, cy, cw, ch, 16, ColCard, ColBorder)
-	drawPortixLogo(dst, cx+28, cy+26, 36)
-	drawText(dst, cx+78, cy+46, "Welcome to PortixOS PC", 20, true, ColText)
-	drawText(dst, cx+78, cy+66, "First-Time Setup  •  Arrows/Tab/Enter to navigate", 13, false, ColMuted)
-	fillRect(dst, cx+24, cy+84, cw-48, 1, ColBorder)
+	drawShadowedWindow(dst, cx, cy, cw, ch, 18, ColContent, ColBorder)
+	DrawMiniHexIcon(dst, float64(cx+44), float64(cy+44), 1.65)
+	drawText(dst, cx+74, cy+46, "Welcome to PortixOS PC", 20, true, ColText)
+	drawText(dst, cx+74, cy+66, "First-Time Setup  •  Arrows/Tab/Enter to navigate", 13, false, ColMuted)
+	fillRect(dst, cx+24, cy+84, cw-48, 1, ColDivider)
 
 	steps := []string{"1. Network", "2. Identity", "3. Lid Policy", "4. Finish"}
 	sx := cx + 28
 	for i, s := range steps {
-		bg, fg, brd := ColContent, ColMuted, ColBorder
+		bg, fg, brd := ColCard, ColMuted, ColBorderDim
 		if i == ws.Step {
-			bg, fg, brd = ColGoldSoft, ColGold, ColGold
+			bg, fg, brd = ColCyanSoft, ColCyan, ColBorder
 		} else if i < ws.Step {
 			bg, fg, brd = ColEmeraldBg, ColEmerald, ColEmerald
 		}
@@ -75,9 +75,9 @@ func RenderWizard(fb *Framebuffer, ws *WizardState, snap SysSnapshot) {
 		drawText(dst, cx+28, by+102, fmt.Sprintf("After setup, open: http://%s:8443  or  http://portix.local:8443", snap.PrimaryIP), 13, false, ColCyan)
 	case 1:
 		drawText(dst, cx+28, by, "Device Hostname & Timezone", 16, true, ColText)
-		drawCard(dst, cx+28, by+18, cw-56, 50, 10, ColContent, ColGold)
+		drawCard(dst, cx+28, by+18, cw-56, 50, 10, ColBg, ColCyan)
 		drawText(dst, cx+46, by+48, "Hostname:  "+ws.Hostname+"_", 14, true, ColText)
-		drawCard(dst, cx+28, by+82, cw-56, 50, 10, ColContent, ColBorder)
+		drawCard(dst, cx+28, by+82, cw-56, 50, 10, ColBg, ColBorderDim)
 		drawText(dst, cx+46, by+112, "Timezone:  "+ws.Timezone+"  (press T to toggle UTC / Asia/Kolkata)", 14, false, ColMuted)
 	case 2:
 		drawText(dst, cx+28, by, "Laptop Lid-Close Server Protection", 16, true, ColText)
@@ -90,11 +90,11 @@ func RenderWizard(fb *Framebuffer, ws *WizardState, snap SysSnapshot) {
 		}
 		oy := by + 18
 		for _, o := range opts {
-			brd := ColBorder
-			bg := ColContent
+			brd := ColBorderDim
+			bg := ColCard
 			if ws.LidPolicy == o.k {
-				brd = ColGold
-				bg = ColGoldSoft
+				brd = ColCyan
+				bg = ColCyanSoft
 			}
 			drawCard(dst, cx+28, oy, cw-56, 58, 10, bg, brd)
 			drawText(dst, cx+46, oy+24, o.title, 14, true, ColText)
@@ -111,9 +111,9 @@ func RenderWizard(fb *Framebuffer, ws *WizardState, snap SysSnapshot) {
 	if ws.StatusMsg != "" {
 		drawText(dst, cx+28, cy+ch-58, ws.StatusMsg, 12, false, ColAmber)
 	}
-	fillRect(dst, cx+24, cy+ch-48, cw-48, 1, ColBorder)
+	fillRect(dst, cx+24, cy+ch-48, cw-48, 1, ColDivider)
 	drawText(dst, cx+28, cy+ch-20, "[ESC] Back", 13, false, ColMuted)
-	drawTextRight(dst, cx+cw-28, cy+ch-20, "[ENTER] Continue / Finish", 13, true, ColGold)
+	drawTextRight(dst, cx+cw-28, cy+ch-20, "[ENTER] Continue / Finish", 13, true, ColCyan)
 }
 
 func (ws *WizardState) ApplyAndFinish() error {

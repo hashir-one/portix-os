@@ -193,17 +193,15 @@ func setAllBacklights(on bool) {
 	}
 }
 
-// Present converts Canvas rows to the active PixelFormat and copies to /dev/fb0.
+// Present converts Canvas rows to the active PixelFormat, copies to /dev/fb0,
+// and cleanly overlays the dirty-rect cursor sprite without mutating Canvas.
 func (fb *Framebuffer) Present() {
 	fb.mu.Lock()
 	defer fb.mu.Unlock()
 	if fb.mem == nil || fb.Canvas == nil || !fb.awake || IsLidClosed() {
 		return
 	}
-	bppBytes := 4
-	if fb.Format.IsRGB565 {
-		bppBytes = 2
-	}
+	bppBytes := fb.bppBytes()
 	rowBytes := fb.Width * bppBytes
 	for y := 0; y < fb.Height; y++ {
 		dstOff := y * fb.LineLen
@@ -212,6 +210,10 @@ func (fb *Framebuffer) Present() {
 		}
 		srcOff := y * fb.Canvas.Stride
 		PackRow(fb.Canvas.Pix[srcOff:srcOff+fb.Width*4], fb.mem[dstOff:dstOff+rowBytes], fb.Width, fb.Format)
+	}
+	fb.cursorDrawn = false
+	if fb.cursorShow {
+		fb.drawCursorPatchLocked(fb.cursorX, fb.cursorY)
 	}
 	binary.LittleEndian.PutUint32(fb.vinfo[16:20], 0)
 	binary.LittleEndian.PutUint32(fb.vinfo[20:24], 0)

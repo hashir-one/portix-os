@@ -15,6 +15,7 @@ start() {
     [ -f /etc/portix/lid-policy ] || echo "server" > /etc/portix/lid-policy
 
     # 1. Mount FAT32 BOOT partition (label=BOOT) briefly to import portix-seed.env written by Portix Studio
+    echo "15|Applying first-boot seed..." > /run/portixos-boot-stage
     BOOT_DEV="$(blkid -L BOOT 2>/dev/null || true)"
     if [ -n "$BOOT_DEV" ] && mount -t vfat -o rw "$BOOT_DEV" /mnt/boot 2>/dev/null; then
         if [ -f /mnt/boot/portix-seed.env ] && [ ! -f /etc/portix/.seed-applied ]; then
@@ -42,6 +43,7 @@ start() {
     fi
 
     # 2. Portable USB Mode 2: auto-expand P2 (PORTIX_DATA) to fill full pendrive on first boot
+    echo "35|Checking persistent storage..." > /run/portixos-boot-stage
     if [ -f /etc/portix/.needs-resize ]; then
         ROOT_DEV="$(findmnt -n -o SOURCE / 2>/dev/null || true)"
         case "$ROOT_DEV" in
@@ -60,6 +62,7 @@ start() {
     fi
 
     # 3. Configure zram swap (50% of RAM, capped at 2 GiB, LZ4/LZO)
+    echo "55|Enabling zram, SSH keys & DB..." > /run/portixos-boot-stage
     if [ -b /dev/zram0 ] || modprobe zram 2>/dev/null; then
         if ! grep -q zram0 /proc/swaps 2>/dev/null; then
             mem_kb="$(awk '/MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 1048576)"
@@ -91,6 +94,7 @@ start() {
     command -v iw >/dev/null 2>&1 && iw dev wlan0 set power_save off 2>/dev/null || true
 
     # 7. Start graphical framebuffer HUD/Setup on tty1 (wait briefly for KMS/vmwgfx/i915 fb0)
+    echo "75|Starting PortixOS PC services..." > /run/portixos-boot-stage
     if [ -x /usr/local/bin/portixos-pc-ui ]; then
         i=0
         while [ ! -e /dev/fb0 ] && [ "$i" -lt 8 ]; do

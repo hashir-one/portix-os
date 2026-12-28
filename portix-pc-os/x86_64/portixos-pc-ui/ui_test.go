@@ -1,11 +1,57 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
 )
+
+func TestMoveCursorFastRestoresBackground(t *testing.T) {
+	fb := NewOffscreenFB(120, 80)
+	fb.mem = make([]byte, fb.Width*fb.Height*4)
+	for i := range fb.mem {
+		fb.mem[i] = byte((i * 7) & 0xFF)
+	}
+	orig := append([]byte(nil), fb.mem...)
+
+	fb.MoveCursorFast(10, 10)
+	if bytes.Equal(orig, fb.mem) {
+		t.Fatal("expected cursor draw to modify fb.mem")
+	}
+	fb.MoveCursorFast(60, 40)
+	// Old patch (10,10) must be restored byte-for-byte
+	for dy := 0; dy < cursorSpriteH; dy++ {
+		off := (10+dy)*fb.LineLen + 10*4
+		row := cursorSpriteW * 4
+		if !bytes.Equal(orig[off:off+row], fb.mem[off:off+row]) {
+			t.Fatalf("old cursor patch row %d not restored cleanly", dy)
+		}
+	}
+}
+
+func TestPasswordStrengthAndAsyncInstallMsg(t *testing.T) {
+	if s, _ := PasswordStrength(""); s != 0 {
+		t.Fatalf("expected 0 for empty pw, got %d", s)
+	}
+	if s, _ := PasswordStrength("abc"); s != 1 {
+		t.Fatalf("expected 1 (Weak), got %d", s)
+	}
+	if s, _ := PasswordStrength("Portix@2026!"); s != 4 {
+		t.Fatalf("expected 4 (Strong), got %d", s)
+	}
+	st := NewInstallerState(nil)
+	st.Installing = true
+	st.ApplyInstallMsg(installMsg{pct: 50, stage: "Extracting...", line: "[ 50%] Extracting..."})
+	if st.Pct != 50 || len(st.Logs) != 1 {
+		t.Fatalf("unexpected async state: pct=%d logs=%v", st.Pct, st.Logs)
+	}
+	st.ApplyInstallMsg(installMsg{pct: 100, done: true})
+	if st.Installing || !st.Done {
+		t.Fatalf("expected done=true installing=false")
+	}
+}
 
 func TestPixelFormatAndPackRow(t *testing.T) {
 	// BGRA / XRGB8888 (typical Intel i915 / VMware vmwgfx)
