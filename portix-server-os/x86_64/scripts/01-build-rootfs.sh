@@ -81,10 +81,15 @@ test -f "$RF/lib/firmware/rtlwifi/rtl8192sefw.bin" || {
 KVER="$(ls "$RF/lib/modules" | sort -V | tail -n1)"
 [ -n "$KVER" ] || { echo "ERROR: no kernel installed under /lib/modules" >&2; exit 1; }
 for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; do
-    find "$RF/lib/modules/$KVER" -name "${mod}.ko*" 2>/dev/null | grep -q . || {
-        echo "ERROR: kernel module missing for $KVER: $mod" >&2
-        exit 1
-    }
+    if find "$RF/lib/modules/$KVER" -name "${mod}.ko*" 2>/dev/null | grep -q .; then
+        continue
+    fi
+    if [ -f "$RF/lib/modules/$KVER/modules.builtin" ] && grep -qE "/${mod}\.ko$" "$RF/lib/modules/$KVER/modules.builtin"; then
+        echo "[builtin] $KVER includes $mod"
+        continue
+    fi
+    echo "ERROR: kernel module missing for $KVER: $mod" >&2
+    exit 1
 done
 for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill cage cog; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
