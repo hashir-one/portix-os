@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -939,6 +940,8 @@ func runInstallBackend(fb *Framebuffer, st *InstallerState) {
 		}
 	}
 	cmd := exec.Command("/usr/local/bin/portix-install", args...)
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		st.ErrMsg = err.Error()
@@ -972,7 +975,15 @@ func runInstallBackend(fb *Framebuffer, st *InstallerState) {
 		fb.Present()
 	}
 	if err := cmd.Wait(); err != nil && st.ErrMsg == "" {
-		st.ErrMsg = err.Error()
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg != "" {
+			lines := strings.Split(msg, "\n")
+			msg = lines[len(lines)-1]
+			st.Logs = append(st.Logs, "[ERR] "+msg)
+			st.ErrMsg = msg
+		} else {
+			st.ErrMsg = err.Error()
+		}
 	}
 	st.Installing = false
 	st.Done = true

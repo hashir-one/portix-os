@@ -54,45 +54,61 @@ case "$LIVE_SRC" in
 esac
 
 emit 8 "Unmounting existing partitions on $DISK..."
+TGT="/mnt/portix-install"
+umount -lf "$TGT/boot" "$TGT" 2>/dev/null || true
 for mp in $(lsblk -ln -o MOUNTPOINT "$DISK" 2>/dev/null | grep -v '^$'); do
-    umount -f "$mp" 2>/dev/null || true
+    umount -lf "$mp" 2>/dev/null || true
 done
 swapoff -a 2>/dev/null || true
+sleep 1
 
 emit 16 "Wiping partition headers & creating $SCHEME layout..."
 dd if=/dev/zero of="$DISK" bs=1M count=2 status=none 2>/dev/null || true
 if [ "$SCHEME" = "gpt" ]; then
     parted -s "$DISK" mklabel gpt
-    parted -s "$DISK" mkpart BOOT fat32 1MiB 513MiB
-    parted -s "$DISK" set 1 esp on
-    parted -s "$DISK" mkpart PORTIX_ROOT ext4 513MiB 100%
+    parted -s "$DISK" mkpart BIOS_GRUB 1MiB 3MiB
+    parted -s "$DISK" set 1 bios_grub on
+    parted -s "$DISK" mkpart BOOT fat32 3MiB 515MiB
+    parted -s "$DISK" set 2 esp on
+    parted -s "$DISK" mkpart PORTIX_ROOT ext4 515MiB 100%
+    BOOT_PART_IDX=2
+    ROOT_PART_IDX=3
 else
     # Classic Legacy BIOS + UEFI dual-compatible MBR aligned at 1 MiB (LBA 2048)
     parted -s "$DISK" mklabel msdos
     parted -s "$DISK" mkpart primary fat32 1MiB 513MiB
     parted -s "$DISK" set 1 boot on
     parted -s "$DISK" mkpart primary ext4 513MiB 100%
+    BOOT_PART_IDX=1
+    ROOT_PART_IDX=2
 fi
-partprobe "$DISK" 2>/dev/null || sleep 1
+partprobe "$DISK" 2>/dev/null || true
+sleep 1
 
 case "$DISK" in
-    *nvme*|*mmcblk*) P1="${DISK}p1"; P2="${DISK}p2" ;;
-    *) P1="${DISK}1"; P2="${DISK}2" ;;
+    *nvme*|*mmcblk*) P1="${DISK}p${BOOT_PART_IDX}"; P2="${DISK}p${ROOT_PART_IDX}" ;;
+    *) P1="${DISK}${BOOT_PART_IDX}"; P2="${DISK}${ROOT_PART_IDX}" ;;
 esac
 
-emit 28 "Formatting P1 (FAT32 BOOT) & P2 (ext4 PORTIX_ROOT)..."
+emit 28 "Formatting BOOT (FAT32) & PORTIX_ROOT (ext4)..."
 mkfs.vfat -F 32 -n BOOT "$P1" >/dev/null
 mkfs.ext4 -F -L PORTIX_ROOT "$P2" >/dev/null
 
-emit 40 "Mounting target partitions..."
-TGT="/mnt/portix-install"
+emit 40 "Mounting target root partition..."
 mkdir -p "$TGT"
 mount "$P2" "$TGT"
-mkdir -p "$TGT/boot"
-mount "$P1" "$TGT/boot"
 
 emit 50 "Extracting PortixOS PC rootfs (this takes ~25-60s)..."
-unsquashfs -f -d "$TGT" "$SQUASH" >/dev/null
+# Extract onto pure ext4 FIRST — Alpine's /boot contains a symlink (/boot/boot -> .)
+# which FAT32 rejects with EPERM (unsquashfs exit status 2)!
+if ! unsquashfs -f -d "$TGT" "$SQUASH" >/tmp/portix-unsquash.log 2>&1; then
+    ERR_TAIL="$(tail -n 3 /tmp/portix-unsquash.log 2>/dev/null | tr '\n\"' '  ' | cut -c1-180)"
+    die "Rootfs extraction failed: ${ERR_TAIL:-unknown error}"
+fi
+
+emit 70 "Mounting BOOT (FAT32) partition & copying kernel..."
+mkdir -p "$TGT/boot"
+mount "$P1" "$TGT/boot"
 
 emit 75 "Configuring hostname, account, timezone & lid policy..."
 rm -f "$TGT/etc/portix/.live-iso" "$TGT/etc/portix/.needs-resize"
@@ -124,9 +140,8 @@ cp -f /boot/vmlinuz-lts /boot/initramfs-lts "$TGT/boot/" 2>/dev/null || \
 emit 86 "Installing dual GRUB bootloader ($SCHEME)..."
 mkdir -p "$TGT/var/log/portix"
 for d in dev proc sys run; do mount --bind "/$d" "$TGT/$d"; done
-if [ "$SCHEME" = "mbr" ]; then
-    chroot "$TGT" grub-install --target=i386-pc --recheck "$DISK" >>"$TGT/var/log/portix/install.log" 2>&1 || die "GRUB BIOS install failed (see /var/log/portix/install.log)"
-fi
+# Install BIOS GRUB for BOTH MBR and GPT (bios_grub partition 1 makes GPT boot on Legacy BIOS too!)
+chroot "$TGT" grub-install --target=i386-pc --recheck "$DISK" >>"$TGT/var/log/portix/install.log" 2>&1 || die "GRUB BIOS install failed (see /var/log/portix/install.log)"
 if [ -d "$TGT/usr/lib/grub/x86_64-efi" ]; then
     chroot "$TGT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram >>"$TGT/var/log/portix/install.log" 2>&1 || true
 fi
