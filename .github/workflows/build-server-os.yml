@@ -15,12 +15,124 @@ on:
         description: "Mark release as pre-release"
         type: boolean
         default: true
+      smoke_test_only:
+        description: "Run only the fast Debian 12 GTK3/openbox/Xvfb console smoke test + screenshots"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
 
 jobs:
+  smoke-gtk3:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout dispatch commit (monorepo)
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: repo
+
+      - name: Setup Go 1.24
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.24"
+          cache-dependency-path: repo/portix-server-os/x86_64/serverd/go.sum
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: repo/portix-server-os/x86_64/ui/package-lock.json
+
+      - name: Build UI & portixosd demo binary
+        run: |
+          cd repo/portix-server-os/x86_64/ui
+          npm ci --no-audit --no-fund
+          npm run build
+          cd ../serverd
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/portixosd .
+
+      - name: Smoke-test portix-console under real Debian 12 bookworm GTK3 + openbox + Xvfb
+        run: |
+          mkdir -p /tmp/smoke-out
+          cp /tmp/portixosd /tmp/smoke-out/portixosd
+          docker run --rm \
+            -v "$PWD/repo/portix-server-os/x86_64:/src:ro" \
+            -v /tmp/smoke-out:/out \
+            debian:bookworm bash -euxc '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 fonts-liberation fonts-dejavu-core \
+                openbox xvfb x11-utils x11-xserver-utils imagemagick dbus-x11 libxml2-utils ca-certificates curl
+              python3 -m py_compile /src/console/portix_console.py /src/console/test_portix_console.py
+              python3 -m unittest discover -s /src/console -v
+
+              # Validate openbox rc.xml extracted directly from 01-build-rootfs.sh
+              awk "/cat > \"\\\$RF\\/etc\\/xdg\\/openbox\\/rc.xml\"/{f=1;next} /^EOF$/{if(f){exit}} f" /src/scripts/01-build-rootfs.sh > /tmp/rc.xml
+              cat /tmp/rc.xml
+              xmllint --noout /tmp/rc.xml
+
+              # Start real portixosd in demo mode
+              /out/portixosd --demo --listen 127.0.0.1:8443 --guest-listen 127.0.0.1:18088 --db /tmp/smoke.db >/out/portixosd.log 2>&1 &
+              DAEMON_PID=$!
+              for i in $(seq 1 40); do curl -fsS http://127.0.0.1:8443/api/health >/dev/null 2>&1 && break; sleep 0.25; done
+
+              run_mode() {
+                MODE="$1"
+                DISPLAY=":99"
+                Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp >/out/xvfb-${MODE}.log 2>&1 &
+                XPID=$!
+                sleep 0.6
+                export DISPLAY
+                xsetroot -solid "#0c0d0f" -cursor_name left_ptr || true
+                openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-${MODE}.log 2>&1 &
+                OPID=$!
+                for i in $(seq 1 30); do
+                  xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && break
+                  sleep 0.1
+                done
+                G_MESSAGES_DEBUG=all python3 -u /src/console/portix_console.py --mode "$MODE" --api-url http://127.0.0.1:8443 >/out/console-${MODE}.log 2>&1 &
+                CPID=$!
+                sleep 3.5
+                echo "=== MODE=$MODE console alive? ==="
+                if kill -0 "$CPID" 2>/dev/null; then echo "ALIVE"; else echo "DEAD"; fi
+                import -window root "/out/${MODE}.png" || true
+                xwininfo -root -tree >/out/xwin-${MODE}.txt 2>&1 || true
+                kill -TERM "$CPID" 2>/dev/null || true
+                sleep 0.4
+                echo "=== MODE=$MODE console exit wait ==="
+                kill -0 "$CPID" 2>/dev/null && { echo "STILL RUNNING AFTER SIGTERM"; kill -KILL "$CPID" || true; } || echo "EXITED CLEANLY"
+                kill -TERM "$OPID" "$XPID" 2>/dev/null || true
+                sleep 0.3
+              }
+
+              run_mode installer
+              run_mode console
+              kill -TERM "$DAEMON_PID" 2>/dev/null || true
+
+              echo "=== CONSOLE INSTALLER LOG ==="
+              cat /out/console-installer.log
+              echo "=== CONSOLE STATUS LOG ==="
+              cat /out/console-console.log
+              echo "=== OPENBOX INSTALLER LOG ==="
+              cat /out/openbox-installer.log
+              echo "=== XWIN INSTALLER TREE ==="
+              cat /out/xwin-installer.txt
+            '
+
+      - name: Upload GTK3 smoke screenshots & logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: portix-gtk3-smoke
+          path: /tmp/smoke-out/*
+
   build-server-os:
+    needs: smoke-gtk3
+    if: ${{ !inputs.smoke_test_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -185,7 +297,7 @@ jobs:
           	}
           }
           EOF
-          go test -v -run TestVerifyBuiltServerImages .
+          go test -count=1 -v -run TestVerifyBuiltServerImages .
           rm -f verify_srv_ci_test.go
 
       - name: Generate combined SHA256SUMS.txt
