@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 OUT_WIN="$MODEL_ROOT/out"
-VERSION="${VERSION:-v1.1.4}"
+VERSION="${VERSION:-v1.1.5}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${CODENAME:-Nova}"
@@ -476,6 +476,7 @@ net.core.rmem_max = 7500000
 net.core.rmem_default = 262144
 net.core.wmem_max = 7500000
 vm.page-cluster = 0
+vm.swappiness = 100
 EOF
 cat > "$WORK/rootfs/etc/logrotate.d/portixos" <<'EOF'
 /var/log/portix/*.log /var/log/nginx/*.log /var/log/php83/*.log /var/log/php84/*.log /var/log/portixos*.log {

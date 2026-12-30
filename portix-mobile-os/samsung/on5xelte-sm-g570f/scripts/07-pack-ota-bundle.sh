@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.4}"
+VERSION="${VERSION:-v1.1.5}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.4: Fixes Docker .dockerignore root-anchoring bug (fixes AuroraPlay and Go embed builds where root dist/ wrongly excluded nested web/dist/).}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.5: Disables Android 3.18 lowmemorykiller (stops exit 137 compiler and containerd-shim kills), bumps zram0 to 1.5 GiB on reboot, sets vm.swappiness=100, protects core daemons from OOM, and enables Docker build rm/forcerm cleanup.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -142,11 +142,23 @@ cat > "$STAGE/post-install.sh" <<'EOF'
 set -eu
 mkdir -p /mnt/portix-data /var/cache/portixos-ota /var/lib/portixos-ota/rollback /var/lib/containerd /var/lib/containerd-fuse-overlayfs /var/log/portix
 
-# Multi-core zram0 sysctl tuning (live + persistent)
+# Disable Android 3.18 lowmemorykiller live (stops premature kills of containerd-shim & compilers at 6-8MB page cache)
+if [ -d /sys/module/lowmemorykiller/parameters ]; then
+    echo 0 > /sys/module/lowmemorykiller/parameters/debug_level 2>/dev/null || true
+    echo "0,0,0,0" > /sys/module/lowmemorykiller/parameters/minfree 2>/dev/null || true
+    echo "1001,1001,1001,1001" > /sys/module/lowmemorykiller/parameters/adj 2>/dev/null || true
+fi
+for _p in $(pidof containerd containerd-fuse-overlayfs-grpc portix portixos-ui 2>/dev/null || true); do
+    [ -w "/proc/$_p/oom_score_adj" ] && echo -500 > "/proc/$_p/oom_score_adj" 2>/dev/null || true
+done
+
+# Multi-core zram0 sysctl tuning (live + persistent; 1.5 GiB zram0 applies cleanly on next boot)
 if [ -d /etc/sysctl.d ]; then
     touch /etc/sysctl.d/99-portix.conf
     grep -q '^vm.page-cluster' /etc/sysctl.d/99-portix.conf || printf 'vm.page-cluster = 0\n' >> /etc/sysctl.d/99-portix.conf
+    grep -q '^vm.swappiness' /etc/sysctl.d/99-portix.conf || printf 'vm.swappiness = 100\n' >> /etc/sysctl.d/99-portix.conf
     sysctl -w vm.page-cluster=0 >/dev/null 2>&1 || true
+    sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
 fi
 
 # Ensure containerd-fuse-overlayfs proxy plugin & PATH wrapper are registered across all Docker daemons

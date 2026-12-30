@@ -6,4 +6,13 @@ if [ -x /usr/local/bin/portixos-ui ] && [ -c /dev/fb0 ] && ! pidof portixos-ui >
     nohup /usr/local/bin/portixos-ui --mode auto >>/var/log/portixos-ui.log 2>&1 </dev/null &
     echo $! > /run/portixos-ui.pid
 fi
+# Ensure Android lowmemorykiller stays disabled & protect core control-plane daemons from OOM
+if [ -d /sys/module/lowmemorykiller/parameters ]; then
+    echo 0 > /sys/module/lowmemorykiller/parameters/debug_level 2>/dev/null || true
+    echo "0,0,0,0" > /sys/module/lowmemorykiller/parameters/minfree 2>/dev/null || true
+    echo "1001,1001,1001,1001" > /sys/module/lowmemorykiller/parameters/adj 2>/dev/null || true
+fi
+for _p in $(pidof containerd containerd-fuse-overlayfs-grpc portix portixos-ui 2>/dev/null || true); do
+    [ -w "/proc/$_p/oom_score_adj" ] && echo -500 > "/proc/$_p/oom_score_adj" 2>/dev/null || true
+done
 printf '100|PortixOS ready!\n' > /run/portixos-boot-stage
