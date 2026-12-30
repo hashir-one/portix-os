@@ -23,6 +23,7 @@ import (
 
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/validate"
+	"github.com/shirou/gopsutil/v3/mem"
 )
 
 // Container represents a Docker container
@@ -822,6 +823,71 @@ type BuildOptions struct {
 	DockerfilePath string
 	ContextSubdir  string
 	BuildArgs      map[string]string
+	LowRAM         bool
+}
+
+const lowRAMHostThresholdBytes uint64 = 2684354560 // 2.5 GiB
+
+// HostIsLowRAM returns true on constrained devices (<= 2.5 GiB RAM) where parallel compilers can OOM.
+func HostIsLowRAM() bool {
+	if vm, err := mem.VirtualMemory(); err == nil && vm.Total > 0 {
+		return vm.Total <= lowRAMHostThresholdBytes
+	}
+	return false
+}
+
+const lowRAMRunPrefix = `export GOGC=25 GOMAXPROCS=1 GOMEMLIMIT=900MiB GOFLAGS="${GOFLAGS:+$GOFLAGS }-p=1" NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1024}" CARGO_BUILD_JOBS=1 MAKEFLAGS="-j1"; `
+
+func isHeavyCompileRun(cmd string) bool {
+	low := strings.ToLower(cmd)
+	for _, tok := range []string{
+		"go build", "go install", "go test",
+		"npm run build", "pnpm build", "pnpm run build", "yarn build", "yarn run build",
+		"vite build", "next build", "nuxt build", "astro build", "tsc ", "tsc\n",
+		"cargo build", "cargo install", "rustc ",
+		"composer install", "composer update",
+		"cmake ", "ninja", "make ", "gcc ", "g++ ", "clang ",
+	} {
+		if strings.Contains(low, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// injectLowRAMRunEnv rewrites shell-form compile RUN instructions in memory (zero extra layers,
+// preserves earlier download/COPY cache layers, never modifies the repo on disk).
+func injectLowRAMRunEnv(src []byte) ([]byte, int) {
+	norm := strings.ReplaceAll(string(src), "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	injected := 0
+	for i := 0; i < len(lines); i++ {
+		trim := strings.TrimSpace(lines[i])
+		if len(trim) < 4 || !strings.EqualFold(trim[:3], "RUN") || (trim[3] != ' ' && trim[3] != '\t') {
+			continue
+		}
+		// Skip JSON exec-form RUN ["..."] and heredoc RUN <<EOF blocks.
+		afterRun := strings.TrimSpace(trim[3:])
+		if strings.HasPrefix(afterRun, "[") || strings.HasPrefix(afterRun, "<<") {
+			continue
+		}
+		// Collect full continued command to detect heavy compiles accurately.
+		var full strings.Builder
+		full.WriteString(afterRun)
+		j := i
+		for strings.HasSuffix(strings.TrimRight(lines[j], " \t"), "\\") && j+1 < len(lines) {
+			j++
+			full.WriteByte(' ')
+			full.WriteString(strings.TrimSpace(lines[j]))
+		}
+		if isHeavyCompileRun(full.String()) && !strings.Contains(full.String(), "GOMEMLIMIT=") {
+			leadWS := lines[i][:len(lines[i])-len(strings.TrimLeft(lines[i], " \t"))]
+			lines[i] = leadWS + "RUN " + lowRAMRunPrefix + afterRun
+			injected++
+		}
+		i = j
+	}
+	return []byte(strings.Join(lines, "\n")), injected
 }
 
 // BuildImage builds a Docker image by streaming a tar archive to the Engine HTTP API (no docker CLI required).
@@ -1052,19 +1118,36 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 				return err
 			}
 			hdr.Name = relSlash
-			if err := tw.WriteHeader(hdr); err != nil {
-				return err
-			}
 			if !d.IsDir() && info.Mode().IsRegular() {
+				if opts.LowRAM && relSlash == dfKeep {
+					rawDF, err := os.ReadFile(path)
+					if err != nil {
+						return err
+					}
+					patched, count := injectLowRAMRunEnv(rawDF)
+					if count > 0 && onLine != nil {
+						onLine(fmt.Sprintf("→ Low-RAM Build Mode: tuned %d compile RUN step(s) (GOGC=25, GOMAXPROCS=1, GOFLAGS=-p=1, NODE=1024MB)", count))
+					}
+					hdr.Size = int64(len(patched))
+					if err := tw.WriteHeader(hdr); err != nil {
+						return err
+					}
+					_, copyErr := tw.Write(patched)
+					return copyErr
+				}
 				f, err := os.Open(path)
 				if err != nil {
+					return err
+				}
+				if err := tw.WriteHeader(hdr); err != nil {
+					_ = f.Close()
 					return err
 				}
 				_, copyErr := io.Copy(tw, f)
 				_ = f.Close()
 				return copyErr
 			}
-			return nil
+			return tw.WriteHeader(hdr)
 		})
 		_ = tw.Close()
 		_ = pw.CloseWithError(walkErr)

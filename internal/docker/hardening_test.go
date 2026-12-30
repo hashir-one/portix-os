@@ -258,6 +258,74 @@ func TestBuildImageExit137IncludesOOMHint(t *testing.T) {
 	}
 }
 
+func TestInjectLowRAMRunEnvStreamsPatchedDockerfile(t *testing.T) {
+	origDF := strings.Join([]string{
+		"FROM golang:1.26-alpine AS builder",
+		"COPY go.mod go.sum ./",
+		"RUN go mod download",
+		"COPY . .",
+		"RUN LDFLAGS=\"-s -w\"; \\",
+		"    go build -o /out/app ./cmd/bot",
+		"RUN [\"go\", \"build\", \"./ignored\"]",
+		"RUN npm run build",
+		"FROM gcr.io/distroless/static-debian12:nonroot",
+		"COPY --from=builder /out/app /app/app",
+	}, "\n") + "\n"
+
+	patched, n := injectLowRAMRunEnv([]byte(origDF))
+	if n != 2 {
+		t.Fatalf("expected 2 compile RUN rewrites, got %d:\n%s", n, string(patched))
+	}
+	ps := string(patched)
+	if !strings.Contains(ps, "RUN go mod download\n") {
+		t.Fatalf("download cache layer should stay untouched:\n%s", ps)
+	}
+	if !strings.Contains(ps, "RUN export GOGC=25 GOMAXPROCS=1 GOMEMLIMIT=900MiB") {
+		t.Fatalf("missing injected env prefix:\n%s", ps)
+	}
+	if !strings.Contains(ps, "RUN [\"go\", \"build\", \"./ignored\"]") {
+		t.Fatalf("exec-form RUN must not be modified:\n%s", ps)
+	}
+
+	ctxDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte(origDF), 0644)
+	var gotDF string
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/json") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"sha256:ok"}`))
+			return
+		}
+		tr := tar.NewReader(r.Body)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("tar read: %v", err)
+				break
+			}
+			if hdr.Name == "Dockerfile" {
+				b, _ := io.ReadAll(tr)
+				gotDF = string(b)
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"stream":"ok\n"}` + "\n"))
+	})
+	if _, err := c.BuildImageWithOptionsStreamContext(context.Background(), ctxDir, "tp-lowram:1", BuildOptions{LowRAM: true}, nil); err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	if !strings.Contains(gotDF, "GOGC=25") {
+		t.Fatalf("streamed Dockerfile missing LowRAM env: %s", gotDF)
+	}
+	diskDF, _ := os.ReadFile(filepath.Join(ctxDir, "Dockerfile"))
+	if strings.Contains(string(diskDF), "GOGC=25") {
+		t.Fatalf("disk Dockerfile must never be mutated!")
+	}
+}
+
 func TestValidateVolumeMountsAndDefaults(t *testing.T) {
 	defs := DefaultVolumesForImage("/var/lib/portix/apps", "nginx-po", "jc21/nginx-proxy-manager:latest")
 	if len(defs) != 2 || defs[0].ContainerPath != "/data" || defs[1].ContainerPath != "/etc/letsencrypt" {

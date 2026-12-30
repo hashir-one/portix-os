@@ -989,10 +989,15 @@ func (h *DockerHandler) runPaaSDeploy(ctx context.Context, deployID string, app 
 				appendLog("→ Auto-set build arg TARGETOS=linux")
 			}
 		}
+		lowRAM := docker.HostIsLowRAM()
+		if lowRAM {
+			appendLog("→ Low-RAM Build Mode active (host ≤ 2.5 GiB RAM — capping compiler memory & parallelism)")
+		}
 		opts := docker.BuildOptions{
 			DockerfilePath: app.DockerfilePath,
 			ContextSubdir:  app.BuildContext,
 			BuildArgs:      buildArgs,
+			LowRAM:         lowRAM,
 		}
 		buildOut, err := h.client.BuildImageWithOptionsStreamContext(ctx, appDir, imageTag, opts, appendLog)
 		status.mu.Lock()
