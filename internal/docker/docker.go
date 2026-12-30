@@ -28,10 +28,11 @@ import (
 
 // Container represents a Docker container
 type Container struct {
-	ID      string            `json:"id"`
-	Name    string            `json:"name"`
-	Image   string            `json:"image"`
-	Status  string            `json:"status"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Image        string            `json:"image"`
+	ImageID      string            `json:"image_id,omitempty"`
+	Status       string            `json:"status"`
 	State   string            `json:"state"`
 	Ports   []PortMapping     `json:"ports"`
 	Created      int64             `json:"created"`
@@ -52,6 +53,7 @@ type Image struct {
 	Tags    []string `json:"tags"`
 	Size    int64    `json:"size"`
 	Created int64    `json:"created"`
+	InUse   bool     `json:"in_use"`
 }
 
 // CreateContainerRequest holds container creation params
@@ -134,10 +136,11 @@ func (c *Client) ListContainers(all bool) ([]Container, error) {
 	}
 
 	var raw []struct {
-		ID      string   `json:"Id"`
-		Names   []string `json:"Names"`
-		Image   string   `json:"Image"`
-		Status  string   `json:"Status"`
+		ID      string            `json:"Id"`
+		Names   []string          `json:"Names"`
+		Image   string            `json:"Image"`
+		ImageID string            `json:"ImageID"`
+		Status  string            `json:"Status"`
 		State   string   `json:"State"`
 		Created int64    `json:"Created"`
 		Labels  map[string]string `json:"Labels"`
@@ -170,10 +173,15 @@ func (c *Client) ListContainers(all bool) ([]Container, error) {
 		if len(id) > 12 {
 			id = id[:12]
 		}
+		imgID := strings.TrimPrefix(r.ImageID, "sha256:")
+		if len(imgID) > 12 {
+			imgID = imgID[:12]
+		}
 		containers[i] = Container{
 			ID:      id,
 			Name:    name,
 			Image:   r.Image,
+			ImageID: imgID,
 			Status:  r.Status,
 			State:   r.State,
 			Ports:   ports,
@@ -409,9 +417,22 @@ func (c *Client) InspectContainerState(id string) (running bool, status string, 
 	return info.State.Running, info.State.Status, info.State.ExitCode, strings.TrimPrefix(info.Name, "/"), nil
 }
 
-// RemoveImage deletes a local image tag or ID.
+// RemoveImage deletes a local image tag or ID without forcing removal of in-use images.
 func (c *Client) RemoveImage(ref string) error {
-	resp, err := c.do("DELETE", "/images/"+url.PathEscape(ref), nil)
+	return c.RemoveImageForce(ref, false)
+}
+
+// RemoveImageForce deletes a local image tag or ID, optionally passing force=true.
+func (c *Client) RemoveImageForce(ref string, force bool) error {
+	q := url.Values{}
+	if force {
+		q.Set("force", "true")
+	}
+	path := "/images/" + url.PathEscape(ref)
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	resp, err := c.do("DELETE", path, nil)
 	if err != nil {
 		return err
 	}
@@ -421,6 +442,53 @@ func (c *Client) RemoveImage(ref string) error {
 		return fmt.Errorf("remove image failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	return nil
+}
+
+// PruneImages removes dangling images (or all unused images when allUnused=true).
+func (c *Client) PruneImages(allUnused bool) (int, int64, error) {
+	path := "/images/prune"
+	if allUnused {
+		filters, _ := json.Marshal(map[string][]string{"dangling": {"false"}})
+		path += "?filters=" + url.QueryEscape(string(filters))
+	}
+	resp, err := c.do("POST", path, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return 0, 0, fmt.Errorf("prune images failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var out struct {
+		ImagesDeleted  []json.RawMessage `json:"ImagesDeleted"`
+		SpaceReclaimed int64             `json:"SpaceReclaimed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, 0, fmt.Errorf("decode prune images: %w", err)
+	}
+	return len(out.ImagesDeleted), out.SpaceReclaimed, nil
+}
+
+// PruneContainers removes all stopped/exited containers.
+func (c *Client) PruneContainers() (int, int64, error) {
+	resp, err := c.do("POST", "/containers/prune", nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return 0, 0, fmt.Errorf("prune containers failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var out struct {
+		ContainersDeleted []string `json:"ContainersDeleted"`
+		SpaceReclaimed    int64    `json:"SpaceReclaimed"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return 0, 0, fmt.Errorf("decode prune containers: %w", err)
+	}
+	return len(out.ContainersDeleted), out.SpaceReclaimed, nil
 }
 
 // DaemonArch returns the Docker daemon architecture (e.g. "aarch64", "arm64", "x86_64").

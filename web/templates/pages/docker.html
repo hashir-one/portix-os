@@ -435,12 +435,25 @@
 
                 <!-- Images -->
                 <div class="card">
-                    <div class="card-header">
-                        <h3><i data-lucide="box"
-                                style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
-                            Images</h3>
-                        <button class="btn btn-ghost btn-sm" onclick="showPullModal()"><i data-lucide="download"
-                                style="width:14px;height:14px;"></i> Pull Image</button>
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                            <h3 style="margin:0;"><i data-lucide="box"
+                                    style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                                Images</h3>
+                            <span class="badge" id="imagesSummaryBadge" style="font-size:0.74rem;">--</span>
+                        </div>
+                        <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="loadImages()"><i data-lucide="refresh-cw"
+                                    style="width:14px;height:14px;"></i> Refresh</button>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="pruneStoppedContainers()" title="Remove stopped/exited containers"><i data-lucide="eraser"
+                                    style="width:14px;height:14px;"></i> Clean Stopped</button>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="pruneImages(false)" title="Delete dangling <none> images"><i data-lucide="sparkles"
+                                    style="width:14px;height:14px;"></i> Prune Dangling</button>
+                            <button type="button" class="btn btn-ghost btn-sm" onclick="pruneImages(true)" style="color:var(--accent-red);" title="Delete all unused images"><i data-lucide="trash-2"
+                                    style="width:14px;height:14px;"></i> Prune Unused</button>
+                            <button type="button" class="btn btn-primary btn-sm" onclick="showPullModal()"><i data-lucide="download"
+                                    style="width:14px;height:14px;"></i> Pull Image</button>
+                        </div>
                     </div>
                     <div class="card-body">
                         <div class="table-container">
@@ -449,13 +462,15 @@
                                     <tr>
                                         <th>Image</th>
                                         <th>ID</th>
+                                        <th>Status</th>
                                         <th>Size</th>
                                         <th>Created</th>
+                                        <th style="text-align:right;">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody id="imagesBody">
                                     <tr>
-                                        <td colspan="4">
+                                        <td colspan="6">
                                             <div class="empty-state">
                                                 <p>Loading...</p>
                                             </div>
@@ -795,12 +810,14 @@
             lucide.createIcons();
         }
 
-        // Delegated click handlers for container cards (XSS-safe)
+        // Delegated click handlers for container & image actions (XSS-safe)
         document.addEventListener('click', (e) => {
             const actBtn = e.target.closest('.ct-act-btn');
             if (actBtn) { containerAction(actBtn.dataset.id, actBtn.dataset.act); return; }
             const logBtn = e.target.closest('.ct-log-btn');
-            if (logBtn) viewLogs(logBtn.dataset.id, logBtn.dataset.name);
+            if (logBtn) { viewLogs(logBtn.dataset.id, logBtn.dataset.name); return; }
+            const imgDel = e.target.closest('.img-del-btn');
+            if (imgDel) { deleteImage(imgDel.dataset.ref, imgDel.dataset.label, imgDel.dataset.size, imgDel.dataset.inuse === '1'); }
         });
 
         // Container action
@@ -846,23 +863,99 @@
         async function loadImages() {
             const data = await API.get('/docker/images');
             const body = document.getElementById('imagesBody');
+            const summary = document.getElementById('imagesSummaryBadge');
 
             if (!data.success || !data.data || data.data.length === 0) {
-                body.innerHTML = '<tr><td colspan="4"><div class="empty-state"><p>No local images</p></div></td></tr>';
+                if (summary) summary.textContent = '0 images';
+                body.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>No local images</p></div></td></tr>';
                 return;
             }
 
+            const totalBytes = data.data.reduce((acc, img) => acc + (img.size || 0), 0);
+            if (summary) summary.textContent = `${data.data.length} image${data.data.length === 1 ? '' : 's'} • ${formatBytes(totalBytes)}`;
+
             body.innerHTML = data.data.map(img => {
-                const tags = escHtml((img.tags || []).filter(t => t !== '<none>:<none>').join(', ') || '<none>');
-                const size = escHtml(formatBytes(img.size));
+                const realTags = (img.tags || []).filter(t => t && t !== '<none>:<none>');
+                const isDangling = realTags.length === 0;
+                const tagsLabel = isDangling ? '<none>' : realTags.join(', ');
+                const deleteRef = isDangling ? img.id : realTags[0];
+                const tagsSafe = escHtml(tagsLabel);
+                const sizeStr = formatBytes(img.size);
                 const created = escHtml(new Date(img.created * 1000).toLocaleDateString());
+                const statusBadge = img.in_use
+                    ? '<span class="badge badge-success">In use</span>'
+                    : (isDangling ? '<span class="badge badge-warning">Dangling</span>' : '<span class="badge">Unused</span>');
                 return `<tr>
-                    <td><strong style="font-family:'JetBrains Mono',monospace; font-size:0.85rem;">${tags}</strong></td>
-                    <td style="font-family:'JetBrains Mono',monospace; font-size:0.8rem; color:var(--text-muted);">${escHtml(img.id)}</td>
-                    <td style="color:var(--text-muted);">${size}</td>
-                    <td style="color:var(--text-muted); font-size:0.85rem;">${created}</td>
+                    <td><strong style="font-family:'JetBrains Mono',monospace; font-size:0.84rem; word-break:break-all;">${tagsSafe}</strong></td>
+                    <td style="font-family:'JetBrains Mono',monospace; font-size:0.79rem; color:var(--text-muted);">${escHtml(img.id)}</td>
+                    <td>${statusBadge}</td>
+                    <td style="color:var(--text-muted); white-space:nowrap;">${escHtml(sizeStr)}</td>
+                    <td style="color:var(--text-muted); font-size:0.84rem; white-space:nowrap;">${created}</td>
+                    <td style="text-align:right; white-space:nowrap;">
+                        <button type="button" class="btn btn-ghost btn-sm img-del-btn" data-ref="${escHtml(deleteRef)}" data-label="${tagsSafe}" data-size="${escHtml(sizeStr)}" data-inuse="${img.in_use ? '1' : '0'}" style="color:var(--accent-red);" aria-label="Delete image ${tagsSafe}">
+                            <i data-lucide="trash-2" style="width:14px;height:14px;" aria-hidden="true"></i> Delete
+                        </button>
+                    </td>
                 </tr>`;
             }).join('');
+            lucide.createIcons();
+        }
+
+        async function deleteImage(ref, label, sizeStr, inUse) {
+            let force = false;
+            if (inUse) {
+                if (!confirm(`Image "${label}" (${sizeStr}) is used by a container.\nForce-remove this image tag/layer? (Running containers stay intact, or remove the container first for full space recovery.)`)) return;
+                force = true;
+            } else {
+                if (!confirm(`Delete image "${label}" (${sizeStr}) to free space?`)) return;
+            }
+            const res = await API.delete(`/docker/images?ref=${encodeURIComponent(ref)}&force=${force ? 'true' : 'false'}`);
+            if (res.success) {
+                showToast(`Deleted image: ${label}`, 'success');
+                loadImages();
+            } else if (res.error && res.error.toLowerCase().includes('in use') && !force) {
+                if (confirm(`${res.error}\n\nTry Force Delete now?`)) {
+                    const res2 = await API.delete(`/docker/images?ref=${encodeURIComponent(ref)}&force=true`);
+                    if (res2.success) {
+                        showToast(`Force-deleted image: ${label}`, 'success');
+                        loadImages();
+                    } else {
+                        showToast(res2.error || 'Force delete failed', 'error');
+                    }
+                }
+            } else {
+                showToast(res.error || 'Delete image failed', 'error');
+            }
+        }
+
+        async function pruneImages(allUnused) {
+            const msg = allUnused
+                ? 'Delete ALL unused Docker images (not referenced by any container) to free disk space?\n\nRunning/stopped container images are kept.'
+                : 'Delete dangling (<none>) untagged image layers to free disk space?';
+            if (!confirm(msg)) return;
+            const res = await API.post('/docker/images/prune', { all: !!allUnused });
+            if (res.success && res.data) {
+                const cnt = res.data.deleted_count || 0;
+                const freed = formatBytes(res.data.space_reclaimed || 0);
+                showToast(`Cleaned ${cnt} image item(s) — freed ${freed}`, 'success');
+                loadImages();
+            } else {
+                showToast(res.error || 'Image prune failed', 'error');
+            }
+        }
+
+        async function pruneStoppedContainers() {
+            if (!confirm('Remove all stopped/exited containers (such as failed build leftovers)?\n\nRunning containers stay untouched.')) return;
+            const res = await API.post('/docker/containers/prune', {});
+            if (res.success && res.data) {
+                const cnt = res.data.deleted_count || 0;
+                const freed = formatBytes(res.data.space_reclaimed || 0);
+                showToast(`Removed ${cnt} stopped container(s) — freed ${freed}`, 'success');
+                loadContainers();
+                loadImages();
+            } else {
+                showToast(res.error || 'Container prune failed', 'error');
+            }
         }
 
         // Active deploy banner (links directly to the service's live deploy page)

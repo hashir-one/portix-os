@@ -652,7 +652,7 @@ func (h *DockerHandler) GetContainerLogs(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"logs": logs}})
 }
 
-// ListImages returns Docker images
+// ListImages returns Docker images enriched with in-use status from existing containers.
 func (h *DockerHandler) ListImages(c *gin.Context) {
 	if off, reason := h.dockerUnavailableReason(); off {
 		c.JSON(http.StatusOK, gin.H{"success": true, "available": false, "reason": reason, "data": []docker.Image{}})
@@ -663,7 +663,105 @@ func (h *DockerHandler) ListImages(c *gin.Context) {
 		httputil.Error(c, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if containers, cerr := h.client.ListContainers(true); cerr == nil {
+		usedIDs := map[string]bool{}
+		usedRefs := map[string]bool{}
+		for _, ct := range containers {
+			if ct.ImageID != "" {
+				usedIDs[ct.ImageID] = true
+			}
+			if ct.Image != "" {
+				usedRefs[ct.Image] = true
+				if strings.HasPrefix(ct.Image, "sha256:") {
+					s := strings.TrimPrefix(ct.Image, "sha256:")
+					if len(s) > 12 {
+						s = s[:12]
+					}
+					usedIDs[s] = true
+				}
+			}
+		}
+		for i := range images {
+			if usedIDs[images[i].ID] {
+				images[i].InUse = true
+				continue
+			}
+			for _, tag := range images[i].Tags {
+				if usedRefs[tag] {
+					images[i].InUse = true
+					break
+				}
+			}
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "available": true, "data": images})
+}
+
+// DeleteImage removes a local Docker image by tag or ID (?ref=...&force=true|false).
+func (h *DockerHandler) DeleteImage(c *gin.Context) {
+	if off, reason := h.dockerUnavailableReason(); off {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": reason})
+		return
+	}
+	ref := strings.TrimSpace(c.Query("ref"))
+	if ref == "" || strings.ContainsAny(ref, " \t\r\n") || strings.Contains(ref, "..") {
+		httputil.Error(c, http.StatusBadRequest, "Valid image ref or ID is required")
+		return
+	}
+	force := c.Query("force") == "true" || c.Query("force") == "1"
+	if err := h.client.RemoveImageForce(ref, force); err != nil {
+		if strings.Contains(err.Error(), "(409)") {
+			httputil.Error(c, http.StatusConflict, "Image is in use by a container — stop/remove that container first, or force delete.")
+			return
+		}
+		httputil.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Image deleted: " + ref})
+}
+
+// PruneImages deletes dangling images (or all unused images when {"all": true}).
+func (h *DockerHandler) PruneImages(c *gin.Context) {
+	if off, reason := h.dockerUnavailableReason(); off {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": reason})
+		return
+	}
+	var req struct {
+		All bool `json:"all"`
+	}
+	_ = c.ShouldBindJSON(&req)
+	deleted, reclaimed, err := h.client.PruneImages(req.All)
+	if err != nil {
+		httputil.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"deleted_count":   deleted,
+			"space_reclaimed": reclaimed,
+		},
+	})
+}
+
+// PruneContainers removes all stopped/exited containers (e.g. old failed build leftovers).
+func (h *DockerHandler) PruneContainers(c *gin.Context) {
+	if off, reason := h.dockerUnavailableReason(); off {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": reason})
+		return
+	}
+	deleted, reclaimed, err := h.client.PruneContainers()
+	if err != nil {
+		httputil.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"deleted_count":   deleted,
+			"space_reclaimed": reclaimed,
+		},
+	})
 }
 
 // PullImage pulls a Docker image

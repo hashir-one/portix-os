@@ -355,6 +355,44 @@ func TestBuildImageThrottlesInterleavedDownloadLogs(t *testing.T) {
 	}
 }
 
+func TestRemoveImageForceAndPruneEndpoints(t *testing.T) {
+	var gotPath, gotMethod string
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.RequestURI()
+		w.WriteHeader(http.StatusOK)
+		switch {
+		case r.Method == "DELETE":
+			_, _ = w.Write([]byte(`[]`))
+		case strings.HasPrefix(r.URL.Path, "/v1.43/images/prune"):
+			_, _ = w.Write([]byte(`{"ImagesDeleted":[{"Deleted":"sha256:1"},{"Deleted":"sha256:2"}],"SpaceReclaimed":104857600}`))
+		case strings.HasPrefix(r.URL.Path, "/v1.43/containers/prune"):
+			_, _ = w.Write([]byte(`{"ContainersDeleted":["c1","c2"],"SpaceReclaimed":52428800}`))
+		}
+	})
+
+	if err := c.RemoveImageForce("python:2.7", true); err != nil {
+		t.Fatalf("RemoveImageForce failed: %v", err)
+	}
+	if gotMethod != "DELETE" || gotPath != "/v1.43/images/python:2.7?force=true" {
+		t.Fatalf("unexpected delete request: %s %s", gotMethod, gotPath)
+	}
+	if err := c.RemoveImageForce("jc21/nginx-proxy-manager:latest", false); err != nil {
+		t.Fatalf("RemoveImageForce slash ref failed: %v", err)
+	}
+	if gotMethod != "DELETE" || gotPath != "/v1.43/images/jc21%2Fnginx-proxy-manager:latest" {
+		t.Fatalf("unexpected slash delete request: %s %s", gotMethod, gotPath)
+	}
+	delImgs, freedImgs, err := c.PruneImages(true)
+	if err != nil || delImgs != 2 || freedImgs != 104857600 || !strings.Contains(gotPath, "filters=") {
+		t.Fatalf("unexpected PruneImages result: del=%d freed=%d err=%v path=%s", delImgs, freedImgs, err, gotPath)
+	}
+	delCts, freedCts, err := c.PruneContainers()
+	if err != nil || delCts != 2 || freedCts != 52428800 {
+		t.Fatalf("unexpected PruneContainers result: del=%d freed=%d err=%v", delCts, freedCts, err)
+	}
+}
+
 func TestValidateVolumeMountsAndDefaults(t *testing.T) {
 	defs := DefaultVolumesForImage("/var/lib/portix/apps", "nginx-po", "jc21/nginx-proxy-manager:latest")
 	if len(defs) != 2 || defs[0].ContainerPath != "/data" || defs[1].ContainerPath != "/etc/letsencrypt" {
