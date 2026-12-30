@@ -9,9 +9,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.1}"
+VERSION="${VERSION:-v1.1.2}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-Web UI live deploy log streaming & 1s ticking elapsed timer (auto-resumes after refresh), quiet-build heartbeat, smart scroll, Delete volume purge option, and containerd/docker PATH preservation for threaded fuse-overlayfs.}"
+NOTES="${OTA_NOTES:-Android-style Updates screen with live download progress bar, MB/MB package size, percentage, and live OTA log viewer, plus Web UI live deploy logs/timer, quiet-build heartbeat, and threaded fuse-overlayfs fixes.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"

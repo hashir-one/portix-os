@@ -32,10 +32,39 @@ CACHE_DIR="${PORTIX_OTA_CACHE:-/var/cache/portixos-ota}"
 ROLLBACK_BASE="${PORTIX_OTA_ROLLBACK:-/var/lib/portixos-ota/rollback}"
 LOCK_DIR="${PORTIX_OTA_LOCK:-/run/portixos-ota.lock}"
 LOG_FILE="${PORTIX_OTA_LOG:-/var/log/portix/ota.log}"
+PROGRESS_FILE="${PORTIX_OTA_PROGRESS:-/run/portixos-ota-progress}"
 ROOT_PREFIX="${PORTIX_OTA_ROOT:-}"   # Empty on real device; temp dir in sandbox tests
 DEFAULT_REPO="hashir-one/portix-os"
 VARIANT_WANT="mobile-on5xelte"
 MIN_FREE_KB=262144  # 256 MiB free required before staging
+OWNS_LOCK=0
+BUNDLE_SIZE=0
+
+write_progress() {
+    _ph="$1"
+    _pct="$2"
+    _dl="${3:-0}"
+    _tot="${4:-0}"
+    _det="${5:-}"
+    mkdir -p "$(dirname "$PROGRESS_FILE")" 2>/dev/null || true
+    _ptmp="${PROGRESS_FILE}.tmp.$$"
+    cat > "$_ptmp" <<EOF
+PHASE=${_ph}
+PCT=${_pct}
+DL_BYTES=${_dl}
+TOTAL_BYTES=${_tot}
+DETAIL=$(printf '%s' "$_det" | tr '\r\n' '  ')
+UPDATED_AT=$(date +%s 2>/dev/null || echo 0)
+EOF
+    chmod 0644 "$_ptmp" 2>/dev/null || true
+    mv -f "$_ptmp" "$PROGRESS_FILE" 2>/dev/null || true
+}
+
+fmt_mb() {
+    _b="${1:-0}"
+    is_uint "$_b" || _b=0
+    awk -v b="$_b" 'BEGIN { printf "%.1f MB", b/1048576 }'
+}
 
 log_msg() {
     mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
@@ -50,6 +79,9 @@ say() {
 die() {
     printf 'ERROR: %s\n' "$1" >&2
     log_msg "ERROR: $1"
+    if [ "${OWNS_LOCK:-0}" -eq 1 ]; then
+        write_progress "error" "${LAST_PCT:-0}" "${LAST_DL:-0}" "${BUNDLE_SIZE:-0}" "$1"
+    fi
     exit 1
 }
 
@@ -69,10 +101,12 @@ acquire_lock() {
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
         die "Another OTA operation is already running ($LOCK_DIR)."
     fi
-    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+    OWNS_LOCK=1
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true; OWNS_LOCK=0' EXIT INT TERM
 }
 
 release_lock() {
+    OWNS_LOCK=0
     rmdir "$LOCK_DIR" 2>/dev/null || true
     trap - EXIT INT TERM
 }
@@ -143,6 +177,7 @@ LATEST=${LAT_VER}
 AVAILABLE=${UPD_AVAIL}
 BUNDLE_URL=${BUNDLE_URL}
 SHA256=${BUNDLE_SHA}
+SIZE_BYTES=${BUNDLE_SIZE:-0}
 NOTES=${UPD_NOTES}
 CHANNEL=${OTA_CHANNEL}
 CHECKED_AT=$(date -Iseconds 2>/dev/null || date)
@@ -179,6 +214,21 @@ json_str() {
         fi
     fi
     sed -n "s/.*\"${_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$_file" | head -n 1
+}
+
+# Extract top-level JSON integer value cleanly (defaults to 0)
+json_num() {
+    _file="$1"
+    _key="$2"
+    _out=""
+    if command -v python3 >/dev/null 2>&1; then
+        if _out="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2],0); print(int(v) if isinstance(v,(int,float)) else 0)' "$_file" "$_key" 2>/dev/null)"; then
+            is_uint "$_out" && printf '%s' "$_out" || printf '0'
+            return 0
+        fi
+    fi
+    _out="$(sed -n "s/.*\"${_key}\"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$_file" | head -n 1)"
+    is_uint "$_out" && printf '%s' "$_out" || printf '0'
 }
 
 free_kb_root() {
@@ -331,6 +381,8 @@ cmd_status() {
     CUR_VER="$(read_current_version)"
     LAT_VER="$(read_state_kv LATEST "$CUR_VER")"
     UPD_AVAIL="$(read_state_kv AVAILABLE 0)"
+    BUNDLE_SIZE="$(read_state_kv SIZE_BYTES 0)"
+    is_uint "$BUNDLE_SIZE" || BUNDLE_SIZE=0
     UPD_NOTES="$(read_state_kv NOTES "")"
     CHECKED_AT="$(read_state_kv CHECKED_AT "")"
     _rb=0; _rb_ver=""
@@ -342,11 +394,11 @@ cmd_status() {
     [ -r "$PUBKEY_FILE" ] && _sig_pin=1
 
     if [ "$_json" -eq 1 ]; then
-        printf '{"version":"%s","latest":"%s","available":%s,"channel":"%s","repo":"%s","notes":"%s","checked_at":"%s","has_rollback":%s,"rollback_version":"%s","sig_pinned":%s}\n' \
+        printf '{"version":"%s","latest":"%s","available":%s,"channel":"%s","repo":"%s","notes":"%s","size_bytes":%s,"checked_at":"%s","has_rollback":%s,"rollback_version":"%s","sig_pinned":%s}\n' \
             "$(json_escape "$CUR_VER")" "$(json_escape "$LAT_VER")" \
             "$([ "$UPD_AVAIL" = "1" ] && printf true || printf false)" \
             "$(json_escape "$OTA_CHANNEL")" "$(json_escape "$OTA_REPO")" \
-            "$(json_escape "$UPD_NOTES")" "$(json_escape "$CHECKED_AT")" \
+            "$(json_escape "$UPD_NOTES")" "$BUNDLE_SIZE" "$(json_escape "$CHECKED_AT")" \
             "$([ "$_rb" -eq 1 ] && printf true || printf false)" \
             "$(json_escape "$_rb_ver")" \
             "$([ "$_sig_pin" -eq 1 ] && printf true || printf false)"
@@ -354,6 +406,7 @@ cmd_status() {
         printf '=== PortixOS OTA Status ===\n'
         printf 'Installed   : %s\n' "$CUR_VER"
         printf 'Latest      : %s (%s)\n' "$LAT_VER" "$([ "$UPD_AVAIL" = "1" ] && printf 'UPDATE AVAILABLE' || printf 'up to date')"
+        [ "$BUNDLE_SIZE" -gt 0 ] && printf 'Package Size: %s\n' "$(fmt_mb "$BUNDLE_SIZE")"
         printf 'Channel     : %s (%s)\n' "$OTA_CHANNEL" "$OTA_REPO"
         printf 'Sig Verify  : %s\n' "$([ "$_sig_pin" -eq 1 ] && printf 'Ed25519 pinned' || printf 'no pubkey pinned')"
         printf 'Rollback    : %s\n' "$([ "$_rb" -eq 1 ] && printf "available (%s)" "$_rb_ver" || printf 'none')"
@@ -376,8 +429,9 @@ cmd_check() {
     _rc=$?
     set -e
     if [ "$_rc" -eq 2 ]; then
-        LAT_VER="$CUR_VER"; UPD_AVAIL="0"; BUNDLE_URL=""; BUNDLE_SHA=""; UPD_NOTES="No OTA release published yet"
+        LAT_VER="$CUR_VER"; UPD_AVAIL="0"; BUNDLE_URL=""; BUNDLE_SHA=""; BUNDLE_SIZE=0; UPD_NOTES="No OTA release published yet"
         write_state
+        write_progress "idle" 0 0 0 "No OTA release published yet"
         cmd_status $([ "$_json" -eq 1 ] && printf '%s' '--json')
         return 0
     elif [ "$_rc" -ne 0 ]; then
@@ -390,10 +444,14 @@ cmd_check() {
     LAT_VER="$(json_str "$_mf" version)"
     BUNDLE_URL="$(json_str "$_mf" url)"
     BUNDLE_SHA="$(json_str "$_mf" sha256)"
+    BUNDLE_SIZE="$(json_num "$_mf" size_bytes)"
     UPD_NOTES="$(json_str "$_mf" notes | tr '\r\n' '  ' | cut -c1-240)"
     UPD_AVAIL="0"
     if [ -n "$LAT_VER" ] && ver_gt "$LAT_VER" "$CUR_VER"; then
         UPD_AVAIL="1"
+        write_progress "idle" 0 0 "$BUNDLE_SIZE" "Update ${LAT_VER} ready ($(fmt_mb "$BUNDLE_SIZE"))"
+    else
+        write_progress "idle" 0 0 "$BUNDLE_SIZE" "System is up to date (${CUR_VER})"
     fi
     write_state
     cmd_status $([ "$_json" -eq 1 ] && printf '%s' '--json')
@@ -480,42 +538,96 @@ cmd_apply() {
 
     CUR_VER="$(read_current_version)"
 
+    LAST_PCT=5
+    LAST_DL=0
+    BUNDLE_SIZE=0
+    write_progress "checking" 5 0 0 "Checking manifest & free space..."
+
     # Remote fetch mode if no local --bundle provided
     if [ -z "$_bundle" ]; then
         _manifest="${CACHE_DIR}/ota-manifest.json"
         _sig="${CACHE_DIR}/ota-manifest.json.sig"
         fetch_manifest_remote "$_manifest" "$_sig" || die "Failed to fetch OTA manifest from $OTA_REPO."
+        LAST_PCT=12
+        write_progress "verifying" 12 0 0 "Verifying Ed25519 signature..."
         verify_signature "$_manifest" "$_sig" "$_allow_unsigned"
         _variant="$(json_str "$_manifest" variant)"
         [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
         LAT_VER="$(json_str "$_manifest" version)"
         BUNDLE_URL="$(json_str "$_manifest" url)"
         BUNDLE_SHA="$(json_str "$_manifest" sha256)"
+        BUNDLE_SIZE="$(json_num "$_manifest" size_bytes)"
         UPD_NOTES="$(json_str "$_manifest" notes | tr '\r\n' '  ' | cut -c1-240)"
         [ -n "$BUNDLE_URL" ] || die "Manifest missing bundle URL."
         if ! ver_gt "$LAT_VER" "$CUR_VER" && [ "$_confirmed" -ne 1 ]; then
             say "Already on latest version ($CUR_VER)."
+            write_progress "done" 100 0 "$BUNDLE_SIZE" "Already on latest version ($CUR_VER)"
             release_lock
             return 0
         fi
         _bundle="${CACHE_DIR}/bundle-${LAT_VER}.tar.gz"
-        say "Downloading $LAT_VER from $BUNDLE_URL..."
-        curl -fsSL -H "User-Agent: portixos-ota" --max-time 180 -o "$_bundle" "$BUNDLE_URL" || die "Bundle download failed."
+        rm -f "$_bundle"
+        _size_lbl=""
+        [ "$BUNDLE_SIZE" -gt 0 ] && _size_lbl=" ($(fmt_mb "$BUNDLE_SIZE"))"
+        say "Downloading ${LAT_VER}${_size_lbl}..."
+        LAST_PCT=15
+        write_progress "downloading" 15 0 "$BUNDLE_SIZE" "Downloading ${LAT_VER}${_size_lbl}..."
+        curl -fsSL -H "User-Agent: portixos-ota" --max-time 300 -o "$_bundle" "$BUNDLE_URL" &
+        _curl_pid=$!
+        _last_milestone=0
+        while kill -0 "$_curl_pid" 2>/dev/null; do
+            _dl="$(wc -c < "$_bundle" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+            is_uint "$_dl" || _dl=0
+            LAST_DL="$_dl"
+            if [ "$BUNDLE_SIZE" -gt 0 ]; then
+                _dp=$((_dl * 100 / BUNDLE_SIZE))
+                [ "$_dp" -gt 100 ] && _dp=100
+                _pct=$((15 + _dp * 50 / 100))
+                LAST_PCT="$_pct"
+                write_progress "downloading" "$_pct" "$_dl" "$BUNDLE_SIZE" "Downloading ${LAT_VER}: $(fmt_mb "$_dl") / $(fmt_mb "$BUNDLE_SIZE") (${_dp}%)"
+                _m=$((_dp / 25 * 25))
+                if [ "$_m" -ge 25 ] && [ "$_m" -gt "$_last_milestone" ] && [ "$_m" -lt 100 ]; then
+                    _last_milestone="$_m"
+                    log_msg "Download ${LAT_VER}: ${_m}% ($(fmt_mb "$_dl") / $(fmt_mb "$BUNDLE_SIZE"))"
+                fi
+            else
+                write_progress "downloading" 35 "$_dl" 0 "Downloading ${LAT_VER}: $(fmt_mb "$_dl")..."
+            fi
+            sleep 0.5 2>/dev/null || sleep 1
+        done
+        if ! wait "$_curl_pid"; then
+            rm -f "$_bundle"
+            die "Bundle download failed."
+        fi
+        _final_dl="$(wc -c < "$_bundle" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+        is_uint "$_final_dl" || _final_dl=0
+        LAST_DL="$_final_dl"
+        [ "$BUNDLE_SIZE" -eq 0 ] && BUNDLE_SIZE="$_final_dl"
+        say "Downloaded ${LAT_VER} ($(fmt_mb "$_final_dl"))."
     else
         [ -r "$_bundle" ] || die "Bundle not readable: $_bundle"
         [ -r "$_manifest" ] || die "Local --bundle requires --manifest."
+        LAST_PCT=12
+        write_progress "verifying" 12 0 0 "Verifying Ed25519 signature..."
         verify_signature "$_manifest" "${_sig:-${_manifest}.sig}" "$_allow_unsigned"
         _variant="$(json_str "$_manifest" variant)"
         [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
         LAT_VER="$(json_str "$_manifest" version)"
         BUNDLE_URL="local"
         BUNDLE_SHA="$(json_str "$_manifest" sha256)"
+        BUNDLE_SIZE="$(json_num "$_manifest" size_bytes)"
+        [ "$BUNDLE_SIZE" -eq 0 ] && BUNDLE_SIZE="$(wc -c < "$_bundle" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+        LAST_DL="$BUNDLE_SIZE"
         UPD_NOTES="$(json_str "$_manifest" notes | tr '\r\n' '  ' | cut -c1-240)"
     fi
 
+    LAST_PCT=70
+    write_progress "verifying_sha" 70 "$LAST_DL" "$BUNDLE_SIZE" "Verifying SHA-256 checksum..."
     verify_sha256 "$_bundle" "$BUNDLE_SHA"
 
     # Pre-extract tarball member check (reject absolute paths & traversal before extracting)
+    LAST_PCT=76
+    write_progress "extracting" 76 "$LAST_DL" "$BUNDLE_SIZE" "Extracting & auditing package..."
     _tar_list="$(tar -tzf "$_bundle" 2>/dev/null || true)"
     [ -n "$_tar_list" ] || die "Failed to list OTA bundle contents."
     _bad_tar="$(printf '%s\n' "$_tar_list" | while IFS= read -r _e; do
@@ -586,6 +698,8 @@ cmd_apply() {
     done < "$_list_file"
 
     # Swap files atomically per path
+    LAST_PCT=86
+    write_progress "installing" 86 "$LAST_DL" "$BUNDLE_SIZE" "Installing ${LAT_VER} system files..."
     say "Applying OTA update ${CUR_VER} -> ${LAT_VER}..."
     while IFS= read -r _rel; do
         [ "$_rel" = "post-install.sh" ] && continue
@@ -616,6 +730,8 @@ cmd_apply() {
 
     # Optional idempotent post-install hook (only on live device when ROOT_PREFIX empty)
     if [ -z "$ROOT_PREFIX" ] && [ -f "$_stage/post-install.sh" ]; then
+        LAST_PCT=92
+        write_progress "migrating" 92 "$LAST_DL" "$BUNDLE_SIZE" "Running post-install migrations..."
         say "Running post-install migrations..."
         chmod 0755 "$_stage/post-install.sh"
         if ! sh "$_stage/post-install.sh" >>"$LOG_FILE" 2>&1; then
@@ -639,6 +755,8 @@ cmd_apply() {
     UPD_AVAIL="0"
     write_state
 
+    LAST_PCT=96
+    write_progress "restarting" 96 "$LAST_DL" "$BUNDLE_SIZE" "Restarting Portix panel & HUD..."
     if ! restart_updated_services "$_ui_changed" "$_panel_changed"; then
         log_msg "ERROR: Service health check failed after OTA — rolling back"
         restore_from_rollback "${ROLLBACK_BASE}/latest" || true
@@ -648,6 +766,7 @@ cmd_apply() {
         die "Post-update service health check failed — rolled back to $CUR_VER."
     fi
 
+    write_progress "done" 100 "$LAST_DL" "$BUNDLE_SIZE" "Updated cleanly to ${CUR_VER}"
     release_lock
     say "OK: Updated cleanly to $CUR_VER (rollback kept at ${ROLLBACK_BASE}/latest)."
 }
@@ -656,6 +775,10 @@ cmd_rollback() {
     has_rollback || die "No rollback snapshot available."
     acquire_lock
     _prev="$(rollback_ver)"
+    LAST_PCT=40
+    LAST_DL=0
+    BUNDLE_SIZE=0
+    write_progress "rolling_back" 40 0 0 "Restoring previous files (${_prev:-snapshot})..."
     _rb_ui=0
     _rb_panel=0
     grep -qx 'usr/local/bin/portixos-ui' "${ROLLBACK_BASE}/latest/manifest-paths.txt" 2>/dev/null && _rb_ui=1
@@ -669,7 +792,10 @@ cmd_rollback() {
     BUNDLE_SHA=""
     UPD_NOTES="Rolled back to ${_prev:-$CUR_VER}"
     write_state
+    LAST_PCT=85
+    write_progress "restarting" 85 0 0 "Restarting Portix panel & HUD..."
     restart_updated_services "$_rb_ui" "$_rb_panel" || true
+    write_progress "done" 100 0 0 "Rolled back to ${_prev:-$CUR_VER}"
     release_lock
     say "OK: Rolled back to ${_prev:-$CUR_VER}."
 }

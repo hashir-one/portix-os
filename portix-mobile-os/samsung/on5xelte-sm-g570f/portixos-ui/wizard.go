@@ -144,6 +144,8 @@ type App struct {
 
 	// In-place OTA Updater state (PageUpdates)
 	otaStatus OTAStatus
+	otaProg   OTAProgress
+	otaLogs   []string
 	otaBusy   bool
 	otaMsg    string
 

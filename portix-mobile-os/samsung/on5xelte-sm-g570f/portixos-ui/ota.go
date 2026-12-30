@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 )
@@ -12,6 +13,8 @@ import (
 const (
 	portixosReleaseFile = "/etc/portixos-release"
 	otaStateFile        = "/etc/portix/ota-state"
+	otaProgressFile     = "/run/portixos-ota-progress"
+	otaLogFile          = "/var/log/portix/ota.log"
 	otaScriptBin        = "/usr/local/bin/portixos-ota"
 )
 
@@ -22,10 +25,118 @@ type OTAStatus struct {
 	Channel         string `json:"channel"`
 	Repo            string `json:"repo"`
 	Notes           string `json:"notes"`
+	SizeBytes       int64  `json:"size_bytes"`
 	CheckedAt       string `json:"checked_at"`
 	HasRollback     bool   `json:"has_rollback"`
 	RollbackVersion string `json:"rollback_version"`
 	SigPinned       bool   `json:"sig_pinned"`
+}
+
+type OTAProgress struct {
+	Phase      string
+	Percent    int
+	DLBytes    int64
+	TotalBytes int64
+	Detail     string
+	Active     bool
+}
+
+func formatOTASize(bytes int64) string {
+	if bytes <= 0 {
+		return "—"
+	}
+	if bytes < 1024*1024 {
+		return fmt.Sprintf("%.0f KB", float64(bytes)/1024.0)
+	}
+	return fmt.Sprintf("%.1f MB", float64(bytes)/(1024.0*1024.0))
+}
+
+func parseOTAProgress(raw string) OTAProgress {
+	kv := parseOTAState(raw)
+	pct, _ := strconv.Atoi(kv["PCT"])
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	dl, _ := strconv.ParseInt(kv["DL_BYTES"], 10, 64)
+	tot, _ := strconv.ParseInt(kv["TOTAL_BYTES"], 10, 64)
+	ph := strings.ToLower(strings.TrimSpace(kv["PHASE"]))
+	active := false
+	switch ph {
+	case "checking", "verifying", "downloading", "verifying_sha", "extracting", "installing", "migrating", "restarting", "rolling_back":
+		active = true
+	}
+	return OTAProgress{
+		Phase:      ph,
+		Percent:    pct,
+		DLBytes:    dl,
+		TotalBytes: tot,
+		Detail:     kv["DETAIL"],
+		Active:     active,
+	}
+}
+
+func trimOTALogLines(raw string, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	rawLines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
+	var cleaned []string
+	for _, ln := range rawLines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		// Shorten ISO timestamp prefix (e.g. "2026-12-30T22:55:12+05:30 msg" -> "22:55:12 msg")
+		if len(ln) > 20 && ln[4] == '-' && ln[7] == '-' && ln[10] == 'T' {
+			if sp := strings.IndexByte(ln, ' '); sp > 18 {
+				ln = ln[11:19] + ln[sp:]
+			}
+		}
+		cleaned = append(cleaned, ln)
+	}
+	if len(cleaned) > maxLines {
+		cleaned = cleaned[len(cleaned)-maxLines:]
+	}
+	return cleaned
+}
+
+// ReadOTAProgress reads the live atomic progress file written by portixos-ota (zero forks).
+func ReadOTAProgress() OTAProgress {
+	b, err := os.ReadFile(otaProgressFile)
+	if err != nil {
+		return OTAProgress{}
+	}
+	return parseOTAProgress(string(b))
+}
+
+// ReadOTALogTail reads the last N lines of /var/log/portix/ota.log without spawning subprocesses.
+func ReadOTALogTail(maxLines int) []string {
+	f, err := os.Open(otaLogFile)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil
+	}
+	const maxRead = 8192
+	var start int64
+	if fi.Size() > maxRead {
+		start = fi.Size() - maxRead
+	}
+	if _, err := f.Seek(start, 0); err != nil {
+		return nil
+	}
+	buf := make([]byte, fi.Size()-start)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return nil
+	}
+	return trimOTALogLines(string(buf[:n]), maxLines)
 }
 
 func parseReleaseVersion(raw string) string {

@@ -1636,9 +1636,13 @@ func (a *App) openUpdatesPage() {
 func (a *App) refreshOTAAsync() {
 	go func() {
 		st, err := ReadDetailedOTAStatus()
+		prog := ReadOTAProgress()
+		logs := ReadOTALogTail(6)
 		info := ReadFastSysInfo(a.info)
 		a.mu.Lock()
 		a.info = info
+		a.otaProg = prog
+		a.otaLogs = logs
 		if err == nil {
 			a.otaStatus = st
 		} else if !a.otaBusy {
@@ -1658,25 +1662,64 @@ func (a *App) runOTAOp(busyMsg, okMsg string, fn func() (OTAStatus, error)) {
 	}
 	a.otaBusy = true
 	a.otaMsg = busyMsg
+	a.otaProg = OTAProgress{Phase: "checking", Percent: 5, Detail: busyMsg, Active: true}
 	a.dirty = true
 	a.mu.Unlock()
 	a.kickRender()
 
+	// Live progress + log poller (400ms) drives Android-style progress bar smoothly.
+	stopPoll := make(chan struct{})
+	go func() {
+		tk := time.NewTicker(400 * time.Millisecond)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			case <-tk.C:
+				prog := ReadOTAProgress()
+				logs := ReadOTALogTail(6)
+				a.mu.Lock()
+				if prog.Phase != "" {
+					a.otaProg = prog
+					if prog.Detail != "" {
+						a.otaMsg = prog.Detail
+					}
+				}
+				if len(logs) > 0 {
+					a.otaLogs = logs
+				}
+				a.dirty = true
+				a.mu.Unlock()
+				a.kickRender()
+			}
+		}
+	}()
+
 	go func() {
 		st, err := fn()
+		close(stopPoll)
 		if st.Version == "" {
 			if ref, rerr := ReadDetailedOTAStatus(); rerr == nil {
 				st = ref
 			}
 		}
+		prog := ReadOTAProgress()
+		logs := ReadOTALogTail(6)
 		info := ReadFastSysInfo(a.info)
 		a.mu.Lock()
 		a.otaBusy = false
 		a.info = info
+		a.otaProg = prog
+		if len(logs) > 0 {
+			a.otaLogs = logs
+		}
 		if st.Version != "" {
 			a.otaStatus = st
 		}
 		if err != nil {
+			a.otaProg.Active = false
+			a.otaProg.Phase = "error"
 			a.otaMsg = truncateText(err.Error(), 540, 15, false)
 			a.setToastLocked(truncateText(err.Error(), 340, 16, false), true)
 		} else {
@@ -1689,11 +1732,46 @@ func (a *App) runOTAOp(busyMsg, okMsg string, fn func() (OTAStatus, error)) {
 	}()
 }
 
+func otaPhaseTitle(prog OTAProgress, busy, avail bool, latVer string) (string, color.RGBA) {
+	switch prog.Phase {
+	case "checking":
+		return "Checking for updates...", bootCyan
+	case "verifying":
+		return "Verifying signature...", bootCyan
+	case "downloading":
+		return "Downloading update...", bootCyan
+	case "verifying_sha":
+		return "Verifying checksum...", bootCyan
+	case "extracting":
+		return "Preparing package...", bootCyan
+	case "installing":
+		return "Installing update...", bootCyan
+	case "migrating":
+		return "Updating services...", bootCyan
+	case "restarting":
+		return "Restarting PortixOS...", bootCyan
+	case "rolling_back":
+		return "Rolling back...", ColAmber
+	case "done":
+		return firstNonEmpty(prog.Detail, "Update complete!"), bootEmerald
+	case "error":
+		return "Update failed", color.RGBA{251, 113, 133, 255}
+	}
+	if busy {
+		return "Updating PortixOS...", bootCyan
+	}
+	if avail {
+		return "Update ready: " + latVer, bootEmerald
+	}
+	return "System is up to date", ColText
+}
+
 func (a *App) drawUpdatesPage() {
 	c := a.fb.Canvas
 	si := a.info
 	st := a.otaStatus
-	busy := a.otaBusy
+	prog := a.otaProg
+	busy := a.otaBusy || prog.Active
 
 	backBtn := Rect{X: 32, Y: 78, W: 112, H: 46}
 	DrawGlassCard(c, backBtn.X, backBtn.Y, backBtn.W, backBtn.H, 16, ogCardFill, ogCardBorder)
@@ -1720,56 +1798,58 @@ func (a *App) drawUpdatesPage() {
 	latVer := firstNonEmpty(st.Latest, si.OTALatest, curVer)
 	avail := st.Available || si.OTAAvailable
 	channel := firstNonEmpty(st.Channel, "stable")
+	pkgSize := formatOTASize(st.SizeBytes)
 
-	// Version Hero card (y=144..340)
-	heroFill, heroBd := ogAccentFill, ogAccentBd
+	// 1. Version Hero card (y=138..310, H=172)
 	badgeTxt, badgeCol, badgeBg := "UP TO DATE", bootEmerald, color.RGBA{16, 185, 129, 32}
-	if avail {
+	if busy {
+		badgeTxt, badgeCol, badgeBg = "UPDATING", bootCyan, color.RGBA{34, 211, 238, 36}
+	} else if avail {
 		badgeTxt, badgeCol, badgeBg = "UPDATE READY", bootCyan, color.RGBA{34, 211, 238, 36}
 	}
-	DrawGlassCard(c, 32, 144, a.fb.Width-64, 196, 26, heroFill, heroBd)
-	DrawText(c, 58, 184, "INSTALLED", 14, true, ColMuted)
-	DrawText(c, 58, 232, curVer, 34, true, ColText)
-	bpW := MeasureText(badgeTxt, 13, true) + 22
-	DrawPill(c, a.fb.Width-58-bpW, 164, badgeTxt, 13, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
+	DrawGlassCard(c, 32, 138, a.fb.Width-64, 172, 24, ogAccentFill, ogAccentBd)
+	DrawText(c, 56, 172, "INSTALLED", 13, true, ColMuted)
+	DrawText(c, 56, 218, curVer, 34, true, ColText)
+	bpW := MeasureText(badgeTxt, 12, true) + 22
+	DrawPill(c, a.fb.Width-56-bpW, 156, badgeTxt, 12, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
 
 	sigTxt, sigCol, sigBg := "NO PUBKEY", ColAmber, color.RGBA{245, 158, 11, 30}
 	if st.SigPinned {
 		sigTxt, sigCol, sigBg = "ED25519 OK", bootEmerald, color.RGBA{16, 185, 129, 28}
 	}
 	spW := MeasureText(sigTxt, 12, true) + 20
-	DrawPill(c, a.fb.Width-58-spW, 206, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
+	DrawPill(c, a.fb.Width-56-spW, 194, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
 
-	FillRoundRect(c, 58, 256, a.fb.Width-116, 1, 0, ogDivider)
-	DrawText(c, 58, 290, "Latest: "+latVer+"  ·  Channel: "+strings.ToUpper(channel), 17, false, ColMuted)
+	FillRoundRect(c, 56, 238, a.fb.Width-112, 1, 0, ogDivider)
+	DrawText(c, 56, 268, "Latest: "+latVer+"  ·  Size: "+pkgSize+"  ·  "+strings.ToUpper(channel), 16, true, ColText)
 	chk := firstNonEmpty(st.CheckedAt, "Not checked yet")
 	if len(chk) > 25 {
 		chk = chk[:25]
 	}
-	DrawText(c, 58, 318, truncateText("Last check: "+chk+"  ·  "+firstNonEmpty(st.Repo, "hashir-one/portix-os"), a.fb.Width-116, 14, false), 14, false, ColDim)
+	DrawText(c, 56, 294, truncateText("Last check: "+chk+"  ·  "+firstNonEmpty(st.Repo, "hashir-one/portix-os"), a.fb.Width-112, 13, false), 13, false, ColDim)
 
-	// Release Notes card (y=360..540)
-	DrawGlassCard(c, 32, 360, a.fb.Width-64, 180, 24, ogCardFill, ogCardBorder)
-	DrawText(c, 58, 398, "RELEASE NOTES", 14, true, ColMuted)
-	notes := firstNonEmpty(st.Notes, "Tap 'Check for Updates' to check GitHub Releases for a newer signed in-place PortixOS bundle. User data, Docker, MariaDB & SSH keys are never wiped.")
-	for i, wl := range wrapText(notes, a.fb.Width-116, 16, false, 4) {
-		DrawText(c, 58, 430+i*25, wl, 16, false, ColText)
+	// 2. Release Notes card (y=324..446, H=122)
+	DrawGlassCard(c, 32, 324, a.fb.Width-64, 122, 22, ogCardFill, ogCardBorder)
+	DrawText(c, 56, 356, "WHAT'S NEW", 13, true, ColMuted)
+	notes := firstNonEmpty(st.Notes, "Tap 'Check for Updates' to check GitHub Releases for a newer signed in-place PortixOS bundle. Data, Docker & DBs stay untouched.")
+	for i, wl := range wrapText(notes, a.fb.Width-112, 15, false, 3) {
+		DrawText(c, 56, 384+i*22, wl, 15, false, ColText)
 	}
 
-	// Channel selector card (y=560..672)
-	DrawGlassCard(c, 32, 560, a.fb.Width-64, 112, 22, ogCardFill, ogCardBorder)
-	DrawText(c, 58, 594, "RELEASE CHANNEL", 14, true, ColMuted)
-	chw := (a.fb.Width - 132) / 2
+	// 3. Release Channel selector (y=460..554, H=94)
+	DrawGlassCard(c, 32, 460, a.fb.Width-64, 94, 20, ogCardFill, ogCardBorder)
+	DrawText(c, 56, 488, "CHANNEL", 12, true, ColMuted)
+	chw := (a.fb.Width - 128) / 2
 	chs := []struct{ id, lbl string }{{"stable", "Stable"}, {"beta", "Beta (Pre-release)"}}
 	for i, ch := range chs {
-		r := Rect{X: 58 + i*(chw+16), Y: 606, W: chw, H: 48}
+		r := Rect{X: 56 + i*(chw+16), Y: 498, W: chw, H: 44}
 		act := channel == ch.id
 		fill, bd, fg := color.RGBA{255, 255, 255, 10}, ogCardBorder, ColMuted
 		if act {
 			fill, bd, fg = ogAccentFill, ogAccentBd, bootCyan
 		}
-		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 14, fill, bd)
-		DrawTextCenter(c, r.X+r.W/2, r.Y+31, ch.lbl, 17, act, fg)
+		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 13, fill, bd)
+		DrawTextCenter(c, r.X+r.W/2, r.Y+28, ch.lbl, 16, act, fg)
 		if !busy && !act {
 			cid := ch.id
 			a.addHit(r, func() {
@@ -1783,55 +1863,92 @@ func (a *App) drawUpdatesPage() {
 		}
 	}
 
-	// Status strip (y=692..778)
-	DrawGlassCard(c, 32, 692, a.fb.Width-64, 86, 20, ogCardFill, ogCardBorder)
-	sTitle := "Ready for in-place OTA check"
-	sCol := ColText
-	if busy {
-		sTitle, sCol = "OTA operation in progress...", bootCyan
-	} else if avail {
-		sTitle, sCol = "New update ready: "+latVer, bootEmerald
+	// 4. Android-Style Update Progress Card (y=568..700, H=132)
+	DrawGlassCard(c, 32, 568, a.fb.Width-64, 132, 22, ogCardFill, ogCardBorder)
+	pTitle, pCol := otaPhaseTitle(prog, busy, avail, latVer)
+	DrawText(c, 56, 604, truncateText(pTitle, a.fb.Width-190, 18, true), 18, true, pCol)
+	pct := prog.Percent
+	if !busy && prog.Phase == "done" {
+		pct = 100
 	}
-	DrawText(c, 58, 728, sTitle, 18, true, sCol)
-	DrawText(c, 58, 756, truncateText(firstNonEmpty(a.otaMsg, "Signed with Ed25519 + SHA-256 · Automatic rollback on failure"), a.fb.Width-116, 14, false), 14, false, ColMuted)
+	pctStr := fmt.Sprintf("%d%%", pct)
+	if !busy && prog.Phase == "" && avail {
+		pctStr = pkgSize
+	} else if !busy && prog.Phase == "idle" && st.SizeBytes > 0 {
+		pctStr = pkgSize
+	}
+	DrawText(c, a.fb.Width-56-MeasureText(pctStr, 18, true), 604, pctStr, 18, true, pCol)
 
-	// Action buttons
-	chkBtn := Rect{X: 32, Y: 800, W: a.fb.Width - 64, H: 74}
+	barX, barY, barW, barH := 56, 624, a.fb.Width-112, 16
+	FillRoundRect(c, barX, barY, barW, barH, 8, color.RGBA{255, 255, 255, 18})
+	fillPct := pct
+	if busy && fillPct < 4 {
+		fillPct = 4
+	}
+	if fillPct > 0 {
+		barCol := bootCyan
+		if prog.Phase == "done" {
+			barCol = bootEmerald
+		} else if prog.Phase == "error" {
+			barCol = color.RGBA{251, 113, 133, 255}
+		} else if prog.Phase == "rolling_back" {
+			barCol = ColAmber
+		}
+		fw := barW * fillPct / 100
+		if fw < 16 {
+			fw = 16
+		}
+		FillRoundRect(c, barX, barY, fw, barH, 8, barCol)
+	}
+
+	subLine := firstNonEmpty(prog.Detail, a.otaMsg, "Signed with Ed25519 + SHA-256 · Automatic rollback on failure")
+	if prog.Phase == "downloading" && prog.TotalBytes > 0 {
+		subLine = formatOTASize(prog.DLBytes) + " / " + formatOTASize(prog.TotalBytes) + "  ·  " + firstNonEmpty(prog.Detail, "Downloading "+latVer)
+	}
+	DrawText(c, 56, 672, truncateText(subLine, a.fb.Width-112, 14, false), 14, false, ColMuted)
+
+	// 5. Live Update Log Card (y=714..882, H=168)
+	DrawGlassCard(c, 32, 714, a.fb.Width-64, 168, 20, color.RGBA{6, 10, 18, 235}, ogCardBorder)
+	DrawText(c, 56, 744, "UPDATE LOG", 12, true, ColMuted)
+	logs := a.otaLogs
+	if len(logs) == 0 {
+		DrawText(c, 56, 782, "No OTA activity logged yet.", 13, false, ColDim)
+		DrawText(c, 56, 804, "Live download, Ed25519, SHA-256 & install logs appear here.", 13, false, ColDim)
+	} else {
+		startY := 772
+		for i, ln := range logs {
+			if i >= 6 {
+				break
+			}
+			lCol := color.RGBA{186, 205, 224, 255}
+			if strings.Contains(ln, "ERROR") || strings.Contains(ln, "FAILED") {
+				lCol = color.RGBA{254, 154, 168, 255}
+			} else if strings.Contains(ln, "OK") || strings.Contains(ln, "verified") {
+				lCol = bootEmerald
+			}
+			DrawText(c, 56, startY+i*18, truncateText(ln, a.fb.Width-112, 13, false), 13, false, lCol)
+		}
+	}
+
+	// 6. Action Buttons (y=898..1062)
+	halfW := (a.fb.Width - 80) / 2
+	chkBtn := Rect{X: 32, Y: 898, W: halfW, H: 66}
 	if !busy {
-		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 20, ogAccentFill, ogAccentBd)
-		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+45, "Check for Updates", 21, true, bootCyan)
+		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 18, ogAccentFill, ogAccentBd)
+		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+40, "Check Updates", 18, true, bootCyan)
 		a.addHit(chkBtn, func() {
 			a.runOTAOp("Checking GitHub Releases...", "Update check complete", CheckOTAUpdates)
 		})
 	} else {
-		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 20, ogCardFill, ogCardBorder)
-		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+45, "Checking...", 21, true, ColDim)
+		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 18, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+40, "Working...", 18, true, ColDim)
 	}
 
-	insBtn := Rect{X: 32, Y: 890, W: a.fb.Width - 64, H: 74}
-	if !busy && avail {
-		FillRoundRect(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, bootCyan)
-		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+45, "Install Update ("+latVer+")", 21, true, color.RGBA{5, 7, 12, 255})
-		a.addHit(insBtn, func() {
-			a.showConfirm("Install PortixOS "+latVer+"?", "Zero-wipe in-place OTA update.\nVerifies Ed25519 signature + SHA-256, checks script syntax, keeps a rollback snapshot, and never touches /var/www, Docker, DBs, or SSH keys.", "Install Now", false, func() {
-				a.runOTAOp("Downloading & installing "+latVer+"...", "Updated to "+latVer+"!", func() (OTAStatus, error) {
-					if err := ApplyOTAUpdate(); err != nil {
-						return OTAStatus{}, err
-					}
-					return ReadDetailedOTAStatus()
-				})
-			})
-		})
-	} else {
-		DrawGlassCard(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, ogCardFill, ogCardBorder)
-		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+45, boolLabel(busy, "Installing...", "No Update Pending"), 20, true, ColDim)
-	}
-
-	rbBtn := Rect{X: 32, Y: 980, W: a.fb.Width - 64, H: 68}
+	rbBtn := Rect{X: 48 + halfW, Y: 898, W: halfW, H: 66}
 	if !busy && st.HasRollback {
-		rbLbl := "Rollback to " + firstNonEmpty(st.RollbackVersion, "Previous")
-		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 20, ogErrFill, ogErrBd)
-		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+42, rbLbl, 19, true, color.RGBA{254, 205, 211, 255})
+		rbLbl := "Rollback " + firstNonEmpty(st.RollbackVersion, "Prev")
+		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 18, ogErrFill, ogErrBd)
+		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+40, rbLbl, 18, true, color.RGBA{254, 205, 211, 255})
 		a.addHit(rbBtn, func() {
 			a.showConfirm("Rollback PortixOS?", "Restores previous OS binaries & scripts ("+firstNonEmpty(st.RollbackVersion, "snapshot")+").\nUser data & databases stay untouched.", "Rollback Now", true, func() {
 				a.runOTAOp("Rolling back previous OS files...", "Rollback complete!", func() (OTAStatus, error) {
@@ -1843,12 +1960,35 @@ func (a *App) drawUpdatesPage() {
 			})
 		})
 	} else {
-		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 20, ogCardFill, ogCardBorder)
-		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+42, "Rollback Snapshot: None", 18, true, ColDim)
+		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 18, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+40, "No Rollback", 17, true, ColDim)
 	}
 
-	DrawTextCenter(c, a.fb.Width/2, 1086, "Zero-wipe OTA · Data, Docker, DBs & SSH stay untouched", 15, false, ColDim)
-	DrawTextCenter(c, a.fb.Width/2, 1112, "No power button? Hold Home (1.6s) or press Vol keys to wake", 15, false, ColDim)
+	insBtn := Rect{X: 32, Y: 980, W: a.fb.Width - 64, H: 76}
+	if !busy && avail {
+		ctaLbl := "Download & Install " + latVer
+		if st.SizeBytes > 0 {
+			ctaLbl += " (" + pkgSize + ")"
+		}
+		FillRoundRect(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, bootCyan)
+		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+46, ctaLbl, 20, true, color.RGBA{5, 7, 12, 255})
+		a.addHit(insBtn, func() {
+			a.showConfirm("Install PortixOS "+latVer+"?", "Package size: "+pkgSize+"\nZero-wipe in-place OTA update.\nVerifies Ed25519 + SHA-256, keeps rollback snapshot, and never wipes /var/www, Docker, DBs, or SSH.", "Download & Install", false, func() {
+				a.runOTAOp("Downloading "+latVer+"...", "Updated to "+latVer+"!", func() (OTAStatus, error) {
+					if err := ApplyOTAUpdate(); err != nil {
+						return OTAStatus{}, err
+					}
+					return ReadDetailedOTAStatus()
+				})
+			})
+		})
+	} else {
+		DrawGlassCard(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+46, boolLabel(busy, fmt.Sprintf("Updating... %d%%", pct), "No Update Pending"), 20, true, ColDim)
+	}
+
+	DrawTextCenter(c, a.fb.Width/2, 1088, "Zero-wipe OTA · Data, Docker, DBs & SSH stay untouched", 14, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1114, "No power button? Hold Home (1.6s) or press Vol keys to wake", 14, false, ColDim)
 }
 
 func boolLabelCol(cond bool, t, f color.RGBA) color.RGBA {
