@@ -9,13 +9,10 @@ mkdir -p /etc/portix /var/lib/portix-server /var/log/portix /var/backups/portixo
 # Live ISO marker driven directly from kernel cmdline
 if grep -q 'portix_installer=1' /proc/cmdline 2>/dev/null; then
     touch /etc/portix/.live-iso
-    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Launching PortixOS Server Installer..." 2>/dev/null || true
 elif grep -q 'portix_try=1' /proc/cmdline 2>/dev/null; then
     rm -f /etc/portix/.live-iso
-    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Preparing Live PortixOS Server..." 2>/dev/null || true
-else
-    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Bringing up NetworkManager & Firewall..." 2>/dev/null || true
 fi
+command -v /usr/local/bin/portix-boot-step >/dev/null 2>&1 && /usr/local/bin/portix-boot-step kernel >/dev/null 2>&1 || true
 
 # Generate ephemeral local loopback kiosk token (read-only for portix-ui user; NEVER exposed to LAN!)
 if [ ! -s /run/portixos-kiosk.token ]; then
@@ -90,5 +87,6 @@ fi
 # 4. Unblock Wi-Fi radio & apply lid policy
 command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi 2>/dev/null || true
 /usr/local/bin/portix-lid 2>/dev/null || true
+command -v /usr/local/bin/portix-boot-step >/dev/null 2>&1 && /usr/local/bin/portix-boot-step early >/dev/null 2>&1 || true
 
 exit 0

@@ -1,7 +1,8 @@
 import { useState } from 'react';
-import { Download, Plus, Search, ShieldAlert } from 'lucide-react';
+import { Activity, Download, Plus, Power, Search, ShieldAlert, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { Config, Device } from '../types';
+import { Modal } from '../components/Modal';
+import type { Config, ConntrackFlow, Device } from '../types';
 
 export function ClientsView({
   devices: rawDevices,
@@ -21,6 +22,30 @@ export function ClientsView({
   const [selected, setSelected] = useState<Device | null>(devices[1] || devices[0] || null);
   const [draft, setDraft] = useState<Device | null>(selected);
   const [saving, setSaving] = useState(false);
+  const [wolMsg, setWolMsg] = useState('');
+  const [flowsOpen, setFlowsOpen] = useState(false);
+  const [flows, setFlows] = useState<ConntrackFlow[]>([]);
+
+  const sendWoL = async (mac: string) => {
+    setWolMsg('');
+    try {
+      await api.post(`/api/devices/${encodeURIComponent(mac)}/wol`);
+      setWolMsg(`Wake-on-LAN packet sent to ${mac}`);
+      setTimeout(() => setWolMsg(''), 3000);
+    } catch (e) {
+      setWolMsg(String(e));
+    }
+  };
+
+  const openFlows = async (mac: string) => {
+    setFlowsOpen(true);
+    try {
+      const r = await api.get<{ flows: ConntrackFlow[] }>(`/api/devices/${encodeURIComponent(mac)}/flows`);
+      setFlows(r.flows || []);
+    } catch {
+      setFlows([]);
+    }
+  };
 
   const pick = (d: Device) => {
     setSelected(d);
@@ -392,6 +417,16 @@ export function ClientsView({
             </label>
           </div>
 
+          <div className="flex items-center gap-1.5 border-t border-linesub pt-3">
+            <button type="button" onClick={() => sendWoL(draft.mac)} className="btn-ghost flex h-8 flex-1 items-center justify-center gap-1 text-[11px]">
+              <Power className="size-3.5 text-ok" /> Wake-on-LAN
+            </button>
+            <button type="button" onClick={() => openFlows(draft.mac)} className="btn-ghost flex h-8 flex-1 items-center justify-center gap-1 text-[11px]">
+              <Activity className="size-3.5 text-cobalt" /> Live Flows
+            </button>
+          </div>
+          {wolMsg && <div className="font-mono text-[10px] text-ok">{wolMsg}</div>}
+
           <div className="flex items-center gap-2 border-t border-linesub pt-3">
             <button type="button" onClick={() => selected && setDraft({ ...selected })} className="btn-ghost h-9 flex-1 text-xs">
               Discard
@@ -402,6 +437,35 @@ export function ClientsView({
           </div>
         </aside>
       )}
+
+      <Modal open={flowsOpen} title={`Live Connections — ${draft?.name || draft?.ip || ''}`} onClose={() => setFlowsOpen(false)} width="max-w-xl">
+        <div className="max-h-[340px] space-y-1.5 overflow-y-auto font-mono text-[11px]">
+          {flows.length === 0 ? (
+            <div className="py-6 text-center text-dim">No active tracked flows for this device.</div>
+          ) : (
+            flows.map((f, idx) => (
+              <div key={`${f.dst}-${f.dport}-${idx}`} className="flex items-center justify-between gap-2 rounded border border-line bg-canvas px-2.5 py-1.5">
+                <div className="min-w-0">
+                  <span className="mr-2 uppercase text-cobalt">{f.proto}</span>
+                  <span className="text-ink">{f.dst}:{f.dport}</span>
+                  <span className="ml-2 text-[10px] text-dim">{f.state} · {(f.bytes / 1024).toFixed(0)} KB</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await api.post('/api/flows/kill', { src: f.src, dst: f.dst });
+                    setFlows((cur) => cur.filter((_, j) => j !== idx));
+                  }}
+                  className="text-dim hover:text-bad"
+                  aria-label="Kill flow"
+                >
+                  <Trash2 className="size-3.5" />
+                </button>
+              </div>
+            ))
+          )}
+        </div>
+      </Modal>
     </div>
   );
 }

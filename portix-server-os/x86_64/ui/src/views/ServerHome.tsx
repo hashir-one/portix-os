@@ -1,8 +1,11 @@
+import { useState } from 'react';
 import {
-  ArrowDownUp, ArrowRight, BatteryCharging, Cloud, Cpu, HardDrive,
-  Keyboard, Lock, MemoryStick, Moon, RefreshCw, ShieldCheck, Sun, Wifi,
+  Activity, ArrowDownUp, ArrowRight, BatteryCharging, Check, Cloud, Copy, Cpu, HardDrive,
+  Keyboard, Lock, MemoryStick, Moon, QrCode, RefreshCw, ShieldCheck, Sun, Wand2, Wifi,
 } from 'lucide-react';
 import { PortixLogo } from '../components/PortixLogo';
+import { Modal } from '../components/Modal';
+import { QRCode } from '../components/QRCode';
 import type { PublicStatusPayload } from '../types';
 
 const MODE_LABELS: Record<string, { label: string; tone: string }> = {
@@ -51,6 +54,7 @@ export function ServerHome({
   onToggleOSK,
   onRefresh,
   onUnlock,
+  onOpenWizard,
   onEnterAdmin,
 }: {
   status: PublicStatusPayload | null;
@@ -61,8 +65,11 @@ export function ServerHome({
   onToggleOSK: () => void;
   onRefresh: () => void;
   onUnlock: () => void;
+  onOpenWizard?: () => void;
   onEnterAdmin?: (tab: string) => void;
 }) {
+  const [qrOpen, setQrOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
   const allHealthy = status ? status.health.healthy === status.health.total : false;
   const modeInfo = MODE_LABELS[status?.mode || 'host'] || MODE_LABELS.host;
   const memPct = status && status.mem_total_mb > 0 ? (status.mem_used_mb / status.mem_total_mb) * 100 : 0;
@@ -70,6 +77,14 @@ export function ServerHome({
   const tunnels = status?.tunnels || [];
   const connectedCount = tunnels.filter((t) => t.ready).length;
   const services = status?.services || [];
+  const primaryURL =
+    status?.access_urls?.find((u) => u.primary)?.url ||
+    (status?.primary_ip && status.primary_ip !== '—' ? `http://${status.primary_ip}:8443` : `http://${status?.hostname || 'portix-server'}.local:8443`);
+  const copyAccess = () => {
+    void navigator.clipboard?.writeText(primaryURL);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
 
   const body = (
     <div className="mx-auto w-full max-w-[1060px] space-y-3.5 px-5 py-4">
@@ -83,7 +98,7 @@ export function ServerHome({
                 {status?.hostname || 'PortixOS Server'}
               </h1>
               <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-dim">
-                v{status?.version || '1.0.0'}
+                v{status?.version || '1.0.0'} · {status?.codename || 'Kestrel'}
               </span>
               <span
                 className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
@@ -123,6 +138,42 @@ export function ServerHome({
           )}
         </div>
       </div>
+
+      {/* Web Access Link + WAN Watchdog Compact Strip */}
+      {status && (
+        <div className="anim-stagger-1 card-flat flex flex-wrap items-center justify-between gap-2.5 px-4 py-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+            <span className="text-dim">Open from Phone/PC:</span>
+            <span className="rounded border border-line bg-canvas px-2 py-0.5 text-ink">{primaryURL}</span>
+            <button type="button" onClick={copyAccess} className="btn-ghost flex h-6 items-center gap-1 px-2 text-[10px]">
+              {copied ? <Check className="size-3 text-ok" /> : <Copy className="size-3" />}
+              {copied ? 'Copied' : 'Copy'}
+            </button>
+            <button type="button" onClick={() => setQrOpen(true)} className="btn-ghost flex h-6 items-center gap-1 px-2 text-[10px]">
+              <QrCode className="size-3" /> QR
+            </button>
+            {onOpenWizard && (
+              <button type="button" onClick={onOpenWizard} className="flex h-6 items-center gap-1 rounded-[4px] border border-cobalt/40 bg-cobalt/10 px-2 text-[10px] text-cobalt hover:bg-cobalt/20">
+                <Wand2 className="size-3" /> Setup Wizard
+              </button>
+            )}
+          </div>
+          {status.watchdog && (
+            <div className={`flex items-center gap-1.5 font-mono text-[11px] ${
+              status.watchdog.status === 'online' ? 'text-ok' : status.watchdog.status === 'checking' ? 'text-dim' : 'text-bad'
+            }`}>
+              <Activity className="size-3.5" />
+              {status.watchdog.status === 'online'
+                ? `WAN OK · ${status.watchdog.internet_ms.toFixed(1)} ms`
+                : status.watchdog.status === 'isp_down'
+                ? 'Modem OK · ISP Down'
+                : status.watchdog.status === 'modem_down'
+                ? 'Modem Unreachable'
+                : 'WAN Checking...'}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Quick Connection Chips */}
       {status && (
@@ -277,7 +328,7 @@ export function ServerHome({
             <div>
               <h3 className="text-sm font-semibold text-ink">Network & Admin Controls are Locked</h3>
               <p className="mt-0.5 text-xs text-muted">
-                Enter your password to switch NIC / Gateway modes, manage Wi-Fi, clients, speed caps, firewall rules, Docker, and power settings.
+                Enter your password to switch NIC / Gateway modes, manage Wi-Fi, Guest AP, clients, firewall rules, Docker, and power settings.
               </p>
             </div>
           </div>
@@ -290,6 +341,17 @@ export function ServerHome({
           </button>
         </div>
       )}
+
+      <Modal open={qrOpen} title="Scan to Open PortixOS on Phone" onClose={() => setQrOpen(false)} width="max-w-sm">
+        <div className="flex flex-col items-center gap-3 text-center text-xs">
+          <QRCode value={primaryURL} size={172} />
+          <div className="font-mono text-ink">{primaryURL}</div>
+          <p className="text-muted">Connect your phone to the same Wi-Fi or LAN and scan with your camera.</p>
+          <button type="button" onClick={copyAccess} className="btn-cobalt h-8 px-4 text-xs">
+            {copied ? 'Copied Link!' : 'Copy Access Link'}
+          </button>
+        </div>
+      </Modal>
     </div>
   );
 

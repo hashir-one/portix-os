@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
-	"strings"
 	"sync"
 	"time"
 
@@ -83,27 +82,19 @@ func (g *RevertGuard) Status() (bool, int64) {
 	return true, rem
 }
 
-// ProbeDHCPConflict detects whether an upstream router's DHCP server is still answering.
+// ProbeDHCPConflict sends a real read-only RFC 2131 UDP DHCPDISCOVER broadcast to detect competing DHCP servers.
 func ProbeDHCPConflict(iface string, demo bool) DHCPProbeResult {
 	if demo {
 		return DHCPProbeResult{
 			IFace:    iface,
 			Conflict: false,
-			Detail:   "No competing DHCP server detected on " + iface + " (ready for Single-NIC GW).",
+			Detail:   "No competing DHCP server detected on " + iface + " (2.5s broadcast scan — ready for Single-NIC GW).",
 		}
 	}
 	if !safeIFaceRe.MatchString(iface) {
 		return DHCPProbeResult{IFace: iface, Detail: "Invalid interface name."}
 	}
-	// Try dhcpcd -T / dhclient dry-run style check if available; fall back to informational note
-	if _, err := exec.LookPath("dhclient"); err == nil {
-		out, _ := exec.Command("dhclient", "-n", "-v", iface).CombinedOutput()
-		s := string(out)
-		if strings.Contains(s, "DHCPOFFER") {
-			return DHCPProbeResult{IFace: iface, Conflict: true, Detail: "Active DHCP server detected on " + iface + " — disable ISP router DHCP before enabling Single-NIC GW."}
-		}
-	}
-	return DHCPProbeResult{IFace: iface, Conflict: false, Detail: "No competing DHCP server answered on " + iface + "."}
+	return probeDHCPBroadcast(iface)
 }
 
 // ApplyFullBundle applies VLANs, sysctls, atomic nftables, tc/ifb shaping, and dnsmasq atomically.
@@ -126,18 +117,13 @@ func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 			}
 			applyVLANs(b.VLANs)
 			if cfg.Mode == "single-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				if wantIP, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil && !ifaceHasIPv4(cfg.LANIFace, wantIP.String()) {
-					_ = exec.Command("ip", "addr", "replace", cfg.LANCIDR, "dev", cfg.LANIFace).Run()
-				}
-				if ip := net.ParseIP(cfg.UpstreamGW); ip != nil && safeIFaceRe.MatchString(cfg.WANIFace) {
-					_ = exec.Command("ip", "route", "replace", "default", "via", ip.String(), "dev", cfg.WANIFace).Run()
-				}
+				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, false)
 			}
 			if cfg.Mode == "dual-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				if wantIP, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil && !ifaceHasIPv4(cfg.LANIFace, wantIP.String()) {
-					_ = exec.Command("ip", "addr", "replace", cfg.LANCIDR, "dev", cfg.LANIFace).Run()
-				}
+				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
 			}
+		} else if safeIFaceRe.MatchString(cfg.LANIFace) {
+			_ = RestoreDHCPviaNM(cfg.LANIFace, false)
 		}
 	}
 	if err := ApplyTrafficShaping(cfg, b.Devices, demo); err != nil {

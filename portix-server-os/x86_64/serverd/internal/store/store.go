@@ -34,8 +34,88 @@ type Config struct {
 	ICMPRateLimit     bool     `json:"icmp_rate_limit"`
 	BogonFilter       bool     `json:"bogon_filter"`
 	WifiInetFailover  bool     `json:"wifi_inet_failover"`
+	AppBlocks         []string `json:"app_blocks"`
+	SafeSearch        bool     `json:"safe_search"`
+	AutoFailover      bool     `json:"auto_failover"`
 	AdminMAC          string   `json:"admin_mac"`
 	UpdatedAt         int64    `json:"updated_at"`
+}
+
+// GuestConfig controls the isolated open Guest Wi-Fi AP & Captive Portal (:8088).
+type GuestConfig struct {
+	Enabled        bool   `json:"enabled"`
+	Iface          string `json:"iface"`
+	SSID           string `json:"ssid"`
+	SubnetCIDR     string `json:"subnet_cidr"`
+	GatewayIP      string `json:"gateway_ip"`
+	ApprovalMode   string `json:"approval_mode"` // instant | manual
+	DefaultDLMbps  int    `json:"default_dl_mbps"`
+	DefaultULMbps  int    `json:"default_ul_mbps"`
+	DefaultQuotaMB int64  `json:"default_quota_mb"`
+	DefaultMins    int    `json:"default_mins"`
+	IsolateClients bool   `json:"isolate_clients"`
+}
+
+// GuestSession tracks one guest Wi-Fi captive-portal request or active lease.
+type GuestSession struct {
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	Reason     string `json:"reason"`
+	MAC        string `json:"mac"`
+	IP         string `json:"ip"`
+	Status     string `json:"status"` // pending | active | denied | expired | kicked
+	DLMbps     int    `json:"dl_mbps"`
+	ULMbps     int    `json:"ul_mbps"`
+	QuotaMB    int64  `json:"quota_mb"`
+	UsedBytes  int64  `json:"used_bytes"`
+	CreatedAt  int64  `json:"created_at"`
+	ExpiresAt  int64  `json:"expires_at"`
+	EndedAt    int64  `json:"ended_at"`
+	EndReason  string `json:"end_reason"`
+}
+
+// AlertsConfig stores Discord/Telegram webhook settings (secrets masked on GET!).
+type AlertsConfig struct {
+	Enabled        bool   `json:"enabled"`
+	DiscordWebhook string `json:"discord_webhook,omitempty"`
+	HasDiscord     bool   `json:"has_discord"`
+	TelegramToken  string `json:"telegram_token,omitempty"`
+	HasTelegram    bool   `json:"has_telegram"`
+	TelegramChatID string `json:"telegram_chat_id"`
+	OnISP          bool   `json:"on_isp"`
+	OnNewDevice    bool   `json:"on_new_device"`
+	OnQuota        bool   `json:"on_quota"`
+	OnGuest        bool   `json:"on_guest"`
+	OnBattery      bool   `json:"on_battery"`
+	OnTunnel       bool   `json:"on_tunnel"`
+}
+
+func DefaultGuestConfig() GuestConfig {
+	return GuestConfig{
+		Enabled:        false,
+		Iface:          "wlan0",
+		SSID:           "Portix-Guest",
+		SubnetCIDR:     "192.168.77.1/24",
+		GatewayIP:      "192.168.77.1",
+		ApprovalMode:   "instant",
+		DefaultDLMbps:  5,
+		DefaultULMbps:  2,
+		DefaultQuotaMB: 1024,
+		DefaultMins:    120,
+		IsolateClients: true,
+	}
+}
+
+func DefaultAlertsConfig() AlertsConfig {
+	return AlertsConfig{
+		Enabled:     false,
+		OnISP:       true,
+		OnNewDevice: true,
+		OnQuota:     true,
+		OnGuest:     true,
+		OnBattery:   true,
+		OnTunnel:    true,
+	}
 }
 
 // Device stores per-MAC policy, DHCP reservation, bandwidth cap, quota & firewall state.
@@ -137,12 +217,14 @@ type Revision struct {
 
 // ConfigBundle is serialized into revisions and downloadable backups.
 type ConfigBundle struct {
-	Config       Config        `json:"config"`
-	Devices      []Device      `json:"devices"`
-	ACLRules     []ACLRule     `json:"acl_rules"`
-	VLANs        []VLAN        `json:"vlans"`
-	PortForwards []PortForward `json:"port_forwards"`
-	DNSRules     []DNSRule     `json:"dns_rules"`
+	Config       Config         `json:"config"`
+	Devices      []Device       `json:"devices"`
+	ACLRules     []ACLRule      `json:"acl_rules"`
+	VLANs        []VLAN         `json:"vlans"`
+	PortForwards []PortForward  `json:"port_forwards"`
+	DNSRules     []DNSRule      `json:"dns_rules"`
+	GuestConfig  GuestConfig    `json:"guest_config"`
+	GuestAllowed []GuestSession `json:"guest_allowed,omitempty"`
 }
 
 // Store wraps the pure-Go SQLite WAL database.
@@ -244,6 +326,14 @@ func (s *Store) migrate() error {
 		`CREATE TABLE IF NOT EXISTS pending_config (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);`,
 		`CREATE TABLE IF NOT EXISTS auth_users (
 			username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, created_at INTEGER NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS guest_sessions (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, reason TEXT NOT NULL,
+			mac TEXT NOT NULL, ip TEXT NOT NULL, status TEXT NOT NULL,
+			dl_mbps INTEGER NOT NULL DEFAULT 5, ul_mbps INTEGER NOT NULL DEFAULT 2,
+			quota_mb INTEGER NOT NULL DEFAULT 1024, used_bytes INTEGER NOT NULL DEFAULT 0,
+			created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
+			ended_at INTEGER NOT NULL DEFAULT 0, end_reason TEXT NOT NULL DEFAULT ''
 		);`,
 	}
 	for _, st := range stmts {
@@ -656,7 +746,16 @@ func (s *Store) ExportBundle() (ConfigBundle, error) {
 	vlans, _ := s.ListVLANs()
 	pfs, _ := s.ListPortForwards()
 	dns, _ := s.ListDNSRules()
-	return ConfigBundle{Config: cfg, Devices: devs, ACLRules: acls, VLANs: vlans, PortForwards: pfs, DNSRules: dns}, nil
+	gc, _ := s.GetGuestConfig()
+	gs, _ := s.ListGuestSessions(100)
+	var allowed []GuestSession
+	now := time.Now().Unix()
+	for _, g := range gs {
+		if g.Status == "active" && (g.ExpiresAt == 0 || g.ExpiresAt > now) && (g.QuotaMB == 0 || g.UsedBytes < g.QuotaMB*1024*1024) {
+			allowed = append(allowed, g)
+		}
+	}
+	return ConfigBundle{Config: cfg, Devices: devs, ACLRules: acls, VLANs: vlans, PortForwards: pfs, DNSRules: dns, GuestConfig: gc, GuestAllowed: allowed}, nil
 }
 
 func (s *Store) SaveRevision(summary string) (int64, error) {
@@ -745,4 +844,129 @@ func (s *Store) GetAdminHash(username string) (string, error) {
 	var hash string
 	err := s.db.QueryRow(`SELECT password_hash FROM auth_users WHERE username=?`, username).Scan(&hash)
 	return hash, err
+}
+
+func (s *Store) GetGuestConfig() (GuestConfig, error) {
+	raw, err := s.getMeta("guest_config")
+	if err != nil {
+		return DefaultGuestConfig(), nil
+	}
+	gc := DefaultGuestConfig()
+	if err := json.Unmarshal([]byte(raw), &gc); err != nil {
+		return DefaultGuestConfig(), nil
+	}
+	return gc, nil
+}
+
+func (s *Store) SaveGuestConfig(gc GuestConfig) error {
+	if gc.SSID == "" {
+		gc.SSID = "Portix-Guest"
+	}
+	if gc.SubnetCIDR == "" {
+		gc.SubnetCIDR = "192.168.77.1/24"
+	}
+	if gc.GatewayIP == "" {
+		gc.GatewayIP = "192.168.77.1"
+	}
+	if gc.ApprovalMode != "manual" {
+		gc.ApprovalMode = "instant"
+	}
+	if gc.DefaultDLMbps <= 0 {
+		gc.DefaultDLMbps = 5
+	}
+	if gc.DefaultULMbps <= 0 {
+		gc.DefaultULMbps = 2
+	}
+	if gc.DefaultMins <= 0 {
+		gc.DefaultMins = 120
+	}
+	b, _ := json.Marshal(gc)
+	return s.setMeta("guest_config", string(b))
+}
+
+func (s *Store) CreateGuestSession(g GuestSession) (int64, error) {
+	if g.CreatedAt == 0 {
+		g.CreatedAt = time.Now().Unix()
+	}
+	res, err := s.db.Exec(`INSERT INTO guest_sessions(name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.Name, g.Reason, normMAC(g.MAC), g.IP, g.Status, g.DLMbps, g.ULMbps, g.QuotaMB, g.UsedBytes, g.CreatedAt, g.ExpiresAt, g.EndedAt, g.EndReason)
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+func (s *Store) ListGuestSessions(limit int) ([]GuestSession, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := s.db.Query(`SELECT id,name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason
+		FROM guest_sessions ORDER BY id DESC LIMIT ?`, limit)
+	if err != nil {
+		return []GuestSession{}, err
+	}
+	defer rows.Close()
+	out := make([]GuestSession, 0)
+	for rows.Next() {
+		var g GuestSession
+		if err := rows.Scan(&g.ID, &g.Name, &g.Reason, &g.MAC, &g.IP, &g.Status, &g.DLMbps, &g.ULMbps, &g.QuotaMB, &g.UsedBytes, &g.CreatedAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason); err != nil {
+			return out, err
+		}
+		out = append(out, g)
+	}
+	return out, nil
+}
+
+func (s *Store) GetGuestByID(id int64) (GuestSession, error) {
+	var g GuestSession
+	err := s.db.QueryRow(`SELECT id,name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason
+		FROM guest_sessions WHERE id=?`, id).
+		Scan(&g.ID, &g.Name, &g.Reason, &g.MAC, &g.IP, &g.Status, &g.DLMbps, &g.ULMbps, &g.QuotaMB, &g.UsedBytes, &g.CreatedAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason)
+	return g, err
+}
+
+func (s *Store) UpdateGuestStatus(id int64, status string, expiresAt int64, endReason string) error {
+	ended := int64(0)
+	if status == "denied" || status == "expired" || status == "kicked" {
+		ended = time.Now().Unix()
+	}
+	_, err := s.db.Exec(`UPDATE guest_sessions SET status=?, expires_at=?, ended_at=?, end_reason=? WHERE id=?`, status, expiresAt, ended, endReason, id)
+	return err
+}
+
+func (s *Store) ExpireGuests(now int64) int64 {
+	res, err := s.db.Exec(`UPDATE guest_sessions SET status='expired', ended_at=?, end_reason='time_limit' WHERE status='active' AND expires_at > 0 AND expires_at <= ?`, now, now)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return n
+}
+
+func (s *Store) GetAlertsConfig() (AlertsConfig, error) {
+	raw, err := s.getMeta("alerts_config")
+	if err != nil {
+		return DefaultAlertsConfig(), nil
+	}
+	ac := DefaultAlertsConfig()
+	if err := json.Unmarshal([]byte(raw), &ac); err != nil {
+		return DefaultAlertsConfig(), nil
+	}
+	return ac, nil
+}
+
+func (s *Store) SaveAlertsConfig(ac AlertsConfig) error {
+	// Keep existing secrets if caller submitted masked empty strings
+	prev, _ := s.GetAlertsConfig()
+	if strings.TrimSpace(ac.DiscordWebhook) == "" && ac.HasDiscord {
+		ac.DiscordWebhook = prev.DiscordWebhook
+	}
+	if strings.TrimSpace(ac.TelegramToken) == "" && ac.HasTelegram {
+		ac.TelegramToken = prev.TelegramToken
+	}
+	ac.HasDiscord = ac.DiscordWebhook != ""
+	ac.HasTelegram = ac.TelegramToken != ""
+	b, _ := json.Marshal(ac)
+	return s.setMeta("alerts_config", string(b))
 }

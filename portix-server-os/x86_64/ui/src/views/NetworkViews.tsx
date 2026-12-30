@@ -147,7 +147,15 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
   const [rules, setRules] = useState<DNSRule[]>([]);
   const [domain, setDomain] = useState('');
   const [note, setNote] = useState('');
-  const load = async () => setRules((await api.get<DNSRule[]>('/api/dns')) || []);
+  const [adStatus, setAdStatus] = useState<{ entry_count: number; paused: boolean; pause_seconds: number } | null>(null);
+  const [updating, setUpdating] = useState(false);
+  const [msg, setMsg] = useState('');
+
+  const load = async () => {
+    setRules((await api.get<DNSRule[]>('/api/dns')) || []);
+    const ab = await api.get<{ status: { entry_count: number; paused: boolean; pause_seconds: number } }>('/api/adblock');
+    setAdStatus(ab.status);
+  };
   useEffect(() => { void load(); }, []);
 
   const add = async () => {
@@ -158,20 +166,98 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
     await load();
   };
 
+  const toggleApp = (cat: string) => {
+    const cur = config.app_blocks || [];
+    const next = cur.includes(cat) ? cur.filter((x) => x !== cat) : [...cur, cat];
+    onConfigToggle({ app_blocks: next });
+  };
+
   return (
     <div className="space-y-3">
       <div className="card-flat flex flex-wrap items-center justify-between gap-2 p-4">
         <div>
-          <h2 className="text-sm font-semibold text-ink">DNS Filtering & Ad-Block</h2>
-          <p className="text-xs text-muted">Served via dnsmasq on Gateway modes; blocks trackers & custom domains network-wide.</p>
+          <h2 className="text-sm font-semibold text-ink">DNS Filtering, Ad-Block & App Blocker</h2>
+          <p className="text-xs text-muted">
+            {adStatus ? `${adStatus.entry_count.toLocaleString()} domains in blocklist` : 'Served via dnsmasq on Gateway modes'}
+            {adStatus?.paused ? ` · PAUSED (${Math.ceil(adStatus.pause_seconds / 60)}m left)` : ''}
+          </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onConfigToggle({ dns_adblock: !config.dns_adblock })}
-          className={`rounded-[4px] border px-3 py-1.5 font-mono text-xs ${config.dns_adblock ? 'border-ok/40 bg-ok/10 text-ok' : 'border-line text-muted'}`}
-        >
-          Ad-Block List: {config.dns_adblock ? 'ENABLED' : 'OFF'}
-        </button>
+        <div className="flex flex-wrap gap-1.5">
+          <button
+            type="button"
+            onClick={async () => {
+              await api.post('/api/adblock/pause', { minutes: adStatus?.paused ? 0 : 10 });
+              await load();
+            }}
+            className="btn-ghost h-8 px-2.5 text-xs"
+          >
+            {adStatus?.paused ? 'Resume Ad-Block' : 'Pause 10m'}
+          </button>
+          <button
+            type="button"
+            disabled={updating}
+            onClick={async () => {
+              setUpdating(true);
+              setMsg('');
+              try {
+                const r = await api.post<{ entry_count: number }>('/api/adblock/update', {});
+                setMsg(`Updated blocklist (${r.entry_count.toLocaleString()} domains).`);
+                await load();
+              } catch (e) {
+                setMsg(String(e));
+              } finally {
+                setUpdating(false);
+              }
+            }}
+            className="btn-ghost h-8 px-2.5 text-xs"
+          >
+            {updating ? 'Updating...' : 'Update List'}
+          </button>
+          <button
+            type="button"
+            onClick={() => onConfigToggle({ dns_adblock: !config.dns_adblock })}
+            className={`rounded-[4px] border px-3 py-1 font-mono text-xs ${config.dns_adblock ? 'border-ok/40 bg-ok/10 text-ok' : 'border-line text-muted'}`}
+          >
+            Ad-Block: {config.dns_adblock ? 'ON' : 'OFF'}
+          </button>
+        </div>
+      </div>
+
+      {/* One-Tap App / Category Blocking & SafeSearch */}
+      <div className="card-flat space-y-2.5 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-dim">One-Tap App Blocking & SafeSearch</h3>
+          <button
+            type="button"
+            onClick={() => onConfigToggle({ safe_search: !config.safe_search })}
+            className={`rounded-[4px] border px-2.5 py-1 font-mono text-[11px] ${config.safe_search ? 'border-ok/40 bg-ok/10 text-ok' : 'border-line text-muted'}`}
+          >
+            SafeSearch: {config.safe_search ? 'ON' : 'OFF'}
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {[
+            ['youtube', 'YouTube'],
+            ['social', 'Social (IG / TikTok / X)'],
+            ['gaming', 'Gaming Stores'],
+            ['adult', 'Adult Filter'],
+          ].map(([key, label]) => {
+            const on = (config.app_blocks || []).includes(key);
+            return (
+              <button
+                key={key}
+                type="button"
+                onClick={() => toggleApp(key)}
+                className={`rounded-[4px] border px-3 py-1.5 text-xs font-medium ${
+                  on ? 'border-bad/50 bg-bad/15 text-bad' : 'border-line bg-canvas text-muted hover:text-ink'
+                }`}
+              >
+                {on ? 'Blocked · ' : ''}{label}
+              </button>
+            );
+          })}
+        </div>
+        {msg && <div className="font-mono text-[11px] text-ok">{msg}</div>}
       </div>
 
       <div className="card-flat p-4 space-y-3">

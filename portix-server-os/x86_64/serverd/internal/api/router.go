@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -25,6 +26,8 @@ type Server struct {
 	inst      *netos.InstallerRunner
 	auth      *Auth
 	guard     *netos.RevertGuard
+	applier   *netos.PolicyApplier
+	watchdog  *netos.WANWatchdog
 	demo      bool
 	staticDir string
 	upgrader  websocket.Upgrader
@@ -36,6 +39,8 @@ func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner,
 		mon:       mon,
 		inst:      inst,
 		auth:      auth,
+		applier:   netos.NewPolicyApplier(),
+		watchdog:  netos.NewWANWatchdog(demo),
 		demo:      demo,
 		staticDir: staticDir,
 		upgrader: websocket.Upgrader{
@@ -45,12 +50,29 @@ func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner,
 	s.guard = netos.NewRevertGuard(func(revID int64) {
 		_ = s.st.RestoreRevision(revID)
 		if b, err := s.st.ExportBundle(); err == nil {
-			_ = netos.ApplyFullBundle(b, s.demo)
+			_, _ = s.applier.ApplyDiff(b, s.demo, true)
 		}
 		_ = s.st.ClearPending()
 		_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Auto-revert triggered after 60s — restored Revision #%d", revID))
 	})
 	return s
+}
+
+func (s *Server) SetEngines(ap *netos.PolicyApplier, wd *netos.WANWatchdog) {
+	if ap != nil {
+		s.applier = ap
+	}
+	if wd != nil {
+		s.watchdog = wd
+	}
+}
+
+func (s *Server) reapplyPolicyAsync() {
+	go func() {
+		if b, err := s.st.ExportBundle(); err == nil {
+			_, _ = s.applier.ApplyDiff(b, s.demo, false)
+		}
+	}()
 }
 
 func (s *Server) Handler() http.Handler {
@@ -89,6 +111,16 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		}
 	}
+	// First-run wrapper (allows local Setup Wizard Wi-Fi config strictly before admin password exists or on Live ISO)
+	wrapFirstRun := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := s.auth.IsAuthenticated(r); ok || s.auth.IsFirstRunLoopback(r) {
+				h(w, r)
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		}
+	}
 
 	// Overview & Telemetry
 	mux.HandleFunc("GET /api/overview", wrap(s.handleOverview))
@@ -109,13 +141,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/revisions/{id}/rollback", wrap(s.handleRollback))
 	mux.HandleFunc("GET /api/backup/export", wrap(s.handleExportBackup))
 
-	// Devices, Bandwidth Shaping & Quotas
+	// Devices, Bandwidth Shaping, Quotas, Wake-on-LAN & Live Conntrack Flows
 	mux.HandleFunc("GET /api/devices", wrap(s.handleListDevices))
 	mux.HandleFunc("PUT /api/devices/{mac}", wrap(s.handleUpsertDevice))
 	mux.HandleFunc("POST /api/devices/{mac}/pause", wrap(s.handlePauseDevice))
+	mux.HandleFunc("POST /api/devices/{mac}/wol", wrap(s.handleWoL))
+	mux.HandleFunc("GET /api/devices/{mac}/flows", wrap(s.handleClientFlows))
+	mux.HandleFunc("POST /api/flows/kill", wrap(s.handleKillFlow))
 	mux.HandleFunc("DELETE /api/devices/{mac}", wrap(s.handleDeleteDevice))
 
-	// Firewall ACLs, VLANs, NAT & DNS Filtering
+	// Guest Open Wi-Fi AP & Captive Portal Controls
+	mux.HandleFunc("GET /api/guest", wrap(s.handleGetGuest))
+	mux.HandleFunc("PUT /api/guest/config", wrap(s.handleSaveGuestConfig))
+	mux.HandleFunc("POST /api/guest/{id}/{action}", wrap(s.handleGuestAction))
+
+	// Firewall ACLs, VLANs, NAT, DNS Filtering & Adblock Manager
 	mux.HandleFunc("GET /api/acl", wrap(s.handleListACL))
 	mux.HandleFunc("POST /api/acl", wrap(s.handleSaveACL))
 	mux.HandleFunc("PUT /api/acl/{id}", wrap(s.handleSaveACL))
@@ -132,10 +172,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/dns", wrap(s.handleListDNS))
 	mux.HandleFunc("POST /api/dns", wrap(s.handleSaveDNS))
 	mux.HandleFunc("DELETE /api/dns/{domain}", wrap(s.handleDeleteDNS))
+	mux.HandleFunc("GET /api/adblock", wrap(s.handleGetAdblock))
+	mux.HandleFunc("POST /api/adblock/update", wrap(s.handleUpdateAdblock))
+	mux.HandleFunc("POST /api/adblock/pause", wrap(s.handlePauseAdblock))
 
-	// Multi-Wi-Fi Failover (NetworkManager; loopback allowed on Live ISO for installer Wi-Fi setup)
-	mux.HandleFunc("GET /api/wifi", wrapLiveISO(s.handleWifiStatus))
-	mux.HandleFunc("POST /api/wifi/connect", wrapLiveISO(s.handleWifiConnect))
+	// WAN Watchdog, Alerts & Public-IP-less Remote Access
+	mux.HandleFunc("GET /api/watchdog", wrap(s.handleWatchdog))
+	mux.HandleFunc("GET /api/alerts", wrap(s.handleGetAlerts))
+	mux.HandleFunc("PUT /api/alerts", wrap(s.handleSaveAlerts))
+	mux.HandleFunc("POST /api/alerts/test", wrap(s.handleTestAlerts))
+	mux.HandleFunc("GET /api/remote", wrap(s.handleRemoteAccess))
+
+	// Multi-Wi-Fi Failover (NetworkManager; loopback allowed on first run before admin password exists or on Live ISO)
+	mux.HandleFunc("GET /api/wifi", wrapFirstRun(s.handleWifiStatus))
+	mux.HandleFunc("POST /api/wifi/connect", wrapFirstRun(s.handleWifiConnect))
 	mux.HandleFunc("POST /api/wifi/priority", wrap(s.handleWifiPriority))
 	mux.HandleFunc("DELETE /api/wifi/{name}", wrap(s.handleWifiForget))
 
@@ -230,11 +280,42 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 			"protocol":          t.Protocol,
 		})
 	}
+	hasAdmin, _ := s.st.HasAdminUser()
+	accessURLs := make([]map[string]any, 0, 3)
+	if host.PrimaryIP != "" && host.PrimaryIP != "—" {
+		accessURLs = append(accessURLs, map[string]any{
+			"label":   "LAN IP",
+			"url":     fmt.Sprintf("http://%s:8443", host.PrimaryIP),
+			"primary": true,
+		})
+	}
+	if host.Hostname != "" {
+		accessURLs = append(accessURLs, map[string]any{
+			"label":   "mDNS",
+			"url":     fmt.Sprintf("http://%s.local:8443", host.Hostname),
+			"primary": len(accessURLs) == 0,
+		})
+	}
+	for _, t := range tunOv.Tunnels {
+		if t.ID == "panel" && t.Domain != "" {
+			dom := strings.TrimPrefix(strings.TrimPrefix(t.Domain, "https://"), "http://")
+			accessURLs = append(accessURLs, map[string]any{
+				"label":   "Remote Tunnel",
+				"url":     "https://" + dom,
+				"primary": false,
+			})
+		}
+	}
+	wd := s.watchdog.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"hostname":       host.Hostname,
 		"base_os":        host.BaseOS,
 		"kernel":         host.Kernel,
 		"version":        host.Version,
+		"codename":       netos.ReleaseCodename,
+		"needs_setup":    !hasAdmin && !s.demo,
+		"access_urls":    accessURLs,
+		"watchdog":       wd,
 		"mode":           cfg.Mode,
 		"uptime":         host.Uptime,
 		"cpu_cores":      host.CPUCores,
@@ -957,4 +1038,180 @@ func (s *Server) handleInstallerStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleWoL(w http.ResponseWriter, r *http.Request) {
+	mac := r.PathValue("mac")
+	if err := netos.SendWakeOnLAN(mac, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.st.AddAudit("CONFIG", "Sent Wake-on-LAN magic packet to "+mac)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleClientFlows(w http.ResponseWriter, r *http.Request) {
+	mac := r.PathValue("mac")
+	d, err := s.st.GetDevice(mac)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "device not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ip": d.IP, "flows": netos.ListClientFlows(d.IP, s.demo)})
+}
+
+func (s *Server) handleKillFlow(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Src string `json:"src"`
+		Dst string `json:"dst"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = netos.KillFlow(req.Src, req.Dst, s.demo)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGetGuest(w http.ResponseWriter, r *http.Request) {
+	gc, _ := s.st.GetGuestConfig()
+	sessions, _ := s.st.ListGuestSessions(100)
+	if sessions == nil {
+		sessions = []store.GuestSession{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":     gc,
+		"capability": netos.DetectAPCapability(s.demo),
+		"sessions":   sessions,
+	})
+}
+
+func (s *Server) handleSaveGuestConfig(w http.ResponseWriter, r *http.Request) {
+	var gc store.GuestConfig
+	if err := decodeJSON(r, &gc); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.st.SaveGuestConfig(gc); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := netos.ApplyGuestAP(gc, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.reapplyPolicyAsync()
+	_ = s.st.AddAudit("GUEST", fmt.Sprintf("Updated Guest AP (%s, enabled=%v, mode=%s)", gc.SSID, gc.Enabled, gc.ApprovalMode))
+	writeJSON(w, http.StatusOK, gc)
+}
+
+func (s *Server) handleGuestAction(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid guest id"})
+		return
+	}
+	action := r.PathValue("action")
+	g, err := s.st.GetGuestByID(id)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		return
+	}
+	gc, _ := s.st.GetGuestConfig()
+	switch action {
+	case "approve":
+		exp := time.Now().Add(time.Duration(gc.DefaultMins) * time.Minute).Unix()
+		_ = s.st.UpdateGuestStatus(id, "active", exp, "")
+		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Approved guest %s (%s)", g.Name, g.IP))
+	case "deny":
+		_ = s.st.UpdateGuestStatus(id, "denied", 0, "denied_by_admin")
+	case "kick":
+		_ = s.st.UpdateGuestStatus(id, "kicked", 0, "kicked_by_admin")
+		if !s.demo {
+			netos.FlushConntrack(g.IP)
+		}
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
+		return
+	}
+	s.reapplyPolicyAsync()
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleGetAdblock(w http.ResponseWriter, r *http.Request) {
+	cfg, _ := s.st.GetConfig()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      netos.GetAdblockStatus(cfg.DNSAdblock, s.demo),
+		"app_blocks":  cfg.AppBlocks,
+		"safe_search": cfg.SafeSearch,
+	})
+}
+
+func (s *Server) handleUpdateAdblock(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		URL string `json:"url"`
+	}
+	_ = decodeJSON(r, &req)
+	n, err := netos.UpdateAdblockList(req.URL, s.demo)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.reapplyPolicyAsync()
+	_ = s.st.AddAudit("DNS", fmt.Sprintf("Updated adblock hosts list (%d domains)", n))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "entry_count": n})
+}
+
+func (s *Server) handlePauseAdblock(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Minutes int `json:"minutes"`
+	}
+	_ = decodeJSON(r, &req)
+	until := netos.PauseAdblock(req.Minutes)
+	s.reapplyPolicyAsync()
+	writeJSON(w, http.StatusOK, map[string]any{"paused_until": until})
+}
+
+func (s *Server) handleWatchdog(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, s.watchdog.Status())
+}
+
+func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
+	ac, _ := s.st.GetAlertsConfig()
+	writeJSON(w, http.StatusOK, netos.MaskAlerts(ac))
+}
+
+func (s *Server) handleSaveAlerts(w http.ResponseWriter, r *http.Request) {
+	var ac store.AlertsConfig
+	if err := decodeJSON(r, &ac); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.st.SaveAlertsConfig(ac); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	saved, _ := s.st.GetAlertsConfig()
+	writeJSON(w, http.StatusOK, netos.MaskAlerts(saved))
+}
+
+func (s *Server) handleTestAlerts(w http.ResponseWriter, r *http.Request) {
+	ac, _ := s.st.GetAlertsConfig()
+	ac.Enabled = true
+	if err := netos.SendAlertWebhook(ac, "test", "Test Alert", "PortixOS Server Kestrel webhooks are working!", s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRemoteAccess(w http.ResponseWriter, r *http.Request) {
+	cfg, _ := s.st.GetConfig()
+	lanNet := "192.168.1.0/24"
+	if cfg.LANCIDR != "" {
+		if _, ipn, err := net.ParseCIDR(cfg.LANCIDR); err == nil {
+			lanNet = ipn.String()
+		}
+	}
+	writeJSON(w, http.StatusOK, netos.GetRemoteAccessStatus(lanNet, s.demo))
 }

@@ -137,6 +137,7 @@ install -m 0755 "$SCRIPT_DIR/portix-early.sh" "$RF/usr/local/bin/portix-early"
 install -m 0755 "$SCRIPT_DIR/portix-kiosk.sh" "$RF/usr/local/bin/portix-kiosk"
 install -m 0755 "$SCRIPT_DIR/portix-lid.sh" "$RF/usr/local/bin/portix-lid"
 install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-install"
+install -m 0755 "$SCRIPT_DIR/portix-boot-step.sh" "$RF/usr/local/bin/portix-boot-step"
 
 mkdir -p "$RF/etc/acpi/events" "$RF/etc/modprobe.d" "$RF/etc/portix" "$RF/var/lib/portix-server" \
          "$RF/var/log/portix" "$RF/var/www" "$RF/etc/nginx/sites-enabled" "$RF/etc/docker" \
@@ -341,16 +342,32 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
+# Seed starter offline DNS adblock hosts file (one-click update in UI pulls full StevenBlack list)
+cat > "$RF/etc/portix/dns-blocklist.hosts" <<'EOF'
+# PortixOS Server 1.0 "Kestrel" starter ad/tracker blocklist
+0.0.0.0 doubleclick.net
+0.0.0.0 pagead2.googlesyndication.com
+0.0.0.0 adservice.google.com
+0.0.0.0 ads.yahoo.com
+0.0.0.0 ads.linkedin.com
+0.0.0.0 analytics.tiktok.com
+0.0.0.0 graph.facebook.com
+0.0.0.0 pixel.facebook.com
+0.0.0.0 telemetry.microsoft.com
+0.0.0.0 vortex.data.microsoft.com
+EOF
+
 cat > "$RF/etc/systemd/system/portixosd.service" <<EOF
 [Unit]
-Description=PortixOS Server Unified Daemon (Hosting + Firewall + Bandwidth Controller)
+Description=PortixOS Server Unified Daemon (Hosting + Firewall + Guest AP)
 After=network.target portix-early.service NetworkManager.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=-/usr/bin/plymouth display-message --text="Starting PortixOS Server firewall & tunnels..."
-ExecStart=/usr/local/bin/portixosd --listen :8443 --db /var/lib/portix-server/portix.db --kiosk-token-file /run/portixos-kiosk.token
+ExecStartPre=-/usr/local/bin/portix-boot-step firewall
+ExecStart=/usr/local/bin/portixosd --listen :8443 --guest-listen :8088 --db /var/lib/portix-server/portix.db --kiosk-token-file /run/portixos-kiosk.token
+ExecStop=-/usr/local/bin/portix-boot-step --shutdown Stopping firewall, tunnels and portal...
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -360,6 +377,17 @@ Environment=PORTIX_VERSION=${VERSION}
 [Install]
 WantedBy=multi-user.target
 EOF
+
+# Real systemd milestone drop-ins for Concept G boot progress (zero fake timer!)
+for u_pair in "NetworkManager.service:network" "nginx.service:stack" "docker.service:stack" "mariadb.service:stack"; do
+    unit="${u_pair%%:*}"
+    step="${u_pair##*:}"
+    mkdir -p "$RF/etc/systemd/system/${unit}.d"
+    cat > "$RF/etc/systemd/system/${unit}.d/99-portix-bootstep.conf" <<EOF
+[Service]
+ExecStartPost=-/usr/local/bin/portix-boot-step ${step}
+EOF
+done
 
 chroot "$RF" systemctl enable \
     portix-early.service portixosd.service greetd.service \
@@ -395,10 +423,23 @@ cat > "$RF/etc/motd" <<'EOF'
  Built by Muhammed Hashir M (https://hashir.one) | http://portix.local:8443
 
 EOF
+cat > "$RF/etc/os-release" <<EOF
+PRETTY_NAME="PortixOS Server 1.0 (Kestrel)"
+NAME="PortixOS Server"
+VERSION_ID="1.0"
+VERSION="1.0 (Kestrel)"
+VERSION_CODENAME=kestrel
+ID=portixos
+ID_LIKE=debian
+HOME_URL="https://hashir.one"
+SUPPORT_URL="https://github.com/hashir-one/portix-os"
+BUG_REPORT_URL="https://github.com/hashir-one/portix-os/issues"
+EOF
 cat > "$RF/etc/portixos-release" <<EOF
 NAME="PortixOS Server"
 VARIANT="server-x86_64"
 BASE="Debian 12 (bookworm)"
+CODENAME="Kestrel"
 VERSION="${VERSION}"
 AUTHOR="Muhammed Hashir M (Hashir)"
 WEBSITE="https://hashir.one"

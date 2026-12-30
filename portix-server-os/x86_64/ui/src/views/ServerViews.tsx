@@ -3,10 +3,11 @@ import { RefreshCw, Power, RotateCcw, Cloud, KeyRound, ArrowRight, Terminal } fr
 import { api } from '../api';
 import { Modal } from '../components/Modal';
 import { PortixLogo } from '../components/PortixLogo';
-import type { ContainerItem, DBItem, DiskInfo, HealthSummary, HostMetrics, ServiceStatus, SiteItem, TunnelInfo, TunnelOverview } from '../types';
+import type { ContainerItem, DBItem, DiskInfo, HealthSummary, HostMetrics, RemoteAccessStatus, ServiceStatus, SiteItem, TunnelInfo, TunnelOverview } from '../types';
 
 export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; health?: HealthSummary; onRefresh: () => void }) {
   const [ov, setOv] = useState<TunnelOverview | null>(null);
+  const [remote, setRemote] = useState<RemoteAccessStatus | null>(null);
   const [tokenModal, setTokenModal] = useState<TunnelInfo | null>(null);
   const [tokenVal, setTokenVal] = useState('');
   const [domainVal, setDomainVal] = useState('');
@@ -14,7 +15,10 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
   const [logs, setLogs] = useState<string[]>([]);
   const [msg, setMsg] = useState('');
 
-  const load = async () => setOv(await api.get<TunnelOverview>('/api/tunnels'));
+  const load = async () => {
+    setOv(await api.get<TunnelOverview>('/api/tunnels'));
+    try { setRemote(await api.get<RemoteAccessStatus>('/api/remote')); } catch { /* ignore */ }
+  };
   useEffect(() => { void load(); }, []);
 
   const openLogs = async (unit: string) => {
@@ -62,7 +66,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-ink">PortixOS Server</h2>
-                <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-cobalt">v{host.version}</span>
+                <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-cobalt">v{host.version} · Kestrel</span>
                 {health && (
                   <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${health.healthy === health.total ? 'border-ok/40 bg-ok/10 text-ok' : 'border-warn/40 bg-warn/10 text-warn'}`}>
                     {health.label}
@@ -154,6 +158,41 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
           );
         })}
       </div>
+
+      {/* No-Public-IP Private LAN Access Card (WARP + Tailscale Mesh WireGuard) */}
+      {remote && (
+        <div className="card-flat space-y-3 p-4">
+          <div>
+            <h3 className="text-sm font-semibold text-ink">Private Remote Access (No Public IP / CGNAT)</h3>
+            <p className="mt-0.5 text-xs text-muted">{remote.cgnat_note}</p>
+          </div>
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="rounded-[5px] border border-line bg-canvas p-3 text-xs">
+              <div className="font-semibold text-ink">1. Cloudflare WARP Private CIDR</div>
+              <p className="mt-1 text-muted">Reuses your existing tunnel (zero extra RAM). Add this private route in Cloudflare Zero Trust → Tunnels → Private Network:</p>
+              <div className="mt-2 rounded border border-line bg-card px-2.5 py-1.5 font-mono text-[11px] text-cobalt">{remote.warp_cidr}</div>
+            </div>
+            <div className="rounded-[5px] border border-line bg-canvas p-3 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-semibold text-ink">2. Tailscale Mesh (WireGuard over CGNAT)</span>
+                <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${remote.tailscale_running ? 'border-ok/40 text-ok' : 'border-line text-dim'}`}>
+                  {remote.tailscale_running ? 'RUNNING' : remote.tailscale_found ? 'INSTALLED' : 'NOT INSTALLED'}
+                </span>
+              </div>
+              <p className="mt-1 text-muted">
+                {remote.tailscale_running
+                  ? `Connected: ${remote.tailscale_ip} (${remote.tailscale_dns_name})`
+                  : 'Run once via SSH: tailscale up --advertise-routes=' + remote.warp_cidr + ' --advertise-exit-node'}
+              </p>
+              {remote.tailscale_auth_url && !remote.tailscale_running && (
+                <a href={remote.tailscale_auth_url} target="_blank" rel="noreferrer" className="mt-2 inline-block text-cobalt hover:underline">
+                  Open Tailscale Login →
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       <Modal open={tokenModal !== null} title={`Configure ${tokenModal?.name || 'Tunnel'}`} onClose={() => setTokenModal(null)}>
         <div className="space-y-3 text-xs">

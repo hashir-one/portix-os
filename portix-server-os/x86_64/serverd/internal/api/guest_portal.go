@@ -1,0 +1,220 @@
+package api
+
+import (
+	"encoding/json"
+	"fmt"
+	"html"
+	"net"
+	"net/http"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/netos"
+	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
+)
+
+// GuestPortalHandler serves the completely ISOLATED captive portal on :8088.
+// It exposes ZERO admin, config, firewall, tunnel, or server control APIs!
+func (s *Server) GuestPortalHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	renderPage := func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		gc, _ := s.st.GetGuestConfig()
+		if gc.SSID == "" {
+			gc = store.DefaultGuestConfig()
+		}
+		quotaGB := float64(gc.DefaultQuotaMB) / 1024.0
+		modeText := "Instant access after registering."
+		if gc.ApprovalMode == "manual" {
+			modeText = "Host approval required before internet unlocks."
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		fmt.Fprintf(w, guestPortalHTML,
+			html.EscapeString(gc.SSID),
+			gc.DefaultDLMbps, gc.DefaultULMbps, quotaGB, gc.DefaultMins,
+			html.EscapeString(modeText),
+		)
+	}
+
+	mux.HandleFunc("GET /", renderPage)
+	mux.HandleFunc("GET /hotspot-detect.html", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusFound)
+	})
+	mux.HandleFunc("GET /generate_204", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusFound)
+	})
+	mux.HandleFunc("GET /connecttest.txt", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusFound)
+	})
+	mux.HandleFunc("GET /ncsi.txt", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusFound)
+	})
+	mux.HandleFunc("GET /canonical.html", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/", http.StatusFound)
+	})
+
+	mux.HandleFunc("POST /api/guest/request", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Name   string `json:"name"`
+			Reason string `json:"reason"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+			return
+		}
+		name := strings.TrimSpace(req.Name)
+		reason := strings.TrimSpace(req.Reason)
+		if len(name) < 2 || len(reason) < 3 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please enter both your name and reason to connect."})
+			return
+		}
+		if len(name) > 64 {
+			name = name[:64]
+		}
+		if len(reason) > 160 {
+			reason = reason[:160]
+		}
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+		mac := lookupMACByIP(ip, s.demo)
+		gc, _ := s.st.GetGuestConfig()
+		status := "active"
+		exp := time.Now().Add(time.Duration(gc.DefaultMins) * time.Minute).Unix()
+		if gc.ApprovalMode == "manual" {
+			status = "pending"
+			exp = 0
+		}
+		id, err := s.st.CreateGuestSession(store.GuestSession{
+			Name:      name,
+			Reason:    reason,
+			MAC:       mac,
+			IP:        ip,
+			Status:    status,
+			DLMbps:    gc.DefaultDLMbps,
+			ULMbps:    gc.DefaultULMbps,
+			QuotaMB:   gc.DefaultQuotaMB,
+			ExpiresAt: exp,
+		})
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Guest %s (%s) requested Wi-Fi — %s [%s]", name, ip, reason, status))
+		if ac, err := s.st.GetAlertsConfig(); err == nil {
+			go func() {
+				_ = netos.SendAlertWebhook(ac, "guest", "Guest Wi-Fi "+status, fmt.Sprintf("%s (%s): %s", name, ip, reason), s.demo)
+			}()
+		}
+		if status == "active" {
+			s.reapplyPolicyAsync()
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "expires_at": exp})
+	})
+
+	mux.HandleFunc("GET /api/guest/status", func(w http.ResponseWriter, r *http.Request) {
+		id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		g, err := s.st.GetGuestByID(id)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"status": g.Status, "expires_at": g.ExpiresAt, "end_reason": g.EndReason})
+	})
+
+	return mux
+}
+
+func lookupMACByIP(ip string, demo bool) string {
+	if demo {
+		return "de:ad:be:ef:77:01"
+	}
+	out, err := exec.Command("ip", "neigh", "show", ip).Output()
+	if err == nil {
+		f := strings.Fields(string(out))
+		for i := 0; i < len(f)-1; i++ {
+			if f[i] == "lladdr" {
+				return strings.ToLower(f[i+1])
+			}
+		}
+	}
+	return "00:00:00:00:00:00"
+}
+
+const guestPortalHTML = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PortixOS Guest Wi-Fi</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0C0D0F;color:#F4F5F7;font-family:Inter,system-ui,-apple-system,sans-serif;padding:20px}
+  .card{width:100%%;max-width:400px;background:#16191E;border:1px solid #23272F;border-radius:10px;padding:24px}
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+  h1{margin:0;font-size:18px;font-weight:600}
+  .sub{font-size:12px;color:#9CA3AF;margin-top:2px;font-family:ui-monospace,monospace}
+  .caps{background:#0C0D0F;border:1px solid #23272F;border-radius:6px;padding:10px 12px;font-size:12px;color:#9CA3AF;margin-bottom:16px;font-family:ui-monospace,monospace}
+  label{display:block;font-size:12px;color:#9CA3AF;margin-bottom:6px}
+  input,textarea{width:100%%;background:#0C0D0F;border:1px solid #23272F;border-radius:6px;padding:10px 12px;color:#F4F5F7;font-size:14px;outline:none;margin-bottom:14px}
+  input:focus,textarea:focus{border-color:#3B82F6}
+  button{width:100%%;background:#3B82F6;color:#fff;border:0;border-radius:6px;padding:11px;font-size:14px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.5}
+  .msg{margin-top:14px;padding:12px;border-radius:6px;font-size:13px;display:none}
+  .ok{display:block;background:rgba(16,185,129,.12);border:1px solid rgba(16,185,129,.4);color:#34D399}
+  .wait{display:block;background:rgba(245,158,11,.12);border:1px solid rgba(245,158,11,.4);color:#FBBF24}
+  .err{display:block;background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.4);color:#F87171}
+  .foot{text-align:center;font-size:11px;color:#6B7280;margin-top:16px;font-family:ui-monospace,monospace}
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="brand">
+    <svg width="36" height="36" viewBox="-64 -68 128 136" fill="none">
+      <polygon points="0,-58 50,-29 50,29 0,58 -50,29 -50,-29" stroke="#F4F5F7" stroke-width="10" stroke-linejoin="round"/>
+      <polyline points="-20,-20 0,0 -20,20" stroke="#F4F5F7" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
+      <line x1="8" y1="20" x2="26" y2="20" stroke="#3B82F6" stroke-width="10" stroke-linecap="round"/>
+    </svg>
+    <div><h1>%s</h1><div class="sub">PortixOS Guest Access</div></div>
+  </div>
+  <div class="caps">Limit: %dM &#8595; / %dM &#8593; &middot; %.1f GB &middot; %d min<br>%s</div>
+  <form id="f">
+    <label for="name">Your Name</label>
+    <input id="name" name="name" placeholder="e.g. Rahul" required minlength="2" maxlength="64" />
+    <label for="reason">Reason to connect</label>
+    <textarea id="reason" name="reason" rows="2" placeholder="e.g. Visiting / studying" required minlength="3" maxlength="160"></textarea>
+    <button id="btn" type="submit">Request Internet Access</button>
+  </form>
+  <div id="msg" class="msg"></div>
+  <div class="foot">Isolated Guest Network &middot; Kestrel 1.0</div>
+</div>
+<script>
+const f=document.getElementById('f'),btn=document.getElementById('btn'),msg=document.getElementById('msg');
+let poll=null;
+function show(cls,txt){msg.className='msg '+cls;msg.textContent=txt;}
+async function check(id){
+  const r=await fetch('/api/guest/status?id='+id);const d=await r.json();
+  if(d.status==='active'){clearInterval(poll);show('ok','Connected! You can browse the internet now.');btn.disabled=true;}
+  else if(d.status==='denied'||d.status==='kicked'){clearInterval(poll);show('err','Access was '+d.status+'.');btn.disabled=false;}
+}
+f.onsubmit=async(e)=>{
+  e.preventDefault();btn.disabled=true;
+  try{
+    const r=await fetch('/api/guest/request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:f.name.value,reason:f.reason.value})});
+    const d=await r.json();
+    if(!r.ok){show('err',d.error||'Failed');btn.disabled=false;return;}
+    if(d.status==='active'){show('ok','Connected! Welcome, '+f.name.value+'. You now have internet access.');}
+    else{show('wait','Waiting for host approval... keep this page open.');poll=setInterval(()=>check(d.id),2500);}
+  }catch(err){show('err','Connection error.');btn.disabled=false;}
+};
+</script>
+</body>
+</html>`

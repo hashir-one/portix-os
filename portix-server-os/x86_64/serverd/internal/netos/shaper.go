@@ -59,23 +59,67 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 	gUL := max(2, cfg.GlobalULMbps)
 	lan := cfg.LANIFace
 
+	isSingle := cfg.Mode == "single-nic-gw"
+	lanNet := lanSubnetCIDR(cfg)
+
+	defaultClass := "11"
+	if isSingle {
+		// Unthrottled bypass class 1:2 prevents uploads/server traffic from consuming GlobalDLMbps!
+		defaultClass = "2"
+	}
+
 	cmds := []TCCommand{
 		// Reset cleanly
 		{"qdisc", "del", "dev", lan, "root"},
 		{"qdisc", "del", "dev", lan, "ingress"},
 		{"qdisc", "del", "dev", "ifb0", "root"},
 		// Download shaping on LAN egress (traffic going to clients)
-		{"qdisc", "add", "dev", lan, "root", "handle", "1:", "htb", "default", "11"},
+		{"qdisc", "add", "dev", lan, "root", "handle", "1:", "htb", "default", defaultClass},
 		{"class", "add", "dev", lan, "parent", "1:", "classid", "1:1", "htb", "rate", fmt.Sprintf("%dmbit", gDL), "ceil", fmt.Sprintf("%dmbit", gDL)},
 		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:10", "htb", "rate", fmt.Sprintf("%dmbit", max(2, gDL/4)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "0"},
 		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:11", "htb", "rate", fmt.Sprintf("%dmbit", max(1, gDL/10)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "2"},
-		// Upload shaping on IFB0 redirected from LAN ingress (accurate even behind NAT!)
-		{"qdisc", "add", "dev", lan, "handle", "ffff:", "ingress"},
-		{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", "ifb0"},
-		{"qdisc", "add", "dev", "ifb0", "root", "handle", "2:", "htb", "default", "11"},
-		{"class", "add", "dev", "ifb0", "parent", "2:", "classid", "2:1", "htb", "rate", fmt.Sprintf("%dmbit", gUL), "ceil", fmt.Sprintf("%dmbit", gUL)},
-		{"class", "add", "dev", "ifb0", "parent", "2:1", "classid", "2:11", "htb", "rate", fmt.Sprintf("%dmbit", max(1, gUL/10)), "ceil", fmt.Sprintf("%dmbit", gUL), "prio", "2"},
 	}
+	if isSingle {
+		cmds = append(cmds,
+			TCCommand{"class", "add", "dev", lan, "parent", "1:", "classid", "1:2", "htb", "rate", "1000mbit", "ceil", "1000mbit", "prio", "0"},
+		)
+		if lanNet != "" {
+			cmds = append(cmds,
+				TCCommand{"filter", "add", "dev", lan, "protocol", "ip", "parent", "1:", "prio", "10", "u32", "match", "ip", "dst", lanNet, "flowid", "1:11"},
+			)
+		}
+	}
+
+	// Upload shaping on IFB0 redirected from LAN ingress
+	cmds = append(cmds,
+		TCCommand{"qdisc", "add", "dev", lan, "handle", "ffff:", "ingress"},
+	)
+	if isSingle && lanNet != "" {
+		// CRITICAL: In single-nic-gw, skip downloads returning from modem (external src) + skip modem & server IP!
+		if gwIP := net.ParseIP(cfg.UpstreamGW).To4(); gwIP != nil {
+			cmds = append(cmds,
+				TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "1", "u32", "match", "ip", "src", gwIP.String() + "/32", "action", "ok"},
+			)
+		}
+		if srvIP := net.ParseIP(cfg.LANIP).To4(); srvIP != nil {
+			cmds = append(cmds,
+				TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "2", "u32", "match", "ip", "src", srvIP.String() + "/32", "action", "ok"},
+			)
+		}
+		cmds = append(cmds,
+			TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "5", "u32", "match", "ip", "src", lanNet, "action", "mirred", "egress", "redirect", "dev", "ifb0"},
+		)
+	} else {
+		cmds = append(cmds,
+			TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", "ifb0"},
+		)
+	}
+
+	cmds = append(cmds,
+		TCCommand{"qdisc", "add", "dev", "ifb0", "root", "handle", "2:", "htb", "default", "11"},
+		TCCommand{"class", "add", "dev", "ifb0", "parent", "2:", "classid", "2:1", "htb", "rate", fmt.Sprintf("%dmbit", gUL), "ceil", fmt.Sprintf("%dmbit", gUL)},
+		TCCommand{"class", "add", "dev", "ifb0", "parent", "2:1", "classid", "2:11", "htb", "rate", fmt.Sprintf("%dmbit", max(1, gUL/10)), "ceil", fmt.Sprintf("%dmbit", gUL), "prio", "2"},
+	)
 
 	if cfg.SQMEnabled {
 		cmds = append(cmds,

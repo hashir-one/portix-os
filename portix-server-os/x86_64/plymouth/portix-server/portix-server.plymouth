@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=PortixOS Server
-Description=Mobile-OS-parity hexagon boot & shutdown animation for PortixOS Server by Hashir (hashir.one)
+Description=Minimal Concept G/F Kestrel boot & shutdown splash with real systemd progress for PortixOS Server by Hashir (hashir.one)
 ModuleName=script
 
 [script]

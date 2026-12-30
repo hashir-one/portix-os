@@ -136,7 +136,10 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	}
 	sb.WriteString("  }\n")
 
-	// NAT & Port Forwards (only active in Dual-NIC GW mode so Docker NAT is never disturbed!)
+	// NAT & Port Forwards:
+	// - dual-nic-gw: full WAN masquerade + DNAT port forwards
+	// - single-nic-gw: hairpin masquerade ONLY for forwarded LAN->WAN replies (fixes download shaping & acct!)
+	// Never disturbs Docker's ip/ip6 chains!
 	if cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace) {
 		sb.WriteString("\n  chain prerouting {\n")
 		sb.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
@@ -163,10 +166,69 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 		sb.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
 		fmt.Fprintf(&sb, "    oifname \"%s\" masquerade comment \"portix_dual_nat\"\n", cfg.WANIFace)
 		sb.WriteString("  }\n")
+	} else if cfg.Mode == "single-nic-gw" && safeIFaceRe.MatchString(cfg.LANIFace) {
+		lanNet := lanSubnetCIDR(cfg)
+		if lanNet != "" {
+			sb.WriteString("\n  chain postrouting {\n")
+			sb.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
+			fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_hairpin_nat\"\n",
+				cfg.LANIFace, cfg.LANIFace, lanNet, lanNet)
+			sb.WriteString("  }\n")
+		}
+	}
+
+	// Guest Open Wi-Fi AP Captive Portal isolation (blocks home LAN & :8443 admin; allows only :53, :67, :8088 until approved!)
+	if b.GuestConfig.Enabled && safeIFaceRe.MatchString(b.GuestConfig.Iface) {
+		gIf := b.GuestConfig.Iface
+		sb.WriteString("\n  set guest_allowed {\n")
+		sb.WriteString("    type ether_addr . ipv4_addr\n")
+		sb.WriteString("    flags timeout\n")
+		var validEls []string
+		seenEl := map[string]bool{}
+		for _, g := range b.GuestAllowed {
+			hw, merr := net.ParseMAC(strings.TrimSpace(g.MAC))
+			ip4 := net.ParseIP(strings.TrimSpace(g.IP)).To4()
+			if merr != nil || len(hw) != 6 || ip4 == nil {
+				continue
+			}
+			el := fmt.Sprintf("%s . %s", strings.ToLower(hw.String()), ip4.String())
+			if !seenEl[el] {
+				seenEl[el] = true
+				validEls = append(validEls, el)
+			}
+		}
+		if len(validEls) > 0 {
+			fmt.Fprintf(&sb, "    elements = { %s }\n", strings.Join(validEls, ", "))
+		}
+		sb.WriteString("  }\n")
+		sb.WriteString("  chain guest_input {\n")
+		sb.WriteString("    type filter hook input priority filter - 8; policy accept;\n")
+		fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport { 53, 8088 } accept\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" drop comment \"guest_block_admin\"\n", gIf)
+		sb.WriteString("  }\n")
+		sb.WriteString("  chain guest_forward {\n")
+		sb.WriteString("    type filter hook forward priority filter - 8; policy accept;\n")
+		fmt.Fprintf(&sb, "    iifname \"%s\" ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } drop comment \"guest_isolate_lan\"\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" ether saddr . ip saddr @guest_allowed accept\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" drop comment \"guest_portal_gate\"\n", gIf)
+		sb.WriteString("  }\n")
 	}
 
 	sb.WriteString("}\n")
 	return sb.String()
+}
+
+func lanSubnetCIDR(cfg store.Config) string {
+	if cfg.LANCIDR != "" {
+		if _, ipn, err := net.ParseCIDR(cfg.LANCIDR); err == nil {
+			return ipn.String()
+		}
+	}
+	if ip := net.ParseIP(cfg.LANIP).To4(); ip != nil {
+		return fmt.Sprintf("%d.%d.%d.0/24", ip[0], ip[1], ip[2])
+	}
+	return ""
 }
 
 func renderACLRuleLine(r store.ACLRule, cfg store.Config) string {

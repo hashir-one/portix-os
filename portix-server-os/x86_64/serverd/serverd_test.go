@@ -2,9 +2,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -158,7 +162,7 @@ func TestPublicStatusAndAuthGate(t *testing.T) {
 	}
 	defer st.Close()
 	auth := api.NewAuth(st, "nonexistent", false)
-	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6"), netos.NewInstallerRunner(false), auth, false, "")
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(false), auth, false, "")
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -223,7 +227,7 @@ func TestEmptyNonDemoOverviewHasNoNullSlices(t *testing.T) {
 	}
 	defer st.Close()
 	auth := api.NewAuth(st, "", false)
-	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6"), netos.NewInstallerRunner(false), auth, false, "")
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(false), auth, false, "")
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
@@ -268,5 +272,251 @@ func TestHealthAndTunnelOverview(t *testing.T) {
 	tuns := netos.GetTunnelOverview(true)
 	if len(tuns.Tunnels) != 2 || !tuns.Tunnels[0].Ready {
 		t.Fatalf("unexpected demo tunnels: %+v", tuns)
+	}
+}
+
+func TestSingleNicHairpinNatAndGuestIsolation(t *testing.T) {
+	b := store.ConfigBundle{
+		Config: store.Config{
+			Mode: "single-nic-gw", WANIFace: "ens33", LANIFace: "ens33",
+			LANIP: "192.168.1.2", LANCIDR: "192.168.1.2/24", UpstreamGW: "192.168.1.1",
+		},
+		GuestConfig: store.GuestConfig{
+			Enabled: true, Iface: "wlan0", SubnetCIDR: "192.168.77.1/24", GatewayIP: "192.168.77.1",
+		},
+		GuestAllowed: []store.GuestSession{
+			{MAC: "de:ad:be:ef:77:01", IP: "192.168.77.120", Status: "active"},
+			{MAC: "00:00:00:00:00:00", IP: "", Status: "active"}, // malformed IP must be skipped safely!
+		},
+	}
+	out := netos.RenderNftRuleset(b, time.Now())
+	for _, must := range []string{
+		"portix_hairpin_nat",
+		"192.168.1.0/24",
+		"guest_allowed",
+		"de:ad:be:ef:77:01 . 192.168.77.120",
+		"guest_input",
+		"guest_forward",
+		"tcp dport { 53, 8088 } accept",
+		"drop",
+	} {
+		if !strings.Contains(out, must) {
+			t.Fatalf("missing %q in single-nic + guest nft ruleset:\n%s", must, out)
+		}
+	}
+	if strings.Contains(out, "00:00:00:00:00:00") {
+		t.Fatalf("guest session with empty IP leaked into nft set:\n%s", out)
+	}
+}
+
+func TestSingleNicShaperSplit(t *testing.T) {
+	cfg := store.Config{
+		Mode: "single-nic-gw", LANIFace: "ens33", LANIP: "192.168.1.2",
+		LANCIDR: "192.168.1.2/24", UpstreamGW: "192.168.1.1",
+		GlobalDLMbps: 100, GlobalULMbps: 40, SQMEnabled: true,
+	}
+	devs := []store.Device{{MAC: "aa:bb:cc:dd:ee:01", Name: "Phone", IP: "192.168.1.120", DLMbps: 20, ULMbps: 5}}
+	cmds := netos.PlanTrafficShaping(cfg, devs, time.Now())
+	joined := make([]string, 0, len(cmds))
+	for _, c := range cmds {
+		joined = append(joined, strings.Join(c, " "))
+	}
+	all := strings.Join(joined, "\n")
+	for _, must := range []string{
+		"classid 1:2 htb rate 1000mbit",
+		"default 2",
+		"192.168.1.0/24",
+		"192.168.1.1/32",
+		"192.168.1.2/32",
+		"ifb0",
+	} {
+		if !strings.Contains(all, must) {
+			t.Fatalf("missing %q in single-nic tc plan:\n%s", must, all)
+		}
+	}
+}
+
+func TestLeaseSyncAndCounterReset(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	_ = st.UpsertDevice(store.Device{
+		MAC: "aa:11:22:33:44:55", Name: "Hashir Phone", IP: "192.168.1.110",
+		StaticIP: true, DLMbps: 25, ULMbps: 10, DailyQuotaMB: 100, QuotaAction: "throttle_1m",
+	})
+	leaseFile := filepath.Join(t.TempDir(), "dnsmasq.leases")
+	raw := "1700000000 aa:11:22:33:44:55 192.168.1.111 iphone-hashir *\n1700000000 bb:cc:dd:ee:ff:01 192.168.1.150 living-tv *\n"
+	if err := os.WriteFile(leaseFile, []byte(raw), 0644); err != nil {
+		t.Fatal(err)
+	}
+	changed, added := netos.SyncDnsmasqLeases(st, leaseFile, false)
+	if !changed || len(added) != 1 || added[0].MAC != "bb:cc:dd:ee:ff:01" {
+		t.Fatalf("unexpected lease sync result: changed=%v added=%+v", changed, added)
+	}
+	phone, _ := st.GetDevice("aa:11:22:33:44:55")
+	if phone.Name != "Hashir Phone" || phone.DLMbps != 25 || phone.IP != "192.168.1.111" {
+		t.Fatalf("lease sync overwrote custom metadata or missed IP update: %+v", phone)
+	}
+	// Reset-safe counter accounting
+	nftJSON := []byte(`{"nftables":[{"rule":{"comment":"rx_aa1122334455","expr":[{"counter":{"bytes":60000000}}]}},{"rule":{"comment":"tx_aa1122334455","expr":[{"counter":{"bytes":10000000}}]}}]}`)
+	snap1 := netos.ParseNftAcctJSON(nftJSON)
+	ct := netos.NewCounterTracker()
+	now := time.Now()
+	ct.ApplyDeltas(st, snap1, now)
+	// Counter drops to 50MB after nft reload -> must ADD 50MB, not ignore or go negative!
+	snap2 := map[string][2]int64{"aa:11:22:33:44:55": {50 * 1024 * 1024, 0}}
+	crossed := ct.ApplyDeltas(st, snap2, now)
+	if len(crossed) != 1 {
+		t.Fatalf("expected quota crossing alert after reset-safe delta, got %+v", crossed)
+	}
+	phone, _ = st.GetDevice("aa:11:22:33:44:55")
+	if phone.QuotaState != "throttled" || phone.DailyUsedMB < 100 {
+		t.Fatalf("expected throttled >=100MB, got %+v", phone)
+	}
+}
+
+func TestPolicyApplierSkipsUnchanged(t *testing.T) {
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	netos.SeedDemoStore(st)
+	b, _ := st.ExportBundle()
+	pa := netos.NewPolicyApplier()
+	first, err := pa.ApplyDiff(b, true, false)
+	if err != nil || len(first) < 3 {
+		t.Fatalf("expected initial apply of nft/tc/dnsmasq, got %v err=%v", first, err)
+	}
+	second, err := pa.ApplyDiff(b, true, false)
+	if err != nil || len(second) != 0 {
+		t.Fatalf("expected unchanged bundle to skip all subsystems, got %v err=%v", second, err)
+	}
+	b.DNSRules = append(b.DNSRules, store.DNSRule{Domain: "track.example.com", Action: "block", Enabled: true})
+	third, err := pa.ApplyDiff(b, true, false)
+	if err != nil || len(third) != 1 || third[0] != "dnsmasq-sighup" {
+		t.Fatalf("expected DNS-only change to trigger only dnsmasq-sighup, got %v err=%v", third, err)
+	}
+}
+
+func TestDHCPDiscoverAndOffer(t *testing.T) {
+	mac := net.HardwareAddr{0xaa, 0xbb, 0xcc, 0x11, 0x22, 0x33}
+	disc := netos.EncodeDHCPDiscover(mac, 0x12345678)
+	if len(disc) < 245 || disc[0] != 1 || disc[240] != 53 || disc[242] != 1 {
+		t.Fatalf("invalid DHCPDISCOVER frame: len=%d", len(disc))
+	}
+	offer := make([]byte, 300)
+	offer[0] = 2 // BOOTREPLY
+	binary.BigEndian.PutUint32(offer[4:8], 0x12345678)
+	copy(offer[236:240], []byte{99, 130, 83, 99})
+	copy(offer[240:], []byte{53, 1, 2, 54, 4, 192, 168, 1, 1, 255})
+	srvIP, ok := netos.ParseDHCPOffer(offer, 0x12345678)
+	if !ok || srvIP != "192.168.1.1" {
+		t.Fatalf("expected DHCPOFFER 192.168.1.1, got ok=%v ip=%q", ok, srvIP)
+	}
+	if _, ok := netos.ParseDHCPOffer(offer, 0x99999999); ok {
+		t.Fatal("mismatched XID must be rejected")
+	}
+}
+
+func TestFirstRunWifiGate(t *testing.T) {
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	auth := api.NewAuth(st, "nonexistent", false)
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(false), auth, false, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+	// Admin does NOT exist yet, httptest hits 127.0.0.1 loopback -> allowed for first-run wizard!
+	r, err := http.Get(ts.URL + "/api/wifi")
+	if err != nil || r.StatusCode != 200 {
+		t.Fatalf("expected loopback first-run GET /api/wifi 200, got %v %v", err, r)
+	}
+	_ = r.Body.Close()
+	// Once admin password is set, /api/wifi MUST require auth (401)!
+	if err := auth.SetupAdmin("admin", "secret123"); err != nil {
+		t.Fatal(err)
+	}
+	r2, err := http.Get(ts.URL + "/api/wifi")
+	if err != nil || r2.StatusCode != 401 {
+		t.Fatalf("expected GET /api/wifi 401 after admin setup, got %v %v", err, r2)
+	}
+	_ = r2.Body.Close()
+}
+
+func TestIWListAPAndWoLAndAppBlocksAndConntrack(t *testing.T) {
+	iwRaw := "Supported interface modes:\n * managed\n * AP\n * monitor\nvalid interface combinations:\n * #{ managed } <= 1, #{ AP } <= 1\n"
+	apOK, concOK := netos.ParseIWListAP(iwRaw)
+	if !apOK || !concOK {
+		t.Fatalf("expected AP+concurrent true, got ap=%v conc=%v", apOK, concOK)
+	}
+	apOnly, concNo := netos.ParseIWListAP("Supported interface modes:\n * managed\n * AP\n")
+	if !apOnly || concNo {
+		t.Fatalf("expected AP-only, got ap=%v conc=%v", apOnly, concNo)
+	}
+	pkt, err := netos.BuildWoLMagicPacket("aa:bb:cc:dd:ee:ff")
+	if err != nil || len(pkt) != 102 || pkt[0] != 0xff || pkt[5] != 0xff || pkt[6] != 0xaa || pkt[101] != 0xff {
+		t.Fatalf("invalid WoL magic packet: len=%d err=%v", len(pkt), err)
+	}
+	if _, err := netos.BuildWoLMagicPacket("not-a-mac"); err == nil {
+		t.Fatal("expected error for invalid WoL MAC")
+	}
+	doms := netos.ExpandAppBlockDomains([]string{"youtube", "gaming", "youtube"})
+	if len(doms) < 8 || doms[0] != "epicgames.com" {
+		t.Fatalf("unexpected expanded app block domains: %v", doms)
+	}
+	ctRaw := "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.1.120 dst=142.250.193.78 sport=51234 dport=443 packets=12 bytes=4096 src=142.250.193.78 dst=192.168.1.120 sport=443 dport=51234 packets=8 bytes=8192 [ASSURED]\n"
+	flows := netos.ParseConntrackLines(ctRaw, "192.168.1.120")
+	if len(flows) != 1 || flows[0].Proto != "tcp" || flows[0].DPort != 443 || flows[0].Bytes != 12288 {
+		t.Fatalf("unexpected parsed conntrack flows: %+v", flows)
+	}
+}
+
+func TestGuestPortalIsolation(t *testing.T) {
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	srv := api.NewServer(st, netos.NewMonitor(true, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(true), api.NewAuth(st, "", true), true, "")
+	ts := httptest.NewServer(srv.GuestPortalHandler())
+	defer ts.Close()
+
+	// Admin API routes MUST NOT exist on :8088 GuestPortalHandler
+	for _, p := range []string{"/api/overview", "/api/devices", "/api/netctl/mode", "/api/tunnels"} {
+		r, err := http.Get(ts.URL + p)
+		if err != nil || r.StatusCode != 404 {
+			t.Fatalf("admin route %s leaked onto guest portal: err=%v resp=%v", p, err, r)
+		}
+		_ = r.Body.Close()
+	}
+	// Guest portal HTML & captive probe redirect work cleanly
+	resp, err := http.Get(ts.URL + "/")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET guest portal / failed: %v %v", err, resp)
+	}
+	_ = resp.Body.Close()
+	reqBody := []byte(`{"name":"Test Guest","reason":"Quick browsing"}`)
+	pr, err := http.Post(ts.URL+"/api/guest/request", "application/json", bytes.NewReader(reqBody))
+	if err != nil || pr.StatusCode != 200 {
+		t.Fatalf("POST /api/guest/request failed: %v %v", err, pr)
+	}
+	var out map[string]any
+	_ = json.NewDecoder(pr.Body).Decode(&out)
+	_ = pr.Body.Close()
+	if out["status"] != "active" {
+		t.Fatalf("expected default instant approval mode to yield active, got %+v", out)
+	}
+	if _, ok := out["id"].(float64); !ok {
+		t.Fatalf("expected guest session id, got %+v", out)
+	}
+	// Switching to manual approval MUST put new guest requests into pending queue
+	gc := store.DefaultGuestConfig()
+	gc.ApprovalMode = "manual"
+	_ = st.SaveGuestConfig(gc)
+	pr2, err := http.Post(ts.URL+"/api/guest/request", "application/json", bytes.NewReader([]byte(`{"name":"Manual Guest","reason":"Meeting"}`)))
+	if err != nil || pr2.StatusCode != 200 {
+		t.Fatalf("POST manual /api/guest/request failed: %v %v", err, pr2)
+	}
+	var out2 map[string]any
+	_ = json.NewDecoder(pr2.Body).Decode(&out2)
+	_ = pr2.Body.Close()
+	if out2["status"] != "pending" {
+		t.Fatalf("expected manual approval mode to yield pending, got %+v", out2)
 	}
 }

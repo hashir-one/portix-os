@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without server-x86_64-v prefix)"
         required: true
-        default: "1.0.0-alpha.6"
+        default: "1.0.0-alpha.6-beta"
       publish_release:
         description: "Publish pre-release server-x86_64-v<version>"
         type: boolean
@@ -137,18 +137,19 @@ jobs:
           REL_DIR="repo/portix-server-os/x86_64/out/release"
           gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
           cat > /tmp/srv-notes.md <<'NOTES'
-          # PortixOS Server (x86_64) — v${{ inputs.version }}
+          # PortixOS Server 1.0 "Kestrel" (x86_64) — v${{ inputs.version }}
 
           All-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
+          Major series codename: **`1.0 "Kestrel"`** *(birds theme: Kestrel → Harrier → Peregrine → Osprey → Albatross)*.
 
           - **Base OS:** Debian 12 (`bookworm`, `systemd`, `glibc`, `apt`, zero Snap bloat) targeting `x86-64-v1` (Legacy BIOS/MBR + UEFI).
-          - **Simpler 2-Tier UI & Password Gate:** Boots straight into a clean, password-free **Server Status** screen (`GET /api/status/public`: health ratio, Cloudflare Tunnels, CPU/RAM/ZRAM/Storage, core services, IP/Wi-Fi/power/lid — zero secrets, MACs, clients, or rules). Clicking **Unlock Network & Admin** (bcrypt + `HttpOnly` cookie, 15-min idle auto-relock + manual `Lock`, built-in **OSK**) unlocks the streamlined **8-item console** (`SERVER`: Status, Tunnels & Apps, Wi-Fi, System · `NETWORK`: Clients, Network Mode, Firewall, Speed & QoS) with smooth compositor-only GPU animations (`transform`/`opacity` + `prefers-reduced-motion`).
-          - **Fixed NIC & Gateway Mode Switcher:** Auto-detects real physical NICs (`ens33`, `enp*`, `wlan0`, filtering `lo`/`docker*`/`veth*`/`ifb*`), replaces stale default `eth0` on boot, infers live subnet & DHCP pool (`192.168.50.1/24` for unconfigured Dual-NIC LAN ports), enforces `WAN != LAN`, validates `dnsmasq --test` (`bind-dynamic`, `systemctl stop dnsmasq`), creates `ifb0` if missing, performs full **live kernel rollback** on failure, and adds a **top-bar mode switch confirmation alert modal** with live DHCP conflict check & single 60s auto-revert banner.
-          - **Boot Splash, Logo & Desktop (`:8443`):** Exact **mobile-OS-parity PortixOS hexagon `>_` logo** across UI & favicon, plus full **Plymouth boot, ready, shutdown & reboot animation** (`#05070D` radial blue glow, counter-rotating orbital rings, `PORTIX` vector wordmark, gradient bar & 6 status chips, fading cleanly into `#0C0D0F` `Xorg` + `openbox` + `Chromium --kiosk`).
-          - **Portix Info & Tunnels:** Live **Cloudflare Tunnel** (`Panel` & `Apps`) status, `WAN → CF Tunnel → Server` topology strip, token setup (`0600` env file), logs, `N/M HEALTHY` ratio, real root disk (`Statfs`), CPU clock, ZRAM, and hardware identity.
-          - **Bulletproof Debian-Style Installer:** Fixed `alpha.4` reinstall `exit status 1` (trailing blank line under `set -eu`) and raw-JSON control-byte leak (`\b`/`\t` from `mkfs.ext4` collapsed & sanitized in both shell and Go); idle I/O + capped `unsquashfs` workers (`nice 19`, `ionice -c 3`) keeps mouse smooth with live MB copied, MB/s speed, phase pills, elapsed timer, and copyable auto-scrolling log.
-          - **Network & Firewall Controller:** Mode selector (`Host Only`, `Single-NIC GW`, `Dual-NIC GW`), per-device DL/UL/burst shaping (`tc` HTB + `fq_codel` + `ifb0`), persistent Daily/Monthly data quotas (SQLite WAL), atomic `nftables` ACLs with Diff/Commit/60s auto-revert/Rollback, `802.1Q` VLANs, NAT/Port Forward, DNS ad/domain filtering, and native `NetworkManager` multi-Wi-Fi priority failover.
-          - **Hosting Stack:** Docker (`overlay2`), Nginx, PHP-FPM (+ Laravel extensions & Composer), MariaDB, Fail2ban, Avahi (`portix.local`), Chrony NTP, ZRAM, and laptop lid-close protection.
+          - **New Concept G + F Plymouth Boot & Shutdown (`97 KiB`, 28× smaller):** Matte `#0C0D0F` precision **6-side kinetic hexagon + 6-stage checklist** driven by real `systemd` milestones (`portix-boot-step` drop-ins — zero fake timers), blinking `_` terminal cursor, and minimal negative-space solid white hexagon draining pill bar on shutdown/reboot.
+          - **6 Real-World `Single-NIC Gateway` Fixes:** Hairpin NAT (`portix_hairpin_nat`), clean upload/download `tc` HTB + `ifb0` split (no upload cannibalizing download cap), automatic `dnsmasq.leases` client sync, reset-safe `nftables` counter accounting, SHA-256 `PolicyApplier` (`SIGHUP` DNS reloads without dropped connections), pure-Go RFC 2131 UDP `DHCPDISCOVER` conflict probe, and `NetworkManager` static IP persistence across reboots.
+          - **First-Run Setup Wizard + Web Access Link & QR:** Auto-opens once on first boot (`127.0.0.1` loopback Wi-Fi gate before admin password exists) to configure Wi-Fi (OSK + backup hotspot), admin password, and display/copy/scan the **offline SVG QR Web Access Link** (`http://portix.local:8443`, LAN IP, or Cloudflare Tunnel).
+          - **Isolated Guest Captive Portal AP (`:8088`):** Broadcasts `Portix-Guest` with `hostapd` (`ap_isolate=1`), OS captive-portal probe redirects, Name + Reason registration form, **host approval queue** (`Approve` / `Deny` / `Kick`), per-guest speed/GB/minute caps, and an isolated HTTP server with **zero admin routes** (includes `iw list` hardware capability detection).
+          - **Network Super-Features & Public-IP-Less Remote Access:** **WAN Watchdog** (modem vs `1.1.1.1`/`8.8.8.8` ping + backup dongle detection), **Adblock** (list count, `Pause 10m`, HTTPS updater, **One-Tap App Blocking** for YouTube/Social/Gaming/Adult + SafeSearch), **Wake-on-LAN**, **Live Conntrack Flows** (`Kill Flow`), **Discord/Telegram Webhooks** (masked secrets + UPS battery alert), and **No-Public-IP Private Remote Access** status (Cloudflare WARP CIDR + Tailscale Mesh WireGuard over CGNAT).
+          - **Simpler 2-Tier UI & Password Gate:** Password-free **Server Status** (`GET /api/status/public`), bcrypt cookie unlock (`Lock` + 15-min idle auto-relock + OSK), 8-item rail (`4 SERVER` + `4 NETWORK`), top-bar mode switch alert modal, and smooth GPU-composited animations.
+          - **Bulletproof Installer & Hosting Stack:** Debian-style installer with live phase pills & copyable sanitized log, Docker (`overlay2`), Nginx, PHP-FPM (+ Composer), MariaDB, Fail2ban, Avahi, Chrony NTP, ZRAM, and laptop lid-close protection.
 
           ## Downloads
           - **`portix-os-server-x86_64-${{ inputs.version }}.iso`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
@@ -157,12 +158,13 @@ jobs:
 
           ## Defaults
           - Console: `http://portix.local:8443` (local laptop kiosk auto-logs in via loopback token)
+          - Guest Captive Portal: `http://192.168.77.1:8088` (isolated, zero admin APIs)
           - SSH: `root / portixos` (**change during install or in Settings!**)
           NOTES
           gh release create "$TAG" "$REL_DIR"/* \
             --repo "${{ github.repository }}" \
             --target main \
-            --title "PortixOS Server (x86_64) v${{ inputs.version }} — All-in-One Debian 12 + Firewall" \
+            --title "PortixOS Server 1.0 \"Kestrel\" (v${{ inputs.version }})" \
             --notes-file /tmp/srv-notes.md \
             --prerelease \
             --latest=false

@@ -69,11 +69,20 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 		}
 	}
 
-	// Custom DNS filtering / ad-blocking
-	if cfg.DNSAdblock {
+	// Custom DNS filtering / ad-blocking (respects temporary Pause Adblock 10m timer!)
+	if cfg.DNSAdblock && !IsAdblockPaused() {
 		if _, err := os.Stat("/etc/portix/dns-blocklist.hosts"); err == nil {
 			sb.WriteString("addn-hosts=/etc/portix/dns-blocklist.hosts\n")
 		}
+	}
+	// One-tap App / Category Blocking & SafeSearch
+	for _, dom := range ExpandAppBlockDomains(b.Config.AppBlocks) {
+		fmt.Fprintf(&sb, "address=/%s/0.0.0.0\n", dom)
+	}
+	if b.Config.SafeSearch {
+		sb.WriteString("cname=www.google.com,forcesafesearch.google.com\n")
+		sb.WriteString("cname=www.youtube.com,restrict.youtube.com\n")
+		sb.WriteString("cname=www.bing.com,strict.bing.com\n")
 	}
 	for _, r := range b.DNSRules {
 		if !r.Enabled || !safeDomainRe.MatchString(strings.ToLower(r.Domain)) {

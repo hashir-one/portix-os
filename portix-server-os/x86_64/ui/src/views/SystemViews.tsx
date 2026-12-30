@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Wifi, Trash2, ArrowUp, ArrowDown, Download, Terminal, RotateCcw } from 'lucide-react';
 import { api, fmtTime } from '../api';
-import type { AuditEntry, Config, HostMetrics, Revision, WifiOverview } from '../types';
+import type { AlertsConfig, AuditEntry, Config, HostMetrics, Revision, WifiOverview } from '../types';
 
 export function MultiWifiView({ config, onConfigToggle }: { config: Config; onConfigToggle: (p: Partial<Config>) => void }) {
   const [ov, setOv] = useState<WifiOverview | null>(null);
@@ -250,33 +250,125 @@ export function DiagnosticsView() {
   );
 }
 
-export function SettingsView({ host, onRefresh }: { host: HostMetrics; onRefresh: () => void }) {
+export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetrics; onRefresh: () => void; onOpenWizard?: () => void }) {
   const [hn, setHN] = useState(host.hostname);
   const [msg, setMsg] = useState('');
+  const [alerts, setAlerts] = useState<AlertsConfig | null>(null);
+  const [alertMsg, setAlertMsg] = useState('');
+
+  useEffect(() => {
+    void api.get<AlertsConfig>('/api/alerts').then(setAlerts).catch(() => {});
+  }, []);
+
+  const saveAlerts = async () => {
+    if (!alerts) return;
+    setAlertMsg('');
+    const saved = await api.put<AlertsConfig>('/api/alerts', alerts);
+    setAlerts(saved);
+    setAlertMsg('Alert webhooks saved (secrets masked).');
+  };
+
   return (
-    <div className="card-flat max-w-2xl space-y-4 p-5">
-      <div>
-        <h2 className="text-sm font-semibold text-ink">Server Identity & System Settings</h2>
-        <p className="text-xs text-muted">Base OS: {host.base_os} · Kernel: {host.kernel} · Built by Muhammed Hashir M (hashir.one)</p>
+    <div className="max-w-2xl space-y-4">
+      <div className="card-flat space-y-4 p-5">
+        <div className="flex flex-wrap items-start justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-ink">Server Identity & System Settings</h2>
+            <p className="text-xs text-muted">PortixOS 1.0 "Kestrel" · {host.base_os} · Kernel {host.kernel} · hashir.one</p>
+          </div>
+          {onOpenWizard && (
+            <button type="button" onClick={onOpenWizard} className="btn-ghost h-8 px-3 text-xs text-cobalt">
+              Open Setup Wizard
+            </button>
+          )}
+        </div>
+        <div className="flex items-end gap-2">
+          <label className="flex-1 text-xs text-muted">
+            Hostname
+            <input value={hn} onChange={(e) => setHN(e.target.value)} className="field-input mt-1 h-9 w-full px-2.5 font-mono text-xs" />
+          </label>
+          <button
+            type="button"
+            onClick={async () => {
+              await api.post('/api/server/power', { key: 'hostname', value: hn });
+              setMsg('Hostname updated.');
+              onRefresh();
+            }}
+            className="btn-cobalt h-9 px-4 text-xs"
+          >
+            Save
+          </button>
+        </div>
+        {msg && <div className="text-xs text-ok">{msg}</div>}
       </div>
-      <div className="flex items-end gap-2">
-        <label className="flex-1 text-xs text-muted">
-          Hostname
-          <input value={hn} onChange={(e) => setHN(e.target.value)} className="field-input mt-1 h-9 w-full px-2.5 font-mono text-xs" />
-        </label>
-        <button
-          type="button"
-          onClick={async () => {
-            await api.post('/api/server/power', { key: 'hostname', value: hn });
-            setMsg('Hostname updated.');
-            onRefresh();
-          }}
-          className="btn-cobalt h-9 px-4 text-xs"
-        >
-          Save
-        </button>
-      </div>
-      {msg && <div className="text-xs text-ok">{msg}</div>}
+
+      {/* Telegram & Discord Webhook Alerts */}
+      {alerts && (
+        <div className="card-flat space-y-3 p-5">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="text-sm font-semibold text-ink">Telegram & Discord Alerts</h3>
+              <p className="text-xs text-muted">Real-time phone notifications for WAN drops, new devices, guest logins, quotas, and battery UPS events.</p>
+            </div>
+            <label className="flex items-center gap-2 font-mono text-xs text-ink">
+              <input type="checkbox" checked={alerts.enabled} onChange={(e) => setAlerts({ ...alerts, enabled: e.target.checked })} />
+              {alerts.enabled ? 'ON' : 'OFF'}
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
+            <label className="space-y-1 sm:col-span-2">
+              <span className="text-muted">Discord Webhook URL {alerts.has_discord && <span className="text-ok">(saved)</span>}</span>
+              <input type="password" value={alerts.discord_webhook || ''} onChange={(e) => setAlerts({ ...alerts, discord_webhook: e.target.value })} placeholder="https://discord.com/api/webhooks/..." className="field-input h-8 w-full px-2.5 font-mono text-xs" />
+            </label>
+            <label className="space-y-1">
+              <span className="text-muted">Telegram Bot Token {alerts.has_telegram && <span className="text-ok">(saved)</span>}</span>
+              <input type="password" value={alerts.telegram_token || ''} onChange={(e) => setAlerts({ ...alerts, telegram_token: e.target.value })} placeholder="123456:ABC-..." className="field-input h-8 w-full px-2.5 font-mono text-xs" />
+            </label>
+            <label className="space-y-1">
+              <span className="text-muted">Telegram Chat ID</span>
+              <input value={alerts.telegram_chat_id || ''} onChange={(e) => setAlerts({ ...alerts, telegram_chat_id: e.target.value })} placeholder="e.g. 987654321" className="field-input h-8 w-full px-2.5 font-mono text-xs" />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap gap-3 text-xs text-muted">
+            {([
+              ['on_isp', 'ISP Outage'],
+              ['on_new_device', 'New Device'],
+              ['on_quota', 'Quota Hit'],
+              ['on_guest', 'Guest Wi-Fi'],
+              ['on_battery', 'Battery UPS'],
+              ['on_tunnel', 'Tunnel Down'],
+            ] as const).map(([k, lbl]) => (
+              <label key={k} className="flex items-center gap-1.5">
+                <input type="checkbox" checked={alerts[k]} onChange={(e) => setAlerts({ ...alerts, [k]: e.target.checked })} />
+                {lbl}
+              </label>
+            ))}
+          </div>
+
+          {alertMsg && <div className="text-xs text-ok">{alertMsg}</div>}
+          <div className="flex justify-end gap-2 border-t border-linesub pt-3">
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await api.post('/api/alerts/test');
+                  setAlertMsg('Test alert dispatched!');
+                } catch (e) {
+                  setAlertMsg(String(e));
+                }
+              }}
+              className="btn-ghost h-8 px-3 text-xs"
+            >
+              Send Test Alert
+            </button>
+            <button type="button" onClick={saveAlerts} className="btn-cobalt h-8 px-4 text-xs">
+              Save Alerts
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

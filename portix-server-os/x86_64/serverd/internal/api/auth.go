@@ -115,6 +115,17 @@ func (a *Auth) IsLiveISOLoopback(r *http.Request) bool {
 	return isLoopback(r) && IsLiveISO()
 }
 
+func (a *Auth) IsFirstRunLoopback(r *http.Request) bool {
+	if !isLoopback(r) {
+		return false
+	}
+	if IsLiveISO() {
+		return true
+	}
+	hasAdmin, _ := a.st.HasAdminUser()
+	return !hasAdmin && !a.demo
+}
+
 func (a *Auth) CheckKioskQuery(w http.ResponseWriter, r *http.Request) bool {
 	// Only the Live ISO installer uses loopback token auto-auth; installed servers boot to public
 	// Tier-1 Server Status and require the admin password to unlock Network & Admin controls.

@@ -17,6 +17,7 @@ fi
 i=0
 while [ "$i" -lt 60 ]; do
     if curl -fsS -m 1 http://127.0.0.1:8443/api/health >/dev/null 2>&1; then
+        command -v /usr/local/bin/portix-boot-step >/dev/null 2>&1 && /usr/local/bin/portix-boot-step console >/dev/null 2>&1 || true
         break
     fi
     sleep 0.4

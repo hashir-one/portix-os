@@ -18,15 +18,21 @@ import (
 
 func main() {
 	listen := flag.String("listen", ":8443", "HTTP listen address")
+	guestListen := flag.String("guest-listen", ":8088", "Isolated Guest Captive Portal HTTP listen address")
 	dbPath := flag.String("db", "/var/lib/portix-server/portix.db", "SQLite WAL database path")
 	kioskTokenFile := flag.String("kiosk-token-file", "/run/portixos-kiosk.token", "Loopback kiosk token file")
 	staticDir := flag.String("static-dir", "", "Optional override directory serving compiled UI bundle")
 	demo := flag.Bool("demo", false, "Run with realistic sample data (for UI/QA preview)")
+	showVer := flag.Bool("version", false, "Print version and codename")
 	flag.Parse()
 
 	ver := os.Getenv("PORTIX_VERSION")
 	if ver == "" {
-		ver = "1.0.0-alpha.6"
+		ver = "1.0.0-alpha.6-beta"
+	}
+	if *showVer {
+		fmt.Printf("PortixOS Server %s (%s)\n", ver, netos.ReleaseCodename)
+		return
 	}
 
 	st, err := store.Open(*dbPath)
@@ -42,32 +48,79 @@ func main() {
 		netos.AutoFixConfigNICs(st, false)
 		// Import pending seed Wi-Fi profiles written by portix-early.sh on first boot
 		importSeedWifi(st)
-		// Apply committed policy cleanly on boot
-		if b, err := st.ExportBundle(); err == nil {
-			if err := netos.ApplyFullBundle(b, false); err != nil {
-				log.Printf("portixosd: boot policy apply warning: %v", err)
-			}
-		}
 	}
 
 	mon := netos.NewMonitor(*demo, ver)
 	inst := netos.NewInstallerRunner(*demo)
 	auth := api.NewAuth(st, *kioskTokenFile, *demo)
+	applier := netos.NewPolicyApplier()
+	watchdog := netos.NewWANWatchdog(*demo)
+	tracker := netos.NewCounterTracker()
 	srv := api.NewServer(st, mon, inst, auth, *demo, *staticDir)
+	srv.SetEngines(applier, watchdog)
 
-	// Background quota & schedule ticker (30s)
+	if *demo {
+		_, _ = st.CreateGuestSession(store.GuestSession{
+			Name: "Rahul", Reason: "Visiting — laptop study", MAC: "aa:11:22:33:44:55", IP: "192.168.77.101",
+			Status: "pending", DLMbps: 5, ULMbps: 2, QuotaMB: 1024,
+		})
+		_, _ = st.CreateGuestSession(store.GuestSession{
+			Name: "Amina", Reason: "Guest phone Wi-Fi", MAC: "bb:11:22:33:44:66", IP: "192.168.77.102",
+			Status: "active", DLMbps: 5, ULMbps: 2, QuotaMB: 1024, UsedBytes: 182 * 1024 * 1024,
+			ExpiresAt: time.Now().Add(95 * time.Minute).Unix(),
+		})
+	} else {
+		// Apply initial policy ONCE using PolicyApplier (no blind 30s restarts!)
+		if b, err := st.ExportBundle(); err == nil {
+			if _, err := applier.ApplyDiff(b, false, true); err != nil {
+				log.Printf("portixosd: boot policy apply warning: %v", err)
+			}
+		}
+	}
+
+	// Smart 15s sync loop: live DHCP leases, nft quota deltas, guest expiry, WAN watchdog & battery UPS alerts.
+	// Calls PolicyApplier.ApplyDiff(..., false) so dnsmasq/tc NEVER restart unless config/state actually changed!
 	stop := make(chan struct{})
 	if !*demo {
 		go func() {
-			t := time.NewTicker(30 * time.Second)
+			t := time.NewTicker(15 * time.Second)
 			defer t.Stop()
+			wasAC := true
 			for {
 				select {
 				case <-stop:
 					return
 				case <-t.C:
-					if b, err := st.ExportBundle(); err == nil {
-						_ = netos.ApplyFullBundle(b, false)
+					cfg, err := st.GetConfig()
+					if err != nil {
+						continue
+					}
+					leasesChanged, newDevs := netos.SyncDnsmasqLeases(st, "", false)
+					ac, _ := st.GetAlertsConfig()
+					for _, nd := range newDevs {
+						_ = netos.SendAlertWebhook(ac, "new_device", "New Device Joined", fmt.Sprintf("%s (%s · %s)", nd.Name, nd.IP, nd.MAC), false)
+					}
+					crossed := tracker.Sample(st, false)
+					for _, cd := range crossed {
+						_ = netos.SendAlertWebhook(ac, "quota", "Quota Limit Reached", fmt.Sprintf("%s -> %s", cd.Name, cd.QuotaState), false)
+					}
+					expired := st.ExpireGuests(time.Now().Unix())
+					wentDown, recovered, wdSt := watchdog.Probe(cfg.UpstreamGW, cfg.AutoFailover)
+					if wentDown {
+						_ = netos.SendAlertWebhook(ac, "isp", "WAN Outage", wdSt.Summary(), false)
+					} else if recovered {
+						_ = netos.SendAlertWebhook(ac, "isp", "WAN Restored", wdSt.Summary(), false)
+					}
+					hm := mon.SampleHost(cfg.WANIFace)
+					if wasAC && !hm.ACOnline && hm.BatteryPct > 0 {
+						_ = netos.SendAlertWebhook(ac, "battery", "Power Outage (UPS Battery)", fmt.Sprintf("Switched to battery (%d%%)", hm.BatteryPct), false)
+					}
+					wasAC = hm.ACOnline
+
+					if leasesChanged || len(crossed) > 0 || expired > 0 {
+						if b, err := st.ExportBundle(); err == nil {
+							_, _ = applier.ApplyDiff(b, false, false)
+						}
 					}
 				}
 			}
@@ -79,6 +132,11 @@ func main() {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	guestSrv := &http.Server{
+		Addr:              *guestListen,
+		Handler:           srv.GuestPortalHandler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	go func() {
 		sig := make(chan os.Signal, 1)
@@ -86,9 +144,16 @@ func main() {
 		<-sig
 		close(stop)
 		_ = httpSrv.Close()
+		_ = guestSrv.Close()
 	}()
 
-	fmt.Printf("PortixOS Server (portixosd %s) listening on %s (demo=%v)\n", ver, *listen, *demo)
+	go func() {
+		if err := guestSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			log.Printf("portixosd guest portal (%s): %v", *guestListen, err)
+		}
+	}()
+
+	fmt.Printf("PortixOS Server %s (%s) listening on %s (guest=%s, demo=%v)\n", ver, netos.ReleaseCodename, *listen, *guestListen, *demo)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("portixosd: %v", err)
 	}

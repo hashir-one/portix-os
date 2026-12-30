@@ -8,8 +8,10 @@ import { OSK } from './components/OSK';
 import { Modal } from './components/Modal';
 import { PortixLogo } from './components/PortixLogo';
 import { TabbedShell } from './components/TabbedShell';
+import { SetupWizard } from './components/SetupWizard';
 import { ServerHome } from './views/ServerHome';
 import { NetworkModeView } from './views/NetworkModeView';
+import { GuestAPView } from './views/GuestAPView';
 import { ClientsView } from './views/Clients';
 import { FirewallView } from './views/Firewall';
 import { DNSView, InterfacesView, QoSView, TopologyView } from './views/NetworkViews';
@@ -54,8 +56,11 @@ export default function App() {
 
   const [tab, setTab] = useState('status');
   const [appsSub, setAppsSub] = useState<'tunnels' | 'sites' | 'docker' | 'services'>('tunnels');
+  const [wifiSub, setWifiSub] = useState<'wifi' | 'guest'>('wifi');
   const [fwSub, setFwSub] = useState<'FWD' | 'NAT' | 'VLAN' | 'DNS' | 'IFACE' | 'TOPO'>('FWD');
   const [sysSub, setSysSub] = useState<'storage' | 'diag' | 'audit' | 'settings'>('storage');
+  const [wizardOpen, setWizardOpen] = useState(false);
+  const wizardAutoRef = useRef(false);
   const [data, setData] = useState<OverviewPayload | null>(null);
   const [modeRefreshKey, setModeRefreshKey] = useState(0);
 
@@ -173,6 +178,10 @@ export default function App() {
     void api.get<{ needs_setup: boolean; authenticated: boolean; demo: boolean }>('/api/auth/status').then((s) => {
       setNeedsSetup(s.needs_setup);
       setIsDemo(s.demo);
+      if (s.needs_setup && !wizardAutoRef.current && !isInstallerRoute) {
+        wizardAutoRef.current = true;
+        setWizardOpen(true);
+      }
       // In demo mode, intentionally start locked on Tier 1 so users preview both flows!
       if (!s.demo && s.authenticated) {
         setUnlocked(true);
@@ -322,6 +331,21 @@ export default function App() {
           onToggleOSK={() => setOskOpen((v) => !v)}
           onRefresh={() => void fetchPublicStatus()}
           onUnlock={() => { setLoginErr(''); setUnlockOpen(true); }}
+          onOpenWizard={() => setWizardOpen(true)}
+        />
+
+        <SetupWizard
+          open={wizardOpen}
+          needsSetup={needsSetup}
+          accessURLs={pubStatus?.access_urls || []}
+          primaryIP={pubStatus?.primary_ip || ''}
+          hostname={pubStatus?.hostname || 'portix-server'}
+          onClose={() => setWizardOpen(false)}
+          onOpenOSK={() => setOskOpen((v) => !v)}
+          onSetupComplete={() => {
+            setNeedsSetup(false);
+            void fetchPublicStatus();
+          }}
         />
 
         <Modal
@@ -431,9 +455,12 @@ export default function App() {
           >
             <Lock className="size-3.5" /> Lock Console
           </button>
-          <div className="flex items-center justify-between px-1 font-mono text-[10px] text-dim">
-            <span>hashir.one</span>
-            <span>{data?.host.version || pubStatus?.version || 'v1.0'}</span>
+          <div className="space-y-0.5 px-1 font-mono text-[10px] text-dim">
+            <div className="flex items-center justify-between">
+              <span>hashir.one</span>
+              <span>{pubStatus?.codename || 'Kestrel'}</span>
+            </div>
+            <div className="truncate opacity-80">v{data?.host.version || pubStatus?.version || '1.0'}</div>
           </div>
         </div>
       </aside>
@@ -522,6 +549,7 @@ export default function App() {
               onToggleOSK={() => setOskOpen((v) => !v)}
               onRefresh={() => void refresh()}
               onUnlock={() => {}}
+              onOpenWizard={() => setWizardOpen(true)}
               onEnterAdmin={(t) => setTab(t)}
             />
           ) : tab === 'apps' ? (
@@ -541,7 +569,17 @@ export default function App() {
               {appsSub === 'services' && <ServicesView />}
             </TabbedShell>
           ) : tab === 'wifi' ? (
-            <MultiWifiView config={data.config} onConfigToggle={updateConfig} />
+            <TabbedShell
+              tabs={[
+                { id: 'wifi', label: 'Multi-Wi-Fi' },
+                { id: 'guest', label: 'Guest AP Portal' },
+              ]}
+              active={wifiSub}
+              onChange={setWifiSub}
+            >
+              {wifiSub === 'wifi' && <MultiWifiView config={data.config} onConfigToggle={updateConfig} />}
+              {wifiSub === 'guest' && <GuestAPView />}
+            </TabbedShell>
           ) : tab === 'system' ? (
             <TabbedShell
               tabs={[
@@ -556,7 +594,7 @@ export default function App() {
               {sysSub === 'storage' && <StoragePowerView host={data.host} onRefresh={refresh} />}
               {sysSub === 'diag' && <DiagnosticsView />}
               {sysSub === 'audit' && <AuditBackupsView onRefresh={refresh} />}
-              {sysSub === 'settings' && <SettingsView host={data.host} onRefresh={refresh} />}
+              {sysSub === 'settings' && <SettingsView host={data.host} onRefresh={refresh} onOpenWizard={() => setWizardOpen(true)} />}
             </TabbedShell>
           ) : tab === 'clients' ? (
             <ClientsView devices={data.clients} config={data.config} onRefresh={refresh} onConfigToggle={updateConfig} />
@@ -697,6 +735,20 @@ export default function App() {
           </div>
         </div>
       </Modal>
+
+      <SetupWizard
+        open={wizardOpen}
+        needsSetup={needsSetup}
+        accessURLs={pubStatus?.access_urls || []}
+        primaryIP={pubStatus?.primary_ip || ''}
+        hostname={pubStatus?.hostname || 'portix-server'}
+        onClose={() => setWizardOpen(false)}
+        onOpenOSK={() => setOskOpen((v) => !v)}
+        onSetupComplete={() => {
+          setNeedsSetup(false);
+          void refresh();
+        }}
+      />
 
       {oskNode}
     </div>

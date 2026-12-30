@@ -20,6 +20,9 @@ export interface Config {
   icmp_rate_limit: boolean;
   bogon_filter: boolean;
   wifi_inet_failover: boolean;
+  app_blocks?: string[];
+  safe_search?: boolean;
+  auto_failover?: boolean;
   admin_mac: string;
 }
 
@@ -287,11 +290,35 @@ export interface PublicTunnelSummary {
   protocol: string;
 }
 
+export interface AccessURL {
+  label: string;
+  url: string;
+  primary: boolean;
+}
+
+export interface WatchdogState {
+  modem_ok: boolean;
+  modem_ms: number;
+  internet_ok: boolean;
+  internet_ms: number;
+  loss_pct: number;
+  status: 'online' | 'isp_down' | 'modem_down' | 'checking';
+  fail_count: number;
+  failover_active: boolean;
+  backup_iface: string;
+  updated_at: number;
+  history_ms: number[];
+}
+
 export interface PublicStatusPayload {
   hostname: string;
   base_os: string;
   kernel: string;
   version: string;
+  codename?: string;
+  needs_setup?: boolean;
+  access_urls?: AccessURL[];
+  watchdog?: WatchdogState;
   mode: GatewayMode;
   uptime: string;
   cpu_cores: number;
@@ -331,6 +358,88 @@ export interface NICCandidate {
   suggested_lan_cidr: string;
   dhcp_start: string;
   dhcp_end: string;
+}
+
+export interface GuestConfig {
+  enabled: boolean;
+  iface: string;
+  ssid: string;
+  subnet_cidr: string;
+  gateway_ip: string;
+  approval_mode: 'instant' | 'manual';
+  default_dl_mbps: number;
+  default_ul_mbps: number;
+  default_quota_mb: number;
+  default_mins: number;
+  isolate_clients: boolean;
+}
+
+export interface GuestSession {
+  id: number;
+  name: string;
+  reason: string;
+  mac: string;
+  ip: string;
+  status: 'pending' | 'active' | 'denied' | 'expired' | 'kicked';
+  dl_mbps: number;
+  ul_mbps: number;
+  quota_mb: number;
+  used_bytes: number;
+  created_at: number;
+  expires_at: number;
+  ended_at: number;
+  end_reason: string;
+}
+
+export interface APCapability {
+  supported: boolean;
+  concurrent_sta_ap: boolean;
+  iface: string;
+  driver: string;
+  message: string;
+}
+
+export interface AlertsConfig {
+  enabled: boolean;
+  discord_webhook?: string;
+  has_discord: boolean;
+  telegram_token?: string;
+  has_telegram: boolean;
+  telegram_chat_id: string;
+  on_isp: boolean;
+  on_new_device: boolean;
+  on_quota: boolean;
+  on_guest: boolean;
+  on_battery: boolean;
+  on_tunnel: boolean;
+}
+
+export interface RemoteAccessStatus {
+  warp_cidr: string;
+  tunnel_connected: boolean;
+  tailscale_found: boolean;
+  tailscale_running: boolean;
+  tailscale_ip: string;
+  tailscale_auth_url: string;
+  tailscale_dns_name: string;
+  cgnat_note: string;
+}
+
+export interface ConntrackFlow {
+  proto: string;
+  state: string;
+  src: string;
+  dst: string;
+  dport: number;
+  bytes: number;
+}
+
+export interface AdblockStatus {
+  enabled: boolean;
+  paused: boolean;
+  pause_seconds: number;
+  entry_count: number;
+  updated_at: number;
 }
 
 export type OSKLayout = 'qwerty' | 'sym' | 'num';
