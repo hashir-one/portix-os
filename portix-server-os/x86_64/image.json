@@ -8,7 +8,7 @@
   "arch": "x86_64",
   "goamd64": "v1",
   "boot_modes": ["legacy-bios-mbr", "uefi-x64"],
-  "display": "Xorg (SWcursor + legacy Safe VGA) + openbox + Chromium kiosk",
+  "display": "Xorg (SWcursor + legacy Safe VGA) + openbox + native GTK3 portix-console (zero browser engine)",
   "panel_port": 8443,
   "guest_portal_port": 8088,
   "maintainer": "Muhammed Hashir M (https://hashir.one)",

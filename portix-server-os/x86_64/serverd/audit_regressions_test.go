@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/api"
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/netos"
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
@@ -334,5 +336,82 @@ func TestAuditAlertsAndSSRF(t *testing.T) {
 	}
 	if !netos.IsValidTelegramChatID("-1001234567890") {
 		t.Fatal("valid negative Telegram chat ID rejected")
+	}
+}
+
+func TestAuditPowerRebootGuardAndWSLiveShutdown(t *testing.T) {
+	// 1) Power helper safety checks
+	if err := netos.ApplyPowerSetting("reboot", "now", true); err != nil {
+		t.Fatalf("demo reboot should succeed cleanly: %v", err)
+	}
+	if err := netos.ApplyPowerSetting("poweroff", "now", true); err != nil {
+		t.Fatalf("demo poweroff should succeed cleanly: %v", err)
+	}
+	if err := netos.ApplyPowerSetting("bogus-key", "x", false); err == nil {
+		t.Fatal("unknown power setting must return an error")
+	}
+
+	// 2) Non-live non-demo server must refuse /api/installer/reboot with 403
+	stLive, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stLive.Close()
+	authLive := api.NewAuth(stLive, "", false)
+	srvLive := api.NewServer(stLive, netos.NewMonitor(false, "1.0.0-alpha.7"), netos.NewInstallerRunner(false), authLive, false, "")
+	tsLive := httptest.NewServer(srvLive.Handler())
+	defer tsLive.Close()
+	rForbid, err := http.Post(tsLive.URL+"/api/installer/reboot", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || rForbid.StatusCode != 403 {
+		t.Fatalf("expected 403 on non-live /api/installer/reboot, got err=%v resp=%v", err, rForbid)
+	}
+	_ = rForbid.Body.Close()
+
+	// 3) CSRF Origin: null rejected even on demo /api/installer/reboot; demo reboot returns 200
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	auth := api.NewAuth(st, "", true)
+	inst := netos.NewInstallerRunner(true)
+	srv := api.NewServer(st, netos.NewMonitor(true, "1.0.0-alpha.7"), inst, auth, true, "")
+	shutCtx, shutCancel := context.WithCancel(context.Background())
+	defer shutCancel()
+	srv.SetShutdownContext(shutCtx)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	reqCSRF, _ := http.NewRequest("POST", ts.URL+"/api/installer/reboot", bytes.NewBufferString(`{}`))
+	reqCSRF.Header.Set("Origin", "null")
+	rCSRF, err := http.DefaultClient.Do(reqCSRF)
+	if err != nil || rCSRF.StatusCode != 403 {
+		t.Fatalf("expected 403 for Origin: null on installer reboot, got err=%v resp=%v", err, rCSRF)
+	}
+	_ = rCSRF.Body.Close()
+
+	rOK, err := http.Post(ts.URL+"/api/installer/reboot", "application/json", bytes.NewBufferString(`{}`))
+	if err != nil || rOK.StatusCode != 200 {
+		t.Fatalf("expected 200 on demo /api/installer/reboot, got err=%v resp=%v", err, rOK)
+	}
+	_ = rOK.Body.Close()
+
+	// 4) /ws/live MUST terminate immediately (<500ms) when shutdownCtx is cancelled!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws/live"
+	hdr := http.Header{}
+	hdr.Set("Origin", ts.URL)
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
+	if err != nil {
+		t.Fatalf("failed dialing /ws/live: %v", err)
+	}
+	defer conn.Close()
+	t0 := time.Now()
+	shutCancel()
+	_ = conn.SetReadDeadline(time.Now().Add(800 * time.Millisecond))
+	if _, _, rerr := conn.ReadMessage(); rerr == nil {
+		t.Fatal("expected /ws/live to close after shutdownCtx cancellation")
+	}
+	if elapsed := time.Since(t0); elapsed > 600*time.Millisecond {
+		t.Fatalf("/ws/live teardown took too long (%v); expected <600ms", elapsed)
 	}
 }

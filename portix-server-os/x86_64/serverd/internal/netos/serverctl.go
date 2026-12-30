@@ -522,6 +522,26 @@ func updateEtcHosts(newHost string) error {
 	return os.WriteFile("/etc/hosts", []byte(strings.Join(lines, "\n")), 0644)
 }
 
+func triggerSystemPower(action string) error {
+	if action != "reboot" && action != "poweroff" {
+		return fmt.Errorf("invalid power action %q", action)
+	}
+	unit := fmt.Sprintf("portix-power-%s-%d", action, time.Now().UnixNano())
+	script := fmt.Sprintf("sleep 0.3; sync; exec systemctl --no-block %s", action)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := exec.CommandContext(ctx, "systemd-run", "--no-block", "--unit="+unit, "/bin/sh", "-c", script).Run(); err == nil {
+		return nil
+	}
+	// Fallback when systemd-run is unavailable (still non-blocking so HTTP 200 flushes).
+	cmd := exec.Command("systemctl", "--no-block", action)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
 func ApplyPowerSetting(key, val string, demo bool) error {
 	if demo {
 		return nil
@@ -577,17 +597,9 @@ func ApplyPowerSetting(key, val string, demo bool) error {
 			return err
 		}
 	case "reboot":
-		cmd := exec.Command("systemctl", "reboot")
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		go func() { _ = cmd.Wait() }()
+		return triggerSystemPower("reboot")
 	case "poweroff":
-		cmd := exec.Command("systemctl", "poweroff")
-		if err := cmd.Start(); err != nil {
-			return err
-		}
-		go func() { _ = cmd.Wait() }()
+		return triggerSystemPower("poweroff")
 	default:
 		return fmt.Errorf("unknown setting")
 	}

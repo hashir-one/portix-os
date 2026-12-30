@@ -80,6 +80,17 @@ jobs:
             bash -n "$f"
           done
 
+      - name: Syntax-check & unit-test native GTK3 portix-console
+        run: |
+          for f in repo/portix-server-os/x86_64/console/*.py; do
+            if grep -q $'\r' "$f"; then
+              echo "ERROR: CRLF detected in $f" >&2
+              exit 1
+            fi
+          done
+          python3 -m py_compile repo/portix-server-os/x86_64/console/portix_console.py repo/portix-server-os/x86_64/console/test_portix_console.py
+          python3 -m unittest discover -s repo/portix-server-os/x86_64/console -v
+
       - name: Build unified Swiss Graphite React UI -> serverd/internal/api/webdist
         run: |
           cd repo/portix-server-os/x86_64/ui
@@ -218,7 +229,9 @@ jobs:
           - **Full Codebase Audit & Boot Fixes:** Embedded UEFI GRUB early config + 32 MiB FAT32 \`PORTIX_EFI\` with fallback \`grub.cfg\`, \`xserver-xorg-legacy\` Safe VGA kiosk support, \`Option "SWcursor" "true"\`, \`wireless-regdb\`, split \`.try-live\` vs \`.live-iso\`, atomic \`sort -V\` kernel sync, clean \`/etc/resolv.conf\` & \`/etc/machine-id\`, \`tar --xattrs\` preserving \`mtr-packet\` capabilities, and locked-by-default root SSH password policy.
           - **Core NetOS, Firewall & Shaper Fixes:** Fixed VLAN \`dhcp-range\`/\`tag:\`, exact \`host-record=\` SafeSearch, \`address=/.../#\` A+AAAA ad-blocking + \`allow\` rules, explicit \`rfc1918\`/\`admin\` ACL selectors, \`single-nic-gw\` VLAN isolation, \`QuarantineUnknown\` allowlist, Guest AP \`ip_forward=1\` & LAN/WAN collision guard, \`prio 1/5/10\` local bypass & HTB budget floor, IPv6 accounting/blocking, and \`Safe Reset\` teardown.
           - **API, Auth, UI & Accessibility:** Fail-closed \`HasAdminUser()\`, login rate limit & dummy bcrypt, persistent token revocation, strict Guest Portal scoping & headers, WCAG AA contrast across Light/Dark, single persistent Setup Wizard QR flow, OSK support for \`type="number"\` & \`<textarea>\`, responsive \`390×844\` Installer + \`/api/installer/reboot\`, and consistent \`Clients\`/\`Firewall\`/\`Guest AP\`/\`Settings\` controls.
-          - **Plymouth Boot Splash:** Lightweight Concept G + F \`${SRV_CODENAME}\` theme (64.8 KiB) with stacked narrow-VGA \`640×480\` layout and zero overlap.
+          - **Native GTK3 Console (Zero Chromium):** Replaced Chromium completely on the physical server display with a pure native GTK3/Cairo appliance app (\`portix-console\`, ~15–25 MB RAM, ~180–220 MB smaller ISO, locked openbox shortcuts, offline QR encoder, built-in \`ABC\`/\`SYM\`/\`123\` On-Screen Keyboard, native 6-step Disk Installer). The full React/TypeScript web panel stays on \`:8443\` for phone/PC browsers.
+          - **Instant Reboot & Clean Shutdown:** Detached \`systemd-run --no-block\` power actions with HTTP response flush, loopback post-install \`/api/installer/reboot\` unlock even when an admin user already exists, instant \`/ws/live\` teardown on \`SIGTERM\`, \`noprompt\` Live ISO cmdlines, \`10s\` global systemd stop cap, \`5s\` \`greetd\` stop cap, and \`IgnoreOnIsolate=yes\` shutdown Plymouth handoff.
+          - **Smooth 50 Hz Plymouth Boot Splash:** Upgraded Concept G + F \`${SRV_CODENAME}\` theme with 24 eased hexagon edge sub-frames, hairline progress bar with traveling cobalt sheen, pulsing active dot halo, cosine-breathing cursor, soft exit glow, and stacked \`640×480\` layout (zero fake progress past real \`STEP:N\` milestones).
 
           ## Downloads
           - **\`portix-os-server-x86_64-${SRV_VER}.iso\`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)

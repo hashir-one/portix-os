@@ -95,7 +95,7 @@ python3-systemd
 openssh-server
 openssh-client
 
-# Minimal Xorg kiosk desktop (zero GNOME/KDE/Snap bloat; guaranteed cursor & fullscreen on VMware/A505/UEFI)
+# Minimal Xorg native GTK3 console (zero Chromium/browser engine, zero GNOME/KDE/Snap bloat; guaranteed cursor & fullscreen on VMware/A505/UEFI)
 plymouth
 plymouth-label
 greetd
@@ -108,7 +108,10 @@ xserver-xorg-video-vesa
 xinit
 x11-xserver-utils
 openbox
-chromium
+python3-gi
+python3-gi-cairo
+gir1.2-gtk-3.0
+fonts-liberation
 dmz-cursor-theme
 xcursor-themes
 libpam-systemd

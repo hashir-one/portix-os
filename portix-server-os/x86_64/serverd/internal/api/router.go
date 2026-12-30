@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"embed"
 	"encoding/json"
@@ -57,8 +58,9 @@ type Server struct {
 	pubCache   map[string]any
 	pubCacheAt time.Time
 
-	applyCh   chan struct{}
-	webhookCh chan webhookJob
+	applyCh     chan struct{}
+	webhookCh   chan webhookJob
+	shutdownCtx context.Context
 }
 
 func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner, auth *Auth, demo bool, staticDir string) *Server {
@@ -73,8 +75,9 @@ func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner,
 		staticDir: staticDir,
 		loginRL:   newGuestRateLimiter(10, 60*time.Second),
 		loginSem:  make(chan struct{}, 4),
-		applyCh:   make(chan struct{}, 1),
-		webhookCh: make(chan webhookJob, 32),
+		applyCh:     make(chan struct{}, 1),
+		webhookCh:   make(chan webhookJob, 32),
+		shutdownCtx: context.Background(),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return auth.IsAllowedOrigin(r) },
 		},
@@ -127,6 +130,12 @@ func (s *Server) DispatchWebhook(ac store.AlertsConfig, key, title, body string)
 
 func (s *Server) dispatchWebhook(ac store.AlertsConfig, key, title, body string) {
 	s.DispatchWebhook(ac, key, title, body)
+}
+
+func (s *Server) SetShutdownContext(ctx context.Context) {
+	if ctx != nil {
+		s.shutdownCtx = ctx
+	}
 }
 
 func (s *Server) SetEngines(ap *netos.PolicyApplier, wd *netos.WANWatchdog) {
@@ -210,6 +219,34 @@ func (s *Server) Handler() http.Handler {
 			if s.auth.IsLiveISOLoopback(r) {
 				hasAdmin, err := s.st.HasAdminUser()
 				if err == nil && !hasAdmin {
+					h(w, r)
+					return
+				}
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		}
+	}
+	wrapInstallerReboot := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !checkCSRF(w, r) {
+				return
+			}
+			if (!IsLiveISO() || IsTryLive()) && !s.demo {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "installer is disabled on an installed or Try-Live server"})
+				return
+			}
+			if _, ok := s.auth.IsAuthenticated(r); ok {
+				h(w, r)
+				return
+			}
+			if s.auth.IsLiveISOLoopback(r) || (s.demo && isLoopback(r)) {
+				hasAdmin, err := s.st.HasAdminUser()
+				if err == nil && !hasAdmin {
+					h(w, r)
+					return
+				}
+				// Allow reboot immediately after successful disk install even if Setup Wizard created an admin earlier.
+				if ist := s.inst.Status(); ist.Done && ist.Error == "" {
 					h(w, r)
 					return
 				}
@@ -317,7 +354,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/installer/status", wrapLiveISO(s.handleInstallerStatus))
 	mux.HandleFunc("GET /api/installer/disks", wrapLiveISO(s.handleDisks))
 	mux.HandleFunc("POST /api/installer/start", wrapLiveISO(s.handleInstallerStart))
-	mux.HandleFunc("POST /api/installer/reboot", wrapLiveISO(s.handleInstallerReboot))
+	mux.HandleFunc("POST /api/installer/reboot", wrapInstallerReboot(s.handleInstallerReboot))
 
 	var subFS fs.FS
 	rootClean := ""
@@ -720,6 +757,15 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
+	var shutCh <-chan struct{}
+	if s.shutdownCtx != nil {
+		shutCh = s.shutdownCtx.Done()
+		select {
+		case <-shutCh:
+			return
+		default:
+		}
+	}
 	s.wsMu.Lock()
 	if s.wsCount >= 16 {
 		s.wsMu.Unlock()
@@ -760,6 +806,13 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 	tickCount := 0
 	for {
 		select {
+		case <-shutCh:
+			_ = conn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseGoingAway, "server shutting down"),
+				time.Now().Add(300*time.Millisecond),
+			)
+			return
 		case <-done:
 			return
 		case <-pingT.C:
@@ -1684,6 +1737,7 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.AddAudit("SERVER", fmt.Sprintf("System power/host setting: %s=%s", req.Key, req.Value))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	_ = http.NewResponseController(w).Flush()
 }
 
 func (s *Server) handleGetTunnels(w http.ResponseWriter, r *http.Request) {
@@ -1777,6 +1831,7 @@ func (s *Server) handleInstallerReboot(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.st.AddAudit("INSTALL", "Initiated reboot from Live ISO installer")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	_ = http.NewResponseController(w).Flush()
 }
 
 func (s *Server) handleWoL(w http.ResponseWriter, r *http.Request) {

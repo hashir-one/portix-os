@@ -92,12 +92,16 @@ for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; 
     echo "ERROR: kernel module missing for $KVER: $mod" >&2
     exit 1
 done
-for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium plymouth parted resize2fs mkfs.vfat mkfs.ext4 grub-install unsquashfs startx nginx dockerd sshd; do
+for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox python3 plymouth parted resize2fs mkfs.vfat mkfs.ext4 grub-install unsquashfs startx nginx dockerd sshd; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
         echo "ERROR: required binary missing inside rootfs: $bin" >&2
         exit 1
     }
 done
+chroot "$RF" python3 -c "import gi; gi.require_version('Gtk', '3.0'); from gi.repository import Gtk, Gdk, GLib; import cairo" || {
+    echo "ERROR: GTK3/Cairo Python bindings missing inside rootfs" >&2
+    exit 1
+}
 for dir in /usr/lib/grub/i386-pc /usr/lib/grub/x86_64-efi; do
     [ -d "$RF$dir" ] || { echo "ERROR: required GRUB directory missing: $dir" >&2; exit 1; }
 done
@@ -150,6 +154,7 @@ install -m 0755 "$SCRIPT_DIR/portix-lid.sh" "$RF/usr/local/bin/portix-lid"
 install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-install"
 install -m 0755 "$SCRIPT_DIR/portix-boot-step.sh" "$RF/usr/local/bin/portix-boot-step"
 install -m 0755 "$SCRIPT_DIR/portix-tunnel-run.sh" "$RF/usr/local/bin/portix-tunnel-run"
+install -m 0755 "$SRV_ROOT/console/portix_console.py" "$RF/usr/local/bin/portix-console"
 
 mkdir -p "$RF/etc/acpi/events" "$RF/etc/portix" "$RF/var/lib/portix-server" \
          "$RF/var/log/portix" "$RF/var/www" "$RF/etc/nginx/sites-enabled" "$RF/etc/docker" \
@@ -306,10 +311,14 @@ cat > "$RF/usr/share/icons/default/index.theme" <<'EOF'
 Inherits=DMZ-White
 EOF
 
-# Borderless fullscreen kiosk window config for openbox
+# Borderless locked fullscreen appliance window config for openbox (no shortcut/menu escape)
 cat > "$RF/etc/xdg/openbox/rc.xml" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
+  <keyboard/>
+  <mouse>
+    <context name="Desktop"/>
+  </mouse>
   <applications>
     <application class="*">
       <decor>no</decor>
@@ -318,6 +327,16 @@ cat > "$RF/etc/xdg/openbox/rc.xml" <<'EOF'
     </application>
   </applications>
 </openbox_config>
+EOF
+
+# Cap systemd shutdown/stop timeouts globally so Power Off & Reboot never hang for 90s
+mkdir -p "$RF/etc/systemd/system.conf.d"
+cat > "$RF/etc/systemd/system.conf.d/99-portix-shutdown.conf" <<'EOF'
+[Manager]
+DefaultTimeoutStartSec=30s
+DefaultTimeoutStopSec=10s
+DefaultTimeoutAbortSec=10s
+DefaultDeviceTimeoutSec=10s
 EOF
 
 # Skip dockerd + docker.socket cleanly on Live Installer & Try Live ISO (overlay2 cannot sit on overlay root).
@@ -334,9 +353,13 @@ cat > "$RF/etc/systemd/system/greetd.service.d/99-portix-plymouth.conf" <<'EOF'
 [Unit]
 After=systemd-user-sessions.service plymouth-quit-wait.service portix-early.service
 Wants=plymouth-quit-wait.service
+
+[Service]
+TimeoutStopSec=5s
+KillMode=control-group
 EOF
 
-# greetd autologin straight into our Xorg + openbox + Chromium kiosk wrapper
+# greetd autologin straight into our Xorg + openbox + native GTK3 portix-console wrapper
 cat > "$RF/etc/greetd/config.toml" <<'EOF'
 [terminal]
 vt = 1
@@ -392,6 +415,8 @@ ExecStart=/usr/local/bin/portixosd --listen :8443 --guest-listen :8088 --db /var
 ExecStartPost=-/usr/local/bin/portix-boot-step firewall
 Restart=always
 RestartSec=2
+TimeoutStopSec=6s
+KillMode=mixed
 LimitNOFILE=65536
 Environment=PORTIX_DATA_DIR=/etc/portix
 Environment=PORTIX_VERSION=${VERSION}
@@ -404,7 +429,9 @@ EOF
 cat > "$RF/etc/systemd/system/portix-boot-console.service" <<'EOF'
 [Unit]
 Description=PortixOS Server Plymouth Step 6 (console health ready)
+Conflicts=shutdown.target
 After=portixosd.service
+Before=shutdown.target
 Wants=portixosd.service
 
 [Service]
@@ -421,11 +448,13 @@ cat > "$RF/etc/systemd/system/portix-shutdown-msg.service" <<'EOF'
 [Unit]
 Description=PortixOS Server shutdown Plymouth message
 DefaultDependencies=no
+IgnoreOnIsolate=yes
 Before=shutdown.target reboot.target halt.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/portix-boot-step --shutdown Stopping firewall, tunnels and portal...
+TimeoutStartSec=3s
+ExecStart=/usr/local/bin/portix-boot-step --shutdown "Stopping services & syncing disks..."
 
 [Install]
 WantedBy=halt.target reboot.target shutdown.target

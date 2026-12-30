@@ -65,8 +65,11 @@ func main() {
 	applier := netos.NewPolicyApplier()
 	watchdog := netos.NewWANWatchdog(*demo)
 	tracker := netos.NewCounterTracker()
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	defer shutdownCancel()
 	srv := api.NewServer(st, mon, inst, auth, *demo, *staticDir)
 	srv.SetEngines(applier, watchdog)
+	srv.SetShutdownContext(shutdownCtx)
 
 	bootNeedsApply := false
 	if *demo {
@@ -282,19 +285,24 @@ func main() {
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		close(stop)
+		shutdownCancel()
 		var shutWG sync.WaitGroup
 		shutWG.Add(2)
 		go func() {
 			defer shutWG.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_ = httpSrv.Shutdown(ctx)
+			if err := httpSrv.Shutdown(ctx); err != nil {
+				_ = httpSrv.Close()
+			}
 		}()
 		go func() {
 			defer shutWG.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			_ = guestSrv.Shutdown(ctx)
+			if err := guestSrv.Shutdown(ctx); err != nil {
+				_ = guestSrv.Close()
+			}
 		}()
 		shutWG.Wait()
 	}()
