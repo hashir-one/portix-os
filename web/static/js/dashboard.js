@@ -84,7 +84,7 @@ async function loadDashboard() {
 
     // System info
     document.getElementById('sysHostname').textContent = s.hostname || '--';
-    document.getElementById('sysPlatform').textContent = s.platform || s.os || '--';
+    document.getElementById('sysPlatform').textContent = s.os_pretty_name || s.platform || s.os || '--';
     document.getElementById('sysKernel').textContent = s.kernel || '--';
     document.getElementById('sysUptime').textContent = s.uptime || '--';
     document.getElementById('sysCPU').textContent = (s.cpu && s.cpu.model) ? s.cpu.model : ('-- (' + ((s.cpu && s.cpu.threads) || 0) + ' cores)');

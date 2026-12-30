@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -47,9 +48,13 @@ func getCachedCPUPercent() ([]float64, float64) {
 
 // SystemStats holds complete system information
 type SystemStats struct {
-	Hostname    string       `json:"hostname"`
-	OS          string       `json:"os"`
-	Platform    string       `json:"platform"`
+	Hostname     string       `json:"hostname"`
+	OS           string       `json:"os"`
+	OSPrettyName string       `json:"os_pretty_name,omitempty"`
+	OSCodename   string       `json:"os_codename,omitempty"`
+	OSVersion    string       `json:"os_version,omitempty"`
+	OSVariant    string       `json:"os_variant,omitempty"`
+	Platform     string       `json:"platform"`
 	Kernel      string       `json:"kernel"`
 	Uptime      string       `json:"uptime"`
 	UptimeSec   uint64       `json:"uptime_sec"`
@@ -127,6 +132,15 @@ func GetSystemStats() (*SystemStats, error) {
 		stats.Kernel = hostInfo.KernelVersion
 		stats.UptimeSec = hostInfo.Uptime
 		stats.Uptime = formatUptime(hostInfo.Uptime)
+	}
+	if pretty, codename, ver, variant := readPortixOSRelease("/etc/portixos-release"); pretty != "" || ver != "" {
+		stats.OSPrettyName = pretty
+		stats.OSCodename = codename
+		stats.OSVersion = ver
+		stats.OSVariant = variant
+		if pretty != "" {
+			stats.Platform = pretty
+		}
 	}
 
 	// CPU info
@@ -261,6 +275,40 @@ func GetSystemStats() (*SystemStats, error) {
 	}
 
 	return stats, nil
+}
+
+func readPortixOSRelease(path string) (prettyName, codename, version, variant string) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", "", "", ""
+	}
+	for _, raw := range strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		kv := strings.SplitN(line, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := strings.TrimSpace(kv[1])
+		if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+			v = v[1 : len(v)-1]
+		}
+		v = strings.ReplaceAll(v, `\"`, `"`)
+		switch k {
+		case "PRETTY_NAME":
+			prettyName = v
+		case "CODENAME":
+			codename = v
+		case "VERSION":
+			version = v
+		case "VARIANT":
+			variant = v
+		}
+	}
+	return prettyName, codename, version, variant
 }
 
 func formatUptime(sec uint64) string {
