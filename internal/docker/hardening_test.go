@@ -280,7 +280,7 @@ func TestInjectLowRAMRunEnvStreamsPatchedDockerfile(t *testing.T) {
 	if !strings.Contains(ps, "RUN go mod download\n") {
 		t.Fatalf("download cache layer should stay untouched:\n%s", ps)
 	}
-	if !strings.Contains(ps, "RUN export GOGC=25 GOMAXPROCS=1 GOMEMLIMIT=900MiB") {
+	if !strings.Contains(ps, "RUN export GOGC=50 GOMAXPROCS=2 GOMEMLIMIT=1400MiB") {
 		t.Fatalf("missing injected env prefix:\n%s", ps)
 	}
 	if !strings.Contains(ps, "RUN [\"go\", \"build\", \"./ignored\"]") {
@@ -317,12 +317,41 @@ func TestInjectLowRAMRunEnvStreamsPatchedDockerfile(t *testing.T) {
 	if _, err := c.BuildImageWithOptionsStreamContext(context.Background(), ctxDir, "tp-lowram:1", BuildOptions{LowRAM: true}, nil); err != nil {
 		t.Fatalf("build failed: %v", err)
 	}
-	if !strings.Contains(gotDF, "GOGC=25") {
+	if !strings.Contains(gotDF, "GOGC=50") {
 		t.Fatalf("streamed Dockerfile missing LowRAM env: %s", gotDF)
 	}
 	diskDF, _ := os.ReadFile(filepath.Join(ctxDir, "Dockerfile"))
-	if strings.Contains(string(diskDF), "GOGC=25") {
+	if strings.Contains(string(diskDF), "GOGC=50") {
 		t.Fatalf("disk Dockerfile must never be mutated!")
+	}
+}
+
+func TestBuildImageThrottlesInterleavedDownloadLogs(t *testing.T) {
+	ctxDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM python:2.7\n"), 0644)
+	var lines []string
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/json") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"sha256:ok"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(
+			`{"id":"layerA","status":"Downloading","progress":"1MB/10MB"}` + "\n" +
+				`{"id":"layerB","status":"Downloading","progress":"1MB/10MB"}` + "\n" +
+				`{"id":"layerA","status":"Downloading","progress":"2MB/10MB"}` + "\n" +
+				`{"id":"layerB","status":"Downloading","progress":"2MB/10MB"}` + "\n" +
+				`{"id":"layerA","status":"Download complete"}` + "\n",
+		))
+	})
+	if _, err := c.BuildImageWithOptionsStreamContext(context.Background(), ctxDir, "tp-throttle:1", BuildOptions{}, func(s string) {
+		lines = append(lines, s)
+	}); err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 throttled lines (layerA, layerB, layerA complete), got %d: %#v", len(lines), lines)
 	}
 }
 

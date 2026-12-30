@@ -836,7 +836,7 @@ func HostIsLowRAM() bool {
 	return false
 }
 
-const lowRAMRunPrefix = `export GOGC=25 GOMAXPROCS=1 GOMEMLIMIT=900MiB GOFLAGS="${GOFLAGS:+$GOFLAGS }-p=1" NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1024}" CARGO_BUILD_JOBS=1 MAKEFLAGS="-j1"; `
+const lowRAMRunPrefix = `export GOGC=50 GOMAXPROCS=2 GOMEMLIMIT=1400MiB GOFLAGS="${GOFLAGS:+$GOFLAGS }-p=1" NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=1280}" CARGO_BUILD_JOBS=2 MAKEFLAGS="-j2"; `
 
 func isHeavyCompileRun(cmd string) bool {
 	low := strings.ToLower(cmd)
@@ -1126,7 +1126,7 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 					}
 					patched, count := injectLowRAMRunEnv(rawDF)
 					if count > 0 && onLine != nil {
-						onLine(fmt.Sprintf("→ Low-RAM Build Mode: tuned %d compile RUN step(s) (GOGC=25, GOMAXPROCS=1, GOFLAGS=-p=1, NODE=1024MB)", count))
+						onLine(fmt.Sprintf("→ Low-RAM Build Mode: tuned %d compile RUN step(s) (GOGC=50, GOMAXPROCS=2, GOMEMLIMIT=1400MiB, GOFLAGS=-p=1, NODE=1280MB)", count))
 					}
 					hdr.Size = int64(len(patched))
 					if err := tw.WriteHeader(hdr); err != nil {
@@ -1175,7 +1175,6 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 	dec := json.NewDecoder(resp.Body)
 	var streamErr string
 	var decodeErr error
-	lastStatus := ""
 	lastStatusEmit := map[string]time.Time{}
 	buildStart := time.Now()
 	var lastActivity atomic.Int64
@@ -1234,8 +1233,9 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 			key := evt.ID + ":" + evt.Status
 			now := time.Now()
 			isNoisy := evt.Status == "Downloading" || evt.Status == "Extracting" || evt.Status == "Pushing"
-			if key != lastStatus || (isNoisy && now.Sub(lastStatusEmit[key]) >= 3*time.Second) {
-				lastStatus = key
+			last, seen := lastStatusEmit[key]
+			shouldEmit := (!isNoisy && !seen) || (isNoisy && (!seen || now.Sub(last) >= 3*time.Second))
+			if shouldEmit {
 				lastStatusEmit[key] = now
 				line := evt.Status
 				if evt.ID != "" {
