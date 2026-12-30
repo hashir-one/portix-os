@@ -143,6 +143,7 @@
                                         <input type="text" class="form-control" id="imageTag" placeholder="nginx:alpine" oninput="refreshSummary()">
                                         <div style="display:flex; gap:6px; margin-top:8px; flex-wrap:wrap;">
                                             <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('nginx:alpine','web',80)">nginx:alpine</button>
+                                            <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('jc21/nginx-proxy-manager:latest','npm',81)">nginx-proxy-manager</button>
                                             <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('traefik/whoami','whoami',80)">traefik/whoami</button>
                                             <button type="button" class="btn btn-ghost btn-sm" onclick="pickImage('redis:alpine','redis',6379)">redis:alpine</button>
                                         </div>
@@ -243,6 +244,18 @@
                                 <small style="color:var(--text-muted);">Passed to Docker build as <code>--build-arg</code> (e.g. <code>VITE_API_URL</code>, <code>NODE_ENV</code>).</small>
                             </div>
                         </div>
+
+                        <!-- Persistent Volumes Card -->
+                        <div class="card" style="margin-bottom:20px;">
+                            <div class="card-header">
+                                <h3><i data-lucide="hard-drive" style="width:17px;height:17px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>Persistent Volumes <span id="volCountBadge" class="provider-pill">0</span></h3>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="addVolumeRow()"><i data-lucide="plus" style="width:14px;height:14px;"></i> Add Mount</button>
+                            </div>
+                            <div class="card-body">
+                                <div id="volumeRows"></div>
+                                <small style="color:var(--text-muted);">Host bind mounts survive redeploys (e.g. <code>/var/lib/portix/apps/my-app/data</code> → <code>/data</code>). Leave blank for <code>nginx-proxy-manager</code> to auto-preset <code>/data</code> and <code>/etc/letsencrypt</code>.</small>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Sticky Review & Deploy Panel -->
@@ -258,6 +271,7 @@
                                 <div class="summary-kv"><span>Ports</span><code id="sumPorts">Auto → app</code></div>
                                 <div class="summary-kv"><span>Domain</span><code id="sumDomain">Local only</code></div>
                                 <div class="summary-kv"><span>Env Vars</span><code id="sumEnv">0 vars</code></div>
+                                <div class="summary-kv"><span>Volumes</span><code id="sumVols">0 mounts</code></div>
                                 <div id="deployError" style="color:#f87171; font-size:0.82rem; margin-top:10px; display:none;"></div>
                                 <button type="button" class="btn btn-primary" id="submitDeployBtn" onclick="submitDeploy()" style="width:100%; margin-top:16px; justify-content:center;">
                                     <i data-lucide="rocket" style="width:16px;height:16px;"></i> Deploy Service
@@ -283,6 +297,8 @@
         let showSecrets = false;
         let envVars = [];
         let buildArgs = [];
+        let volumes = [];
+        let volumesTouched = false;
         let deployDomainPicker = null;
 
         function escHtml(s) {
@@ -322,8 +338,38 @@
             document.getElementById('imageTag').value = img;
             if (!nameTouched) document.getElementById('serviceName').value = name;
             document.getElementById('internalPort').value = port;
+            if (!volumesTouched && img.toLowerCase().includes('nginx-proxy-manager')) {
+                const effName = (document.getElementById('serviceName').value.trim() || name);
+                volumes = [
+                    { host_path: `/var/lib/portix/apps/${effName}/data`, container_path: '/data', read_only: false },
+                    { host_path: `/var/lib/portix/apps/${effName}/letsencrypt`, container_path: '/etc/letsencrypt', read_only: false },
+                ];
+                renderVolumeRows();
+            }
             refreshSummary();
         }
+
+        function renderVolumeRows() {
+            const el = document.getElementById('volumeRows');
+            document.getElementById('volCountBadge').textContent = String(volumes.filter(v => v.host_path.trim() && v.container_path.trim()).length);
+            if (volumes.length === 0) {
+                el.innerHTML = '<div style="font-size:0.82rem; color:var(--text-muted); padding:6px 0;">No custom mounts configured.</div>';
+                refreshSummary();
+                return;
+            }
+            el.innerHTML = volumes.map((v, i) => `
+                <div class="env-row">
+                    <input class="form-control" placeholder="/var/lib/portix/apps/app/data" value="${escHtml(v.host_path)}" oninput="volumesTouched=true; volumes[${i}].host_path=this.value; refreshSummary();">
+                    <input class="form-control" placeholder="/data" value="${escHtml(v.container_path)}" oninput="volumesTouched=true; volumes[${i}].container_path=this.value; refreshSummary();">
+                    <label style="font-size:0.76rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:4px; white-space:nowrap;">
+                        <input type="checkbox" ${v.read_only ? 'checked' : ''} onchange="volumesTouched=true; volumes[${i}].read_only=this.checked;"> RO
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove volume" onclick="volumesTouched=true; volumes.splice(${i},1); renderVolumeRows();"><i data-lucide="x" style="width:14px;height:14px;"></i></button>
+                </div>`).join('');
+            lucide.createIcons();
+            refreshSummary();
+        }
+        function addVolumeRow() { volumesTouched = true; volumes.push({ host_path: '', container_path: '', read_only: false }); renderVolumeRows(); }
 
         function renderEnvRows() {
             const container = document.getElementById('envRows');
@@ -423,6 +469,8 @@
             document.getElementById('sumDomain').textContent = dom ? `https://${dom}` : 'Local only';
             const count = envVars.filter(v => v.key.trim()).length;
             document.getElementById('sumEnv').textContent = `${count} var${count === 1 ? '' : 's'}`;
+            const vcount = volumes.filter(v => v.host_path.trim() && v.container_path.trim()).length;
+            document.getElementById('sumVols').textContent = `${vcount} mount${vcount === 1 ? '' : 's'}`;
         }
 
         async function submitDeploy() {
@@ -451,6 +499,7 @@
                 restart_policy: document.getElementById('restartPolicy').value,
                 env_vars: envVars.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, secret: !!v.secret })),
                 build_args: buildArgs.filter(v => v.key.trim()).map(v => ({ key: v.key.trim(), value: v.value, secret: false })),
+                volumes: volumes.filter(v => v.host_path.trim() && v.container_path.trim()).map(v => ({ host_path: v.host_path.trim(), container_path: v.container_path.trim(), read_only: !!v.read_only })),
             };
             btn.disabled = true;
             btn.textContent = 'Starting deploy...';
@@ -474,6 +523,7 @@
         setSource(sourceType);
         renderEnvRows();
         renderBuildArgRows();
+        renderVolumeRows();
         lucide.createIcons();
     </script>
 </body>

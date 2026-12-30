@@ -89,10 +89,10 @@ func buildTarballCandidates(repoURL, branch string) ([]tarballCandidate, string,
 	return cands, host, owner, repo, nil
 }
 
-func fetchGitHubDefaultBranch(httpc *http.Client, owner, repo string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+func fetchGitHubDefaultBranch(ctx context.Context, httpc *http.Client, owner, repo string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", fmt.Sprintf("https://api.github.com/repos/%s/%s", owner, repo), nil)
+	req, err := http.NewRequestWithContext(reqCtx, "GET", fmt.Sprintf("https://api.github.com/repos/%s/%s", owner, repo), nil)
 	if err != nil {
 		return ""
 	}
@@ -115,6 +115,10 @@ func fetchGitHubDefaultBranch(httpc *http.Client, owner, repo string) string {
 }
 
 func extractTarGzStripped(r io.Reader, destDir string, onLine func(string)) (int, int64, error) {
+	return extractTarGzStrippedContext(context.Background(), r, destDir, onLine)
+}
+
+func extractTarGzStrippedContext(ctx context.Context, r io.Reader, destDir string, onLine func(string)) (int, int64, error) {
 	if err := os.MkdirAll(destDir, 0755); err != nil {
 		return 0, 0, err
 	}
@@ -131,6 +135,9 @@ func extractTarGzStripped(r io.Reader, destDir string, onLine func(string)) (int
 	lastReport := 0
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return files, totalBytes, err
+		}
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
@@ -211,10 +218,18 @@ func extractTarGzStripped(r io.Reader, destDir string, onLine func(string)) (int
 // FetchRepoStream downloads a repository into destDir without requiring an external git binary on Android.
 // It uses git CLI if present on Linux/desktop hosts for non-archive URLs, or fast pure-Go HTTPS tarballs on GitHub/GitLab/Codeberg/Bitbucket.
 func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (string, error) {
+	return FetchRepoStreamContext(context.Background(), repoURL, branch, destDir, onLine)
+}
+
+// FetchRepoStreamContext is the cancellable variant of FetchRepoStream.
+func FetchRepoStreamContext(ctx context.Context, repoURL, branch, destDir string, onLine func(string)) (string, error) {
 	emit := func(msg string) {
 		if onLine != nil {
 			onLine(msg)
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	_ = os.RemoveAll(destDir)
 	if err := os.MkdirAll(filepath.Dir(destDir), 0755); err != nil {
@@ -232,7 +247,7 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 			cloneArgs = append(cloneArgs, "--branch", branch)
 		}
 		cloneArgs = append(cloneArgs, "--", repoURL, destDir)
-		cmd := exec.Command(gitPath, cloneArgs...)
+		cmd := exec.CommandContext(ctx, gitPath, cloneArgs...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		out, err := cmd.CombinedOutput()
 		output := string(out)
@@ -259,7 +274,7 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 				cloneArgs = append(cloneArgs, "--branch", branch)
 			}
 			cloneArgs = append(cloneArgs, "--", repoURL, destDir)
-			cmd := exec.Command(gitPath, cloneArgs...)
+			cmd := exec.CommandContext(ctx, gitPath, cloneArgs...)
 			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 			out, err := cmd.CombinedOutput()
 			return string(out), err
@@ -269,9 +284,12 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 
 	var tried []string
 	tryCandidate := func(cand tarballCandidate) (bool, string, error) {
+		if err := ctx.Err(); err != nil {
+			return false, "", err
+		}
 		tried = append(tried, cand.url)
 		emit(fmt.Sprintf("→ Fetching %s archive: %s", cand.provider, cand.url))
-		req, err := http.NewRequest("GET", cand.url, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", cand.url, nil)
 		if err != nil {
 			return false, "", err
 		}
@@ -293,7 +311,7 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 		if resp.ContentLength > maxRepoArchiveBytes {
 			return false, "", fmt.Errorf("archive exceeds %d MiB limit", maxRepoArchiveBytes>>20)
 		}
-		files, totalBytes, err := extractTarGzStripped(resp.Body, destDir, emit)
+		files, totalBytes, err := extractTarGzStrippedContext(ctx, resp.Body, destDir, emit)
 		if err != nil {
 			_ = os.RemoveAll(destDir)
 			return false, "", err
@@ -315,7 +333,7 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 
 	// Smart fallback for GitHub: if requested branch (often default "main") returned 404, query repo's default_branch
 	if host == "github.com" {
-		if defBranch := fetchGitHubDefaultBranch(httpc, owner, repo); defBranch != "" && defBranch != branch {
+		if defBranch := fetchGitHubDefaultBranch(ctx, httpc, owner, repo); defBranch != "" && defBranch != branch {
 			emit(fmt.Sprintf("→ Branch %q not found — retrying repository default branch %q...", branch, defBranch))
 			ref := url.PathEscape(defBranch)
 			ok, summary, err := tryCandidate(tarballCandidate{
@@ -341,7 +359,7 @@ func FetchRepoStream(repoURL, branch, destDir string, onLine func(string)) (stri
 			cloneArgs = append(cloneArgs, "--branch", branch)
 		}
 		cloneArgs = append(cloneArgs, "--", repoURL, destDir)
-		cmd := exec.Command(gitPath, cloneArgs...)
+		cmd := exec.CommandContext(ctx, gitPath, cloneArgs...)
 		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		out, err := cmd.CombinedOutput()
 		if err == nil {

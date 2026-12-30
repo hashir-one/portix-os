@@ -38,6 +38,8 @@
         .info-box .val { font-size:0.96rem; font-weight:600; word-break:break-all; font-variant-numeric:tabular-nums; }
         .form-grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
         @media (max-width:640px) { .form-grid-2 { grid-template-columns:1fr; } }
+        .live-dot { width:8px; height:8px; border-radius:50%; background:#10b981; display:inline-block; margin-right:6px; animation:pulseLive 1.4s ease-in-out infinite; }
+        @keyframes pulseLive { 0%,100% { opacity:1; transform:scale(1); } 50% { opacity:0.35; transform:scale(0.8); } }
     </style>
 </head>
 <body>
@@ -56,7 +58,8 @@
                     <p id="appSubtitle" style="margin-top:4px; font-size:0.86rem;"></p>
                 </div>
                 <div style="display:flex; gap:8px; flex-wrap:wrap;" id="headerActions">
-                    <button class="btn btn-primary btn-sm" id="redeployBtn" onclick="triggerRedeploy('redeploy', false)"><i data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Redeploy</button>
+                    <button class="btn btn-primary btn-sm" id="redeployBtn" onclick="triggerRedeploy('redeploy', false, false)"><i data-lucide="refresh-cw" style="width:14px;height:14px;"></i> Redeploy</button>
+                    <button class="btn btn-ghost btn-sm" id="pullLatestBtn" style="display:none;" onclick="triggerRedeploy('pull_latest', false, true)"><i data-lucide="download" style="width:14px;height:14px;"></i> Pull Latest</button>
                     <button class="btn btn-ghost btn-sm" id="openSiteBtn" style="display:none;" onclick="openLiveSite()"><i data-lucide="external-link" style="width:14px;height:14px;"></i> Open Site</button>
                     <button class="btn btn-ghost btn-sm" onclick="ctAction('restart')"><i data-lucide="rotate-cw" style="width:14px;height:14px;"></i> Restart</button>
                     <button class="btn btn-ghost btn-sm" id="togglePowerBtn" onclick="togglePower()">Stop</button>
@@ -86,11 +89,15 @@
                     <div class="card" style="margin-bottom:20px;" id="liveDeployCard">
                         <div class="card-header" style="flex-wrap:wrap; gap:8px;">
                             <div>
-                                <h3 id="liveDeployTitle" style="margin:0;">Deployment Console</h3>
+                                <h3 id="liveDeployTitle" style="margin:0; display:flex; align-items:center; gap:6px; flex-wrap:wrap;">Deployment Console</h3>
                                 <small id="liveDeployStep" style="color:var(--text-secondary);">Select a deployment or click Redeploy</small>
+                                <small id="liveDeployUpdated" style="display:block; color:var(--text-muted); font-size:0.72rem; margin-top:2px;"></small>
                             </div>
-                            <div style="display:flex; align-items:center; gap:10px;">
-                                <span id="liveDeployElapsed" style="font-family:'JetBrains Mono',monospace; color:var(--accent-primary); font-size:0.86rem;">00:00</span>
+                            <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                                <span id="liveBadge" class="badge badge-info" style="display:none; align-items:center;"><span class="live-dot"></span>LIVE</span>
+                                <span id="liveDeployElapsed" style="font-family:'JetBrains Mono',monospace; color:var(--accent-primary); font-size:0.9rem; font-variant-numeric:tabular-nums;">00:00</span>
+                                <button class="btn btn-ghost btn-sm" id="backToLiveBtn" style="display:none;" onclick="resumeLiveView()">Back to Live</button>
+                                <button class="btn btn-ghost btn-sm" id="cancelDeployBtn" style="display:none; color:#f87171; border-color:rgba(239,68,68,0.4);" onclick="cancelActiveDeploy()">Cancel</button>
                                 <button class="btn btn-ghost btn-sm" onclick="copyText(document.getElementById('liveDeployLog').textContent)">Copy Log</button>
                             </div>
                         </div>
@@ -192,6 +199,13 @@
                                     <option value="no">no</option>
                                 </select>
                             </div>
+                            <div class="form-group">
+                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+                                    <label style="margin:0;">Persistent Volumes</label>
+                                    <button type="button" class="btn btn-ghost btn-sm" onclick="volumes.push({host_path:'',container_path:'',read_only:false}); renderVolumes();">+ Mount</button>
+                                </div>
+                                <div id="appVolumeRows"></div>
+                            </div>
                             <div style="display:flex; gap:8px; flex-wrap:wrap;">
                                 <button class="btn btn-ghost" onclick="saveAppSettings(false)">Save Settings</button>
                                 <button class="btn btn-primary" onclick="saveAppSettings(true)">Save & Redeploy</button>
@@ -202,7 +216,7 @@
                     <div class="card" style="border-color:rgba(239,68,68,0.35);">
                         <div class="card-header"><h3 style="color:#f87171;">Danger Zone</h3></div>
                         <div class="card-body" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">
-                            <div style="font-size:0.86rem; color:var(--text-secondary);">Removes container, Cloudflare tunnel route, port reservation, cloned repo, and deploy history.</div>
+                            <div style="font-size:0.86rem; color:var(--text-secondary);">Removes container, Cloudflare tunnel route, port reservation, and deploy history. Persistent volume folders are kept unless you confirm purging data.</div>
                             <button class="btn btn-ghost" style="color:#f87171; border-color:rgba(239,68,68,0.4);" onclick="deleteApp()">Delete Service</button>
                         </div>
                     </div>
@@ -221,8 +235,15 @@
         let sDomainPicker = null;
         let isManaged = false;
         let envVars = [];
+        let volumes = [];
+        let historyCache = [];
+        let activeDeployId = '';
+        let viewedDeployId = '';
+        let liveDeploySnap = null;
+        let serverClockOffset = 0;
         let showSecrets = false;
         let deployPoll = null;
+        let elapsedTimer = null;
         let logPoll = null;
         let autoLog = true;
 
@@ -251,20 +272,92 @@
             el.textContent = (icons[st] || '') + label;
         }
 
-        function renderDeploy(d) {
+        function badgeForDeploy(st) {
+            if (st === 'done') return 'badge-success';
+            if (st === 'failed') return 'badge-danger';
+            if (st === 'cancelled') return 'badge-warning';
+            return 'badge-info';
+        }
+
+        function stopElapsedTimer() {
+            if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
+        }
+
+        function startElapsedTimer() {
+            if (elapsedTimer) return;
+            const tick = () => {
+                if (!liveDeploySnap || liveDeploySnap.complete || viewedDeployId !== liveDeploySnap.id) {
+                    if (!liveDeploySnap || liveDeploySnap.complete) stopElapsedTimer();
+                    return;
+                }
+                const nowSec = Math.floor(Date.now() / 1000) + serverClockOffset;
+                const sec = liveDeploySnap.started_at ? Math.max(0, nowSec - liveDeploySnap.started_at) : (liveDeploySnap.elapsed_sec || 0);
+                document.getElementById('liveDeployElapsed').textContent = fmtElapsed(sec);
+                const ov = document.getElementById('latestDeployCard');
+                if (ov && liveDeploySnap) {
+                    ov.innerHTML = `<div><span class="live-dot"></span><strong>${escHtml(liveDeploySnap.status)}</strong> — ${escHtml(liveDeploySnap.step || '')} • <code>${escHtml(fmtElapsed(sec))}</code></div>`;
+                }
+            };
+            tick();
+            elapsedTimer = setInterval(tick, 1000);
+        }
+
+        function resumeLiveView() {
+            if (liveDeploySnap) renderDeploy(liveDeploySnap, false);
+        }
+
+        function renderHistoryItem(idx) {
+            if (idx >= 0 && idx < historyCache.length) {
+                const item = historyCache[idx];
+                renderDeploy(item, !!(activeDeployId && item.id !== activeDeployId));
+            }
+        }
+
+        function renderDeploy(d, isHistoricView) {
             if (!d) return;
+            viewedDeployId = d.id || '';
+            if (d.server_now) {
+                serverClockOffset = d.server_now - Math.floor(Date.now() / 1000);
+            }
+            const isLive = !d.complete;
+            if (isLive) {
+                activeDeployId = d.id || '';
+                liveDeploySnap = d;
+            }
+            const viewingOld = !!isHistoricView && activeDeployId && viewedDeployId !== activeDeployId;
+            document.getElementById('liveBadge').style.display = (isLive && !viewingOld) ? 'inline-flex' : 'none';
+            document.getElementById('backToLiveBtn').style.display = viewingOld ? 'inline-flex' : 'none';
+            document.getElementById('cancelDeployBtn').style.display = (isLive && !viewingOld) ? 'inline-flex' : 'none';
             document.getElementById('liveDeployTitle').textContent = `Deploy ${d.id || ''}`;
             document.getElementById('liveDeployStep').textContent = d.step || d.status || '';
-            document.getElementById('liveDeployElapsed').textContent = fmtElapsed(d.elapsed_sec);
+            const upd = document.getElementById('liveDeployUpdated');
+            if (upd) {
+                upd.textContent = isLive && !viewingOld
+                    ? `Live stream • last update ${new Date().toLocaleTimeString()}`
+                    : (d.complete ? 'Finished' : '');
+            }
+            const nowSec = Math.floor(Date.now() / 1000) + serverClockOffset;
+            const sec = isLive && d.started_at ? Math.max(0, nowSec - d.started_at) : (d.elapsed_sec || 0);
+            document.getElementById('liveDeployElapsed').textContent = fmtElapsed(sec);
             const st = d.steps || {};
             setStep('clone', st.clone, '1. Fetch Repo');
-            setStep('build', st.build, '2. Build Image');
+            setStep('build', st.build, appData && appData.source_type === 'image' ? '2. Pull Image' : '2. Build Image');
             setStep('start', st.start, '3. Swap App');
             setStep('health', st.health, '4. Healthcheck');
             setStep('tunnel', st.tunnel, '5. Tunnel');
             const logEl = document.getElementById('liveDeployLog');
+            const nearBottom = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 48 || !logEl.dataset.initialized;
             logEl.textContent = d.log || '(no output yet)';
-            logEl.scrollTop = logEl.scrollHeight;
+            logEl.dataset.initialized = '1';
+            if (nearBottom) logEl.scrollTop = logEl.scrollHeight;
+            if (isLive) startElapsedTimer();
+        }
+
+        async function cancelActiveDeploy() {
+            if (!activeDeployId) return;
+            const res = await API.post('/docker/deploy/' + encodeURIComponent(activeDeployId) + '/cancel', {});
+            if (res.success) showToast('Cancellation requested', 'success');
+            else showToast(res.error || 'Cancel failed', 'error');
         }
 
         async function loadApp() {
@@ -276,6 +369,7 @@
             appData = res.data.app;
             isManaged = !!res.data.managed;
             envVars = (appData.env_vars || []).map(v => ({ key: v.key, value: v.value, secret: !!v.secret }));
+            volumes = (appData.volumes || []).map(v => ({ host_path: v.host_path, container_path: v.container_path, read_only: !!v.read_only }));
             const live = appData.live_state || appData.status || 'unknown';
             const badge = document.getElementById('appStateBadge');
             badge.textContent = live;
@@ -283,6 +377,7 @@
             badge.style.background = '';
             document.getElementById('togglePowerBtn').textContent = live === 'running' ? 'Stop' : 'Start';
             document.getElementById('redeployBtn').style.display = isManaged ? 'inline-flex' : 'none';
+            document.getElementById('pullLatestBtn').style.display = (isManaged && appData.source_type === 'image') ? 'inline-flex' : 'none';
             document.getElementById('openSiteBtn').style.display = appData.tunnel_domain ? 'inline-flex' : 'none';
             document.getElementById('appSubtitle').innerHTML = (appData.tunnel_domain
                 ? `<a href="https://${escHtml(appData.tunnel_domain)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent-primary);">https://${escHtml(appData.tunnel_domain)}</a> • `
@@ -294,7 +389,7 @@
                 <div class="info-box"><div class="lbl">Ports</div><div class="val">${escHtml(appData.host_port || '—')} → ${escHtml(appData.internal_port || '—')}</div></div>
                 <div class="info-box"><div class="lbl">Container ID</div><div class="val" style="font-family:'JetBrains Mono',monospace; font-size:0.84rem;">${escHtml(appData.active_container_id || '—')}</div></div>
                 <div class="info-box"><div class="lbl">Healthcheck</div><div class="val">${escHtml(appData.health_path || '/')}</div></div>
-                <div class="info-box"><div class="lbl">Env Variables</div><div class="val">${envVars.length}</div></div>`;
+                <div class="info-box"><div class="lbl">Env / Volumes</div><div class="val">${envVars.length} / ${volumes.length}</div></div>`;
 
             // Settings form
             document.getElementById('sRepo').value = appData.repo_url || '';
@@ -313,23 +408,49 @@
                 document.getElementById('envSaveBar').style.display = 'none';
             }
             renderEnv();
+            renderVolumes();
 
             const history = res.data.history || [];
+            historyCache = history;
             if (history.length > 0) {
                 const l = history[0];
-                document.getElementById('latestDeployCard').innerHTML = `<div><strong>${escHtml(l.status)}</strong> — ${escHtml(l.step)} • <code>${escHtml(fmtElapsed(l.elapsed_sec))}</code> • ${escHtml(l.trigger)}</div>`;
+                document.getElementById('latestDeployCard').innerHTML = `<div>${!l.complete ? '<span class="live-dot"></span>' : ''}<strong>${escHtml(l.status)}</strong> — ${escHtml(l.step)} • <code>${escHtml(fmtElapsed(l.elapsed_sec))}</code> • ${escHtml(l.trigger)}</div>`;
                 document.getElementById('historyList').innerHTML = history.map((h, i) => `
-                    <div class="history-item" onclick='renderDeploy(${JSON.stringify(h).replace(/'/g,"&#39;")})'>
+                    <div class="history-item" onclick="renderHistoryItem(${i})">
                         <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
-                            <span><strong>${escHtml(h.id)}</strong> <span class="badge ${h.status==='done'?'badge-success':h.status==='failed'?'badge-danger':'badge-info'}">${escHtml(h.status)}</span></span>
+                            <span><strong>${escHtml(h.id)}</strong> <span class="badge ${badgeForDeploy(h.status)}">${!h.complete ? '<span class="live-dot"></span>' : ''}${escHtml(h.status)}</span></span>
                             <span style="font-size:0.78rem; color:var(--text-muted);">${escHtml(h.trigger)} • ${escHtml(fmtElapsed(h.elapsed_sec))} • ${new Date((h.started_at||0)*1000).toLocaleString()}</span>
                         </div>
                         <div style="font-size:0.8rem; color:var(--text-secondary); margin-top:4px;">${escHtml(h.step || '')}</div>
                     </div>`).join('');
-                if (!deployPoll) renderDeploy(history[0]);
+                // Automatically attach live polling if the newest deploy is still running (even after page refresh!)
+                if (!l.complete && !deployPoll) {
+                    renderDeploy(l, false);
+                    pollDeploy(l.id);
+                } else if (!deployPoll) {
+                    renderDeploy(l, false);
+                }
             } else {
                 document.getElementById('historyList').innerHTML = '<p style="color:var(--text-muted);">No deployments recorded yet.</p>';
             }
+            lucide.createIcons();
+        }
+
+        function renderVolumes() {
+            const box = document.getElementById('appVolumeRows');
+            if (!volumes.length) {
+                box.innerHTML = '<p style="color:var(--text-muted); font-size:0.84rem; margin:0;">No persistent volume mounts configured.</p>';
+                return;
+            }
+            box.innerHTML = volumes.map((v, i) => `
+                <div class="env-row">
+                    <input class="form-control" value="${escHtml(v.host_path)}" placeholder="/host/path" oninput="volumes[${i}].host_path=this.value;">
+                    <input class="form-control" value="${escHtml(v.container_path)}" placeholder="/container/path" oninput="volumes[${i}].container_path=this.value;">
+                    <label style="font-size:0.76rem; color:var(--text-muted); display:inline-flex; align-items:center; gap:4px; white-space:nowrap;">
+                        <input type="checkbox" ${v.read_only?'checked':''} onchange="volumes[${i}].read_only=this.checked;"> RO
+                    </label>
+                    <button type="button" class="btn btn-ghost btn-sm" aria-label="Remove mount" onclick="volumes.splice(${i},1); renderVolumes();"><i data-lucide="x" style="width:14px;height:14px;" aria-hidden="true"></i></button>
+                </div>`).join('');
             lucide.createIcons();
         }
 
@@ -371,11 +492,11 @@
         }
 
         async function saveAppSettings(andRedeploy) {
-            if (!isManaged) return;
+            if (!isManaged) return false;
             const domVal = sDomainPicker ? sDomainPicker.getFQDN() : '';
             if (domVal && sDomainPicker && !sDomainPicker.isValid()) {
                 showToast('Please fix the tunnel domain conflict or leave it blank', 'error');
-                return;
+                return false;
             }
             const res = await API.put('/docker/apps/' + encodeURIComponent(appName), {
                 repo_url: document.getElementById('sRepo').value.trim(),
@@ -388,20 +509,23 @@
                 health_path: document.getElementById('sHealth').value.trim(),
                 restart_policy: document.getElementById('sRestart').value,
                 env_vars: envVars.filter(v => v.key.trim()),
+                volumes: volumes.filter(v => v.host_path.trim() && v.container_path.trim()).map(v => ({ host_path: v.host_path.trim(), container_path: v.container_path.trim(), read_only: !!v.read_only })),
             });
-            if (!res.success) { showToast(res.error || 'Save failed', 'error'); return; }
+            if (!res.success) { showToast(res.error || 'Save failed', 'error'); return false; }
             showToast('Saved!', 'success');
-            if (andRedeploy) triggerRedeploy('redeploy', false);
+            if (andRedeploy) triggerRedeploy('redeploy', false, false);
             else loadApp();
+            return true;
         }
 
         async function saveEnvAndRollout() {
-            await saveAppSettings(false);
-            triggerRedeploy('env_update', true);
+            const ok = await saveAppSettings(false);
+            if (!ok) return;
+            triggerRedeploy('env_update', true, false);
         }
 
-        async function triggerRedeploy(trigger, skipBuild) {
-            const res = await API.post('/docker/apps/' + encodeURIComponent(appName) + '/redeploy', { trigger, skip_build: skipBuild });
+        async function triggerRedeploy(trigger, skipBuild, pullLatest) {
+            const res = await API.post('/docker/apps/' + encodeURIComponent(appName) + '/redeploy', { trigger, skip_build: !!skipBuild, pull_latest: !!pullLatest });
             if (!res.success) { showToast(res.error || 'Redeploy failed', 'error'); return; }
             switchTab('deployments');
             pollDeploy(res.data.deploy_id);
@@ -411,25 +535,42 @@
             if (deployPoll) clearInterval(deployPoll);
             const run = async () => {
                 const res = await API.get('/docker/deploy/' + encodeURIComponent(deployId) + '/status');
-                if (!res.success) return;
-                renderDeploy(res.data);
-                if (res.data.complete) {
+                if (!res.success || !res.data) return;
+                const d = res.data;
+                if (d.server_now) serverClockOffset = d.server_now - Math.floor(Date.now() / 1000);
+                liveDeploySnap = d;
+                const viewingOld = activeDeployId && viewedDeployId && viewedDeployId !== deployId && !d.complete;
+                if (!viewingOld) renderDeploy(d, false);
+                if (d.complete) {
                     clearInterval(deployPoll); deployPoll = null;
-                    showToast(res.data.status === 'done' ? `Deploy complete: ${res.data.step}` : `Deploy failed: ${res.data.step}`, res.data.status === 'done' ? 'success' : 'error');
+                    stopElapsedTimer();
+                    activeDeployId = '';
+                    document.getElementById('liveBadge').style.display = 'none';
+                    document.getElementById('cancelDeployBtn').style.display = 'none';
+                    document.getElementById('backToLiveBtn').style.display = 'none';
+                    const msg = d.status === 'done'
+                        ? `Deploy complete: ${d.step}`
+                        : (d.status === 'cancelled' ? 'Deploy cancelled' : `Deploy failed: ${d.step}`);
+                    showToast(msg, d.status === 'done' ? 'success' : 'error');
                     loadApp();
                 }
             };
             run();
-            deployPoll = setInterval(run, 1500);
+            deployPoll = setInterval(run, 1200);
         }
 
         async function loadRuntimeLogs() {
+            const el = document.getElementById('runtimeLogs');
+            if (appData && !appData.active_container_id && (appData.status === 'deploying' || !appData.live_state)) {
+                el.textContent = 'Container is not created yet — switch to the Deployments tab to watch live build output.';
+                return;
+            }
             const id = (appData && appData.active_container_id) || appName;
             const tail = document.getElementById('logTailSelect').value;
             const res = await API.get(`/docker/containers/${encodeURIComponent(id)}/logs?tail=${tail}`);
-            const el = document.getElementById('runtimeLogs');
+            const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 48;
             el.textContent = res.success ? (res.data.logs || '(no logs yet)') : ('Error: ' + (res.error || 'unavailable'));
-            el.scrollTop = el.scrollHeight;
+            if (nearBottom) el.scrollTop = el.scrollHeight;
         }
         function toggleAutoLog() {
             autoLog = !autoLog;
@@ -452,7 +593,11 @@
         }
         async function deleteApp() {
             if (!confirm(`Delete service "${appName}" permanently?`)) return;
-            const res = await API.delete('/docker/apps/' + encodeURIComponent(appName));
+            let purge = false;
+            if (volumes.length > 0) {
+                purge = confirm(`Also permanently DELETE host volume data (${volumes.length} mount(s))? Click Cancel to keep data safely.`);
+            }
+            const res = await API.delete('/docker/apps/' + encodeURIComponent(appName) + (purge ? '?purge_data=true' : ''));
             if (res.success) { showToast('Deleted ' + appName, 'success'); window.location.href = '/docker'; }
             else showToast(res.error || 'Delete failed', 'error');
         }

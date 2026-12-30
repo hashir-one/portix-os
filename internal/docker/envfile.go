@@ -2,9 +2,120 @@ package docker
 
 import (
 	"fmt"
+	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
+
+// VolumeMount describes a persistent host bind mount attached to a container.
+type VolumeMount struct {
+	HostPath      string `json:"host_path"`
+	ContainerPath string `json:"container_path"`
+	ReadOnly      bool   `json:"read_only,omitempty"`
+}
+
+var blockedHostMountPrefixes = []string{
+	"/boot",
+	"/efs",
+	"/proc",
+	"/sys",
+	"/dev",
+	"/root/.ssh",
+	"/etc/shadow",
+	"/etc/passwd",
+	"/etc/portix",
+	"/var/run/docker.sock",
+}
+
+// ValidateVolumeMounts verifies host and container paths are safe, absolute, and unique.
+func ValidateVolumeMounts(mounts []VolumeMount) error {
+	seenContainer := map[string]bool{}
+	for i, m := range mounts {
+		hp := strings.TrimSpace(m.HostPath)
+		cp := strings.TrimSpace(m.ContainerPath)
+		if hp == "" || cp == "" {
+			return fmt.Errorf("volume #%d requires both host_path and container_path", i+1)
+		}
+		if strings.ContainsAny(hp+cp, "\x00\r\n:") {
+			return fmt.Errorf("volume #%d contains invalid characters (':', newline, or NUL)", i+1)
+		}
+		if !strings.HasPrefix(hp, "/") || !strings.HasPrefix(cp, "/") {
+			return fmt.Errorf("volume #%d paths must be absolute (start with '/')", i+1)
+		}
+		hpClean := path.Clean(hp)
+		cpClean := path.Clean(cp)
+		if hpClean == "/" || hpClean == "/etc" {
+			return fmt.Errorf("volume #%d host path %q is blocked for security", i+1, hp)
+		}
+		if cpClean == "/" {
+			return fmt.Errorf("volume #%d container path cannot be '/'", i+1)
+		}
+		for _, seg := range strings.Split(hp, "/") {
+			if seg == ".." {
+				return fmt.Errorf("volume #%d host path %q must not contain '..'", i+1, hp)
+			}
+		}
+		for _, seg := range strings.Split(cp, "/") {
+			if seg == ".." {
+				return fmt.Errorf("volume #%d container path %q must not contain '..'", i+1, cp)
+			}
+		}
+		for _, prefix := range blockedHostMountPrefixes {
+			if hpClean == prefix || strings.HasPrefix(hpClean, prefix+"/") {
+				return fmt.Errorf("volume #%d host path %q is blocked for security", i+1, hp)
+			}
+		}
+		if seenContainer[cpClean] {
+			return fmt.Errorf("duplicate container volume mount path %q", cpClean)
+		}
+		seenContainer[cpClean] = true
+	}
+	return nil
+}
+
+// DefaultVolumesForImage returns sensible persistent volume presets for known stateful images.
+func DefaultVolumesForImage(appsDir, appName, image string) []VolumeMount {
+	low := strings.ToLower(strings.TrimSpace(image))
+	if strings.Contains(low, "nginx-proxy-manager") {
+		base := path.Join(filepath.ToSlash(appsDir), appName)
+		return []VolumeMount{
+			{HostPath: path.Join(base, "data"), ContainerPath: "/data"},
+			{HostPath: path.Join(base, "letsencrypt"), ContainerPath: "/etc/letsencrypt"},
+		}
+	}
+	return nil
+}
+
+// ValidateImageRef checks basic safety of a Docker image reference string.
+func ValidateImageRef(image string) error {
+	ref := strings.TrimSpace(image)
+	if ref == "" {
+		return fmt.Errorf("docker image is required")
+	}
+	if len(ref) > 255 {
+		return fmt.Errorf("docker image reference is too long")
+	}
+	if strings.HasPrefix(ref, "-") {
+		return fmt.Errorf("docker image reference must not start with '-'")
+	}
+	for _, ch := range ref {
+		if ch <= 0x20 || ch == 0x7f {
+			return fmt.Errorf("docker image reference must not contain whitespace or control characters")
+		}
+	}
+	return nil
+}
+
+// ValidateRestartPolicy checks that a container restart policy is allowlisted.
+func ValidateRestartPolicy(policy string) error {
+	switch strings.TrimSpace(policy) {
+	case "", "no", "always", "unless-stopped", "on-failure":
+		return nil
+	default:
+		return fmt.Errorf("invalid restart_policy %q (use unless-stopped, always, on-failure, or no)", policy)
+	}
+}
 
 // EnvVar represents a single environment variable or build arg.
 type EnvVar struct {

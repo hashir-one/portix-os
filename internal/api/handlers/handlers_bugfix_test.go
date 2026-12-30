@@ -15,12 +15,16 @@ import (
 func TestSettingsValidationAndUpdate(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tmp := t.TempDir()
-	orig := *config.Get()
-	t.Cleanup(func() {
-		cfg := config.Get()
-		*cfg = orig
-	})
 	cfg := config.Get()
+	origDataDir := cfg.DataDir
+	origExpiry := cfg.SessionExpiry
+	origDirect := cfg.AllowDirectAccess
+	t.Cleanup(func() {
+		c := config.Get()
+		c.DataDir = origDataDir
+		c.SessionExpiry = origExpiry
+		c.AllowDirectAccess = origDirect
+	})
 	cfg.DataDir = tmp
 	cfg.SessionExpiry = 24
 	cfg.AllowDirectAccess = false

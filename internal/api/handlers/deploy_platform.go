@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,29 +24,90 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+const minDeployFreeBytes uint64 = 512 << 20 // 512 MiB
+
 // DeployApp represents a persistent PaaS service definition stored in SQLite (Heroku/Koyeb style).
 type DeployApp struct {
-	ID                int             `json:"id"`
-	Name              string          `json:"name"`
-	SourceType        string          `json:"source_type"` // "git" | "image"
-	RepoURL           string          `json:"repo_url"`
-	Branch            string          `json:"branch"`
-	DockerfilePath    string          `json:"dockerfile_path"`
-	BuildContext      string          `json:"build_context"`
-	ImageTag          string          `json:"image_tag"`
-	HostPort          int             `json:"host_port"`
-	InternalPort      int             `json:"internal_port"`
-	TunnelDomain      string          `json:"tunnel_domain"`
-	EnvVars           []docker.EnvVar `json:"env_vars"`
-	BuildArgs         []docker.EnvVar `json:"build_args"`
-	HealthPath        string          `json:"health_path"`
-	RestartPolicy     string          `json:"restart_policy"`
-	ActiveContainerID string          `json:"active_container_id"`
-	Status            string          `json:"status"`
-	LiveState         string          `json:"live_state,omitempty"`
-	LastDeployID      string          `json:"last_deploy_id"`
-	CreatedAt         string          `json:"created_at"`
-	UpdatedAt         string          `json:"updated_at"`
+	ID                int                  `json:"id"`
+	Name              string               `json:"name"`
+	SourceType        string               `json:"source_type"` // "git" | "image"
+	RepoURL           string               `json:"repo_url"`
+	Branch            string               `json:"branch"`
+	DockerfilePath    string               `json:"dockerfile_path"`
+	BuildContext      string               `json:"build_context"`
+	ImageTag          string               `json:"image_tag"`
+	HostPort          int                  `json:"host_port"`
+	InternalPort      int                  `json:"internal_port"`
+	TunnelDomain      string               `json:"tunnel_domain"`
+	EnvVars           []docker.EnvVar      `json:"env_vars"`
+	BuildArgs         []docker.EnvVar      `json:"build_args"`
+	Volumes           []docker.VolumeMount `json:"volumes"`
+	HealthPath        string               `json:"health_path"`
+	RestartPolicy     string               `json:"restart_policy"`
+	ActiveContainerID string               `json:"active_container_id"`
+	Status            string               `json:"status"`
+	LiveState         string               `json:"live_state,omitempty"`
+	LastDeployID      string               `json:"last_deploy_id"`
+	CreatedAt         string               `json:"created_at"`
+	UpdatedAt         string               `json:"updated_at"`
+}
+
+func validateRelPath(label, raw string) error {
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "." {
+		return nil
+	}
+	if strings.ContainsAny(s, "\x00\r\n") {
+		return fmt.Errorf("invalid %s: control character", label)
+	}
+	clean := filepath.Clean(filepath.FromSlash(s))
+	if filepath.IsAbs(clean) || strings.HasPrefix(clean, "..") {
+		return fmt.Errorf("invalid %s %q: must be relative inside the repository", label, raw)
+	}
+	return nil
+}
+
+func recoverStaleDeploys() {
+	db := database.DB()
+	if db == nil {
+		return
+	}
+	_, _ = db.Exec(`
+		UPDATE deploy_history
+		SET status='failed', step='Interrupted by server restart', error='Interrupted by server restart', complete=1
+		WHERE complete = 0
+	`)
+	_, _ = db.Exec(`
+		UPDATE deploy_apps
+		SET status='failed', updated_at=CURRENT_TIMESTAMP
+		WHERE status = 'deploying'
+	`)
+}
+
+func upsertDockerAppRow(containerID, name, domain string, hostPort, internalPort int, image, status string, volumes []docker.VolumeMount) error {
+	db := database.DB()
+	if db == nil {
+		return nil
+	}
+	volsJSON, _ := json.Marshal(volumes)
+	if len(volumes) == 0 {
+		volsJSON = []byte("[]")
+	}
+	_, err := db.Exec(`
+		INSERT INTO docker_apps (container_id, name, domain, mapped_port, internal_port, image, status, volumes, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(name) DO UPDATE SET
+			container_id=excluded.container_id,
+			domain=excluded.domain,
+			mapped_port=excluded.mapped_port,
+			internal_port=excluded.internal_port,
+			image=excluded.image,
+			status=excluded.status,
+			volumes=excluded.volumes,
+			updated_at=CURRENT_TIMESTAMP`,
+		containerID, name, domain, hostPort, internalPort, image, status, string(volsJSON),
+	)
+	return err
 }
 
 func saveDeployHistory(s *DeployStatus, appName, trigger, ref, imageTag string) {
@@ -115,6 +179,10 @@ func listDeployHistoryForApp(appName string, limit int) []map[string]any {
 func upsertDeployApp(app *DeployApp) error {
 	envBytes, _ := json.Marshal(app.EnvVars)
 	baBytes, _ := json.Marshal(app.BuildArgs)
+	volBytes, _ := json.Marshal(app.Volumes)
+	if len(app.Volumes) == 0 {
+		volBytes = []byte("[]")
+	}
 	if app.DockerfilePath == "" {
 		app.DockerfilePath = "Dockerfile"
 	}
@@ -129,8 +197,8 @@ func upsertDeployApp(app *DeployApp) error {
 	}
 	_, err := database.DB().Exec(`
 		INSERT INTO deploy_apps
-		(name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, health_path, restart_policy, active_container_id, status, last_deploy_id, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+		(name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, volumes_json, health_path, restart_policy, active_container_id, status, last_deploy_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
 		ON CONFLICT(name) DO UPDATE SET
 			source_type=excluded.source_type,
 			repo_url=excluded.repo_url,
@@ -143,6 +211,7 @@ func upsertDeployApp(app *DeployApp) error {
 			tunnel_domain=excluded.tunnel_domain,
 			env_json=excluded.env_json,
 			build_args_json=excluded.build_args_json,
+			volumes_json=excluded.volumes_json,
 			health_path=excluded.health_path,
 			restart_policy=excluded.restart_policy,
 			active_container_id=excluded.active_container_id,
@@ -151,19 +220,19 @@ func upsertDeployApp(app *DeployApp) error {
 			updated_at=CURRENT_TIMESTAMP`,
 		app.Name, app.SourceType, app.RepoURL, app.Branch, app.DockerfilePath, app.BuildContext,
 		app.ImageTag, app.HostPort, app.InternalPort, app.TunnelDomain, string(envBytes), string(baBytes),
-		app.HealthPath, app.RestartPolicy, app.ActiveContainerID, app.Status, app.LastDeployID,
+		string(volBytes), app.HealthPath, app.RestartPolicy, app.ActiveContainerID, app.Status, app.LastDeployID,
 	)
 	return err
 }
 
 func getDeployApp(name string) (*DeployApp, error) {
 	var app DeployApp
-	var envJSON, baJSON string
+	var envJSON, baJSON, volJSON string
 	err := database.DB().QueryRow(`
-		SELECT id, name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, health_path, restart_policy, active_container_id, status, last_deploy_id, created_at, updated_at
+		SELECT id, name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, COALESCE(volumes_json, '[]'), health_path, restart_policy, active_container_id, status, last_deploy_id, created_at, updated_at
 		FROM deploy_apps WHERE name = ?`, name).Scan(
 		&app.ID, &app.Name, &app.SourceType, &app.RepoURL, &app.Branch, &app.DockerfilePath, &app.BuildContext,
-		&app.ImageTag, &app.HostPort, &app.InternalPort, &app.TunnelDomain, &envJSON, &baJSON,
+		&app.ImageTag, &app.HostPort, &app.InternalPort, &app.TunnelDomain, &envJSON, &baJSON, &volJSON,
 		&app.HealthPath, &app.RestartPolicy, &app.ActiveContainerID, &app.Status, &app.LastDeployID,
 		&app.CreatedAt, &app.UpdatedAt,
 	)
@@ -172,11 +241,15 @@ func getDeployApp(name string) (*DeployApp, error) {
 	}
 	_ = json.Unmarshal([]byte(envJSON), &app.EnvVars)
 	_ = json.Unmarshal([]byte(baJSON), &app.BuildArgs)
+	_ = json.Unmarshal([]byte(volJSON), &app.Volumes)
 	if app.EnvVars == nil {
 		app.EnvVars = []docker.EnvVar{}
 	}
 	if app.BuildArgs == nil {
 		app.BuildArgs = []docker.EnvVar{}
+	}
+	if app.Volumes == nil {
+		app.Volumes = []docker.VolumeMount{}
 	}
 	return &app, nil
 }
@@ -204,7 +277,7 @@ func (h *DockerHandler) ParseEnv(c *gin.Context) {
 // ListApps returns all managed PaaS apps merged with live Docker container state.
 func (h *DockerHandler) ListApps(c *gin.Context) {
 	rows, err := database.DB().Query(`
-		SELECT id, name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, health_path, restart_policy, active_container_id, status, last_deploy_id, created_at, updated_at
+		SELECT id, name, source_type, repo_url, branch, dockerfile_path, build_context, image_tag, host_port, internal_port, tunnel_domain, env_json, build_args_json, COALESCE(volumes_json, '[]'), health_path, restart_policy, active_container_id, status, last_deploy_id, created_at, updated_at
 		FROM deploy_apps ORDER BY updated_at DESC`)
 	if err != nil {
 		httputil.Error(c, http.StatusInternalServerError, err.Error())
@@ -215,10 +288,10 @@ func (h *DockerHandler) ListApps(c *gin.Context) {
 	apps := []DeployApp{}
 	for rows.Next() {
 		var app DeployApp
-		var envJSON, baJSON string
+		var envJSON, baJSON, volJSON string
 		if err := rows.Scan(
 			&app.ID, &app.Name, &app.SourceType, &app.RepoURL, &app.Branch, &app.DockerfilePath, &app.BuildContext,
-			&app.ImageTag, &app.HostPort, &app.InternalPort, &app.TunnelDomain, &envJSON, &baJSON,
+			&app.ImageTag, &app.HostPort, &app.InternalPort, &app.TunnelDomain, &envJSON, &baJSON, &volJSON,
 			&app.HealthPath, &app.RestartPolicy, &app.ActiveContainerID, &app.Status, &app.LastDeployID,
 			&app.CreatedAt, &app.UpdatedAt,
 		); err != nil {
@@ -226,10 +299,21 @@ func (h *DockerHandler) ListApps(c *gin.Context) {
 		}
 		_ = json.Unmarshal([]byte(envJSON), &app.EnvVars)
 		_ = json.Unmarshal([]byte(baJSON), &app.BuildArgs)
+		_ = json.Unmarshal([]byte(volJSON), &app.Volumes)
+		if app.Volumes == nil {
+			app.Volumes = []docker.VolumeMount{}
+		}
 		apps = append(apps, app)
 	}
 
-	// Merge live state from Docker when reachable
+	// Merge live state from Docker & in-memory active deploys
+	activeDeploysMu.Lock()
+	for i := range apps {
+		if _, busy := activeAppDeploys[apps[i].Name]; busy {
+			apps[i].Status = "deploying"
+		}
+	}
+	activeDeploysMu.Unlock()
 	if off, _ := h.dockerUnavailableReason(); !off {
 		if cts, err := h.client.ListContainers(true); err == nil {
 			stateByName := map[string]string{}
@@ -302,11 +386,35 @@ func (h *DockerHandler) GetApp(c *gin.Context) {
 		}
 	}
 
+	history := listDeployHistoryForApp(app.Name, 25)
+	// Merge live in-memory snapshot so page refreshes show instant logs & clock with zero flush lag.
+	deploysMu.RLock()
+	for i := range history {
+		idStr, _ := history[i]["id"].(string)
+		if liveS, ok := deploys[idStr]; ok {
+			snap := snapshotFromStatus(liveS)
+			history[i]["status"] = snap.Status
+			history[i]["step"] = snap.Step
+			history[i]["steps"] = snap.Steps
+			history[i]["log"] = snap.Log
+			history[i]["error"] = snap.Error
+			history[i]["container_id"] = snap.ContainerID
+			history[i]["tunnel_status"] = snap.TunnelStatus
+			history[i]["elapsed_sec"] = snap.ElapsedSec
+			history[i]["server_now"] = snap.ServerNow
+			history[i]["complete"] = snap.Complete
+			if !snap.Complete {
+				app.Status = "deploying"
+			}
+		}
+	}
+	deploysMu.RUnlock()
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
 			"app":     app,
-			"history": listDeployHistoryForApp(app.Name, 25),
+			"history": history,
 			"managed": true,
 		},
 	})
@@ -321,40 +429,70 @@ func (h *DockerHandler) UpdateApp(c *gin.Context) {
 		return
 	}
 	var req struct {
-		RepoURL        *string         `json:"repo_url"`
-		Branch         *string         `json:"branch"`
-		DockerfilePath *string         `json:"dockerfile_path"`
-		BuildContext   *string         `json:"build_context"`
-		ImageTag       *string         `json:"image_tag"`
-		HostPort       *int            `json:"host_port"`
-		InternalPort   *int            `json:"internal_port"`
-		TunnelDomain   *string         `json:"tunnel_domain"`
-		HealthPath     *string         `json:"health_path"`
-		RestartPolicy  *string         `json:"restart_policy"`
-		EnvVars        []docker.EnvVar `json:"env_vars"`
-		BuildArgs      []docker.EnvVar `json:"build_args"`
+		RepoURL        *string              `json:"repo_url"`
+		Branch         *string              `json:"branch"`
+		DockerfilePath *string              `json:"dockerfile_path"`
+		BuildContext   *string              `json:"build_context"`
+		ImageTag       *string              `json:"image_tag"`
+		HostPort       *int                 `json:"host_port"`
+		InternalPort   *int                 `json:"internal_port"`
+		TunnelDomain   *string              `json:"tunnel_domain"`
+		HealthPath     *string              `json:"health_path"`
+		RestartPolicy  *string              `json:"restart_policy"`
+		EnvVars        []docker.EnvVar      `json:"env_vars"`
+		BuildArgs      []docker.EnvVar      `json:"build_args"`
+		Volumes        []docker.VolumeMount `json:"volumes"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httputil.Error(c, http.StatusBadRequest, "Invalid request body")
 		return
 	}
 	if req.RepoURL != nil {
-		app.RepoURL = strings.TrimSpace(*req.RepoURL)
+		u := strings.TrimSpace(*req.RepoURL)
+		if u != "" {
+			if err := validate.RepoURL(u); err != nil {
+				httputil.Error(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		app.RepoURL = u
 	}
 	if req.Branch != nil {
 		app.Branch = strings.TrimSpace(*req.Branch)
 	}
 	if req.DockerfilePath != nil {
-		app.DockerfilePath = strings.TrimSpace(*req.DockerfilePath)
+		df := strings.TrimSpace(*req.DockerfilePath)
+		if err := validateRelPath("dockerfile_path", df); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		app.DockerfilePath = df
 	}
 	if req.BuildContext != nil {
-		app.BuildContext = strings.TrimSpace(*req.BuildContext)
+		bc := strings.TrimSpace(*req.BuildContext)
+		if err := validateRelPath("build_context", bc); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		app.BuildContext = bc
 	}
 	if req.ImageTag != nil {
-		app.ImageTag = strings.TrimSpace(*req.ImageTag)
+		img := strings.TrimSpace(*req.ImageTag)
+		if img != "" {
+			if err := docker.ValidateImageRef(img); err != nil {
+				httputil.Error(c, http.StatusBadRequest, err.Error())
+				return
+			}
+		}
+		app.ImageTag = img
 	}
-	if req.HostPort != nil && *req.HostPort > 0 {
+	oldPort := app.HostPort
+	if req.HostPort != nil && *req.HostPort > 0 && *req.HostPort != app.HostPort {
 		if err := validate.PortNumber(*req.HostPort); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := portmanager.Get().CheckHostPortConflict(*req.HostPort, app.Name, true); err != nil {
 			httputil.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -401,7 +539,12 @@ func (h *DockerHandler) UpdateApp(c *gin.Context) {
 		app.HealthPath = hp
 	}
 	if req.RestartPolicy != nil {
-		app.RestartPolicy = *req.RestartPolicy
+		rp := strings.TrimSpace(*req.RestartPolicy)
+		if err := docker.ValidateRestartPolicy(rp); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		app.RestartPolicy = rp
 	}
 	if req.EnvVars != nil {
 		app.EnvVars = req.EnvVars
@@ -409,9 +552,24 @@ func (h *DockerHandler) UpdateApp(c *gin.Context) {
 	if req.BuildArgs != nil {
 		app.BuildArgs = req.BuildArgs
 	}
+	if req.Volumes != nil {
+		if err := docker.ValidateVolumeMounts(req.Volumes); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		app.Volumes = req.Volumes
+	}
 	if err := upsertDeployApp(app); err != nil {
 		httputil.Error(c, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if oldPort != app.HostPort {
+		if oldPort > 0 && !portmanager.IsReservedPort(oldPort) {
+			_ = portmanager.Get().Release(oldPort)
+		}
+		if app.HostPort > 0 {
+			_ = portmanager.Get().ReserveSpecific(app.HostPort, "docker", 0)
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "App settings saved", "data": app})
 }
@@ -429,8 +587,9 @@ func (h *DockerHandler) RedeployApp(c *gin.Context) {
 		return
 	}
 	var req struct {
-		Trigger string `json:"trigger"`
-		SkipBuild bool `json:"skip_build"`
+		Trigger    string `json:"trigger"`
+		SkipBuild  bool   `json:"skip_build"`
+		PullLatest bool   `json:"pull_latest"`
 	}
 	_ = c.ShouldBindJSON(&req)
 	trigger := strings.TrimSpace(req.Trigger)
@@ -438,7 +597,11 @@ func (h *DockerHandler) RedeployApp(c *gin.Context) {
 		trigger = "redeploy"
 	}
 
-	deployID := h.launchDeployJob(app, trigger, req.SkipBuild)
+	deployID, err := h.launchDeployJob(app, trigger, req.SkipBuild, req.PullLatest)
+	if err != nil {
+		httputil.Error(c, http.StatusConflict, err.Error())
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
@@ -450,9 +613,25 @@ func (h *DockerHandler) RedeployApp(c *gin.Context) {
 	})
 }
 
+// CancelDeploy cancels an active asynchronous deployment cleanly.
+func (h *DockerHandler) CancelDeploy(c *gin.Context) {
+	id := c.Param("id")
+	activeDeploysMu.Lock()
+	cancelFn, ok := activeDeployCancels[id]
+	activeDeploysMu.Unlock()
+	if !ok {
+		httputil.Error(c, http.StatusNotFound, "Active deployment not found or already finished")
+		return
+	}
+	cancelFn()
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "Cancellation requested"})
+}
+
 // DeleteApp tears down container, port forward, Cloudflare tunnel rule, cloned repo files, and SQLite rows.
+// Persistent host volume directories are preserved unless ?purge_data=true is supplied.
 func (h *DockerHandler) DeleteApp(c *gin.Context) {
 	name := c.Param("name")
+	purgeData := c.Query("purge_data") == "true"
 	app, _ := getDeployApp(name)
 	var domain string
 	var cid string
@@ -479,26 +658,47 @@ func (h *DockerHandler) DeleteApp(c *gin.Context) {
 			_ = docker.GetVMManager().RemoveHostFwd(port)
 		}
 	}
-	if port > 0 {
+	if port > 0 && !portmanager.IsReservedPort(port) {
 		_ = portmanager.Get().Release(port)
 	}
 	_, _ = database.DB().Exec("DELETE FROM docker_apps WHERE name = ?", name)
 	_, _ = database.DB().Exec("DELETE FROM deploy_apps WHERE name = ?", name)
 	_, _ = database.DB().Exec("DELETE FROM deploy_history WHERE app_name = ?", name)
-	_ = os.RemoveAll(filepath.Join(config.Get().AppsDir, name))
+	// Preserve persistent bind-mount data for image apps (e.g. NPM /data & /letsencrypt) unless purge_data=true.
+	if purgeData || (app != nil && app.SourceType == "git" && len(app.Volumes) == 0) {
+		_ = os.RemoveAll(filepath.Join(config.Get().AppsDir, name))
+	}
 
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "App deleted: " + name})
 }
 
-func (h *DockerHandler) launchDeployJob(app *DeployApp, trigger string, skipBuild bool) string {
+func (h *DockerHandler) launchDeployJob(app *DeployApp, trigger string, skipBuild, pullLatest bool) (string, error) {
+	activeDeploysMu.Lock()
+	if existingID, busy := activeAppDeploys[app.Name]; busy {
+		activeDeploysMu.Unlock()
+		return "", fmt.Errorf("a deployment is already running for %q (%s)", app.Name, existingID)
+	}
+
 	deployID := fmt.Sprintf("deploy-%s-%d", app.Name, time.Now().Unix())
+	ctx, cancel := context.WithCancel(context.Background())
+	activeAppDeploys[app.Name] = deployID
+	activeDeployCancels[deployID] = cancel
+	activeDeploysMu.Unlock()
+
 	tunnelStep := "skipped"
 	if app.TunnelDomain != "" {
 		tunnelStep = "pending"
 	}
 	cloneStep := "pending"
 	buildStep := "pending"
-	if app.SourceType == "image" || skipBuild {
+	if app.SourceType == "image" {
+		cloneStep = "skipped"
+		if pullLatest {
+			buildStep = "pending"
+		} else {
+			buildStep = "skipped"
+		}
+	} else if skipBuild {
 		cloneStep = "skipped"
 		buildStep = "skipped"
 	}
@@ -522,18 +722,72 @@ func (h *DockerHandler) launchDeployJob(app *DeployApp, trigger string, skipBuil
 	}
 	setDeployStatus(deployID, status)
 
-	app.LastDeployID = deployID
-	app.Status = "deploying"
-	_ = upsertDeployApp(app)
-	saveDeployHistory(status, app.Name, trigger, ref, app.ImageTag)
+	appCopy := *app
+	appCopy.LastDeployID = deployID
+	appCopy.Status = "deploying"
+	_ = upsertDeployApp(&appCopy)
+	saveDeployHistory(status, appCopy.Name, trigger, ref, appCopy.ImageTag)
 
-	go h.runPaaSDeploy(deployID, app, trigger, ref, skipBuild)
-	return deployID
+	go h.runPaaSDeploy(ctx, deployID, &appCopy, trigger, ref, skipBuild, pullLatest)
+	return deployID, nil
 }
 
-func waitHTTPHealthcheck(port int, healthPath string, timeout time.Duration, onLine func(string)) bool {
+func checkDeployDiskSpace(onLine func(string)) error {
+	checked := map[string]bool{}
+	paths := []string{config.Get().AppsDir, "/var/lib/docker", "/var/lib/containerd-fuse-overlayfs"}
+	for _, p := range paths {
+		if p == "" || checked[p] {
+			continue
+		}
+		if _, err := os.Stat(p); err != nil {
+			continue
+		}
+		checked[p] = true
+		total, _, free, err := getDiskUsage(p)
+		if err != nil || total == 0 {
+			continue
+		}
+		if free < minDeployFreeBytes {
+			return fmt.Errorf("insufficient disk space on %s: %.0f MiB free (need at least %d MiB). Clean unused images/logs in Storage/Cleanup first",
+				p, float64(free)/(1024*1024), minDeployFreeBytes>>20)
+		}
+		if onLine != nil {
+			onLine(fmt.Sprintf("→ Disk check %s: %.1f GiB free", p, float64(free)/(1024*1024*1024)))
+		}
+	}
+	return nil
+}
+
+func (h *DockerHandler) pruneOldAppTags(appName, keepTag string, onLine func(string)) {
+	prefix := "tp-" + appName + ":"
+	imgs, err := h.client.ListImages()
+	if err != nil {
+		return
+	}
+	type taggedImg struct {
+		tag     string
+		created int64
+	}
+	var matches []taggedImg
+	for _, img := range imgs {
+		for _, t := range img.Tags {
+			if strings.HasPrefix(t, prefix) && t != keepTag {
+				matches = append(matches, taggedImg{tag: t, created: img.Created})
+			}
+		}
+	}
+	sort.Slice(matches, func(i, j int) bool { return matches[i].created > matches[j].created })
+	// Keep keepTag + 1 most recent prior tag for fast rollback; remove older ones.
+	for i := 1; i < len(matches); i++ {
+		if err := h.client.RemoveImage(matches[i].tag); err == nil && onLine != nil {
+			onLine("→ Pruned old image tag: " + matches[i].tag)
+		}
+	}
+}
+
+func waitHTTPHealthcheckWithState(ctx context.Context, client *docker.Client, containerID string, port int, healthPath string, timeout time.Duration, onLine func(string)) (healthy bool, crashed bool, exitCode int, crashLogs string) {
 	if port <= 0 {
-		return true
+		return true, false, 0, ""
 	}
 	if healthPath == "" {
 		healthPath = "/"
@@ -546,33 +800,86 @@ func waitHTTPHealthcheck(port int, healthPath string, timeout time.Duration, onL
 	deadline := time.Now().Add(timeout)
 	attempt := 0
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return false, false, 0, ""
+		}
 		attempt++
-		resp, err := httpc.Get(url)
+		// Verify container is still alive before / while probing HTTP.
+		if client != nil && containerID != "" {
+			if running, st, ec, _, ierr := client.InspectContainerState(containerID); ierr == nil && !running {
+				logs, _ := client.GetContainerLogs(containerID, 40)
+				if onLine != nil {
+					onLine(fmt.Sprintf("✗ Container exited during startup (state=%s, exit=%d)", st, ec))
+				}
+				return false, true, ec, logs
+			}
+		}
+		req, _ := http.NewRequestWithContext(ctx, "GET", url, nil)
+		resp, err := httpc.Do(req)
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 				if onLine != nil {
 					onLine(fmt.Sprintf("✓ Healthcheck passed: %s → HTTP %d (attempt %d)", healthPath, resp.StatusCode, attempt))
 				}
-				return true
+				return true, false, 0, ""
 			}
 			// App is listening and returned 404/401/403 (e.g. API server with no root route)
 			if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 404 {
 				if onLine != nil {
 					onLine(fmt.Sprintf("✓ App listening on port %d (%s → HTTP %d)", port, healthPath, resp.StatusCode))
 				}
-				return true
+				return true, false, 0, ""
 			}
 		}
-		time.Sleep(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return false, false, 0, ""
+		case <-time.After(2 * time.Second):
+		}
+	}
+	// Final liveness check at timeout boundary.
+	if client != nil && containerID != "" {
+		if running, st, ec, _, ierr := client.InspectContainerState(containerID); ierr == nil && !running {
+			logs, _ := client.GetContainerLogs(containerID, 40)
+			if onLine != nil {
+				onLine(fmt.Sprintf("✗ Container exited before becoming healthy (state=%s, exit=%d)", st, ec))
+			}
+			return false, true, ec, logs
+		}
 	}
 	if onLine != nil {
-		onLine(fmt.Sprintf("⚠ Healthcheck timed out after %s on %s (container may still be initializing)", timeout, url))
+		onLine(fmt.Sprintf("⚠ Healthcheck timed out after %s on %s (container still running)", timeout, url))
+	}
+	return false, false, 0, ""
+}
+
+func (h *DockerHandler) isTargetARM64() bool {
+	if h.isUsingLocalVM() || runtime.GOARCH == "arm64" {
+		return true
+	}
+	if arch, err := h.client.DaemonArch(); err == nil {
+		low := strings.ToLower(arch)
+		if strings.Contains(low, "arm64") || strings.Contains(low, "aarch64") {
+			return true
+		}
 	}
 	return false
 }
 
-func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, ref string, skipBuild bool) {
+func (h *DockerHandler) runPaaSDeploy(ctx context.Context, deployID string, app *DeployApp, trigger, ref string, skipBuild, pullLatest bool) {
+	defer func() {
+		activeDeploysMu.Lock()
+		if activeAppDeploys[app.Name] == deployID {
+			delete(activeAppDeploys, app.Name)
+		}
+		if cancelFn, ok := activeDeployCancels[deployID]; ok {
+			cancelFn()
+			delete(activeDeployCancels, deployID)
+		}
+		activeDeploysMu.Unlock()
+	}()
+
 	deploysMu.RLock()
 	status := deploys[deployID]
 	deploysMu.RUnlock()
@@ -586,6 +893,22 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		}
 		status.mu.Unlock()
 	}
+	// Periodically flush live logs to SQLite so browser refresh / server restart keeps recent build logs.
+	stopFlush := make(chan struct{})
+	defer close(stopFlush)
+	go func() {
+		tk := time.NewTicker(3 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopFlush:
+				return
+			case <-tk.C:
+				saveDeployHistory(status, app.Name, trigger, ref, imageTag)
+			}
+		}
+	}()
+
 	updateStatus := func(s, step, key, val string) {
 		status.mu.Lock()
 		status.Status = s
@@ -596,26 +919,47 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		status.mu.Unlock()
 		saveDeployHistory(status, app.Name, trigger, ref, imageTag)
 	}
-	fail := func(step, key string, err error) {
+	finishTerminal := func(termStatus, step, key string, err error) {
 		status.mu.Lock()
-		status.Status = "failed"
+		status.Status = termStatus
 		status.Step = step
-		status.Steps[key] = "failed"
-		status.Error = err.Error()
+		if key != "" {
+			status.Steps[key] = "failed"
+		}
+		if err != nil {
+			status.Error = err.Error()
+		}
 		status.ElapsedSec = time.Now().Unix() - status.StartedAt
 		status.Complete = true
 		status.mu.Unlock()
-		appendLog("✗ " + step + ": " + err.Error())
+		if err != nil {
+			appendLog("✗ " + step + ": " + err.Error())
+		} else {
+			appendLog("✗ " + step)
+		}
 		saveDeployHistory(status, app.Name, trigger, ref, imageTag)
-		app.Status = "failed"
+		app.Status = termStatus
 		_ = upsertDeployApp(app)
+	}
+	fail := func(step, key string, err error) {
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			finishTerminal("cancelled", "Cancelled by user", key, fmt.Errorf("deployment cancelled"))
+			return
+		}
+		finishTerminal("failed", step, key, err)
+	}
+
+	// Pre-flight disk check before pulling/building.
+	if err := checkDeployDiskSpace(appendLog); err != nil {
+		fail("Insufficient disk space", "build", err)
+		return
 	}
 
 	if app.SourceType == "git" && !skipBuild {
 		// Step 1: Fetch repo
 		updateStatus("cloning", "Fetching repository...", "clone", "active")
 		appendLog(fmt.Sprintf("→ [%s] Fetching %s (branch: %s)", trigger, app.RepoURL, app.Branch))
-		_, err := h.client.CloneRepoWithDockerfileStream(app.RepoURL, app.Branch, app.Name, app.DockerfilePath, appendLog)
+		_, err := h.client.CloneRepoWithDockerfileStreamContext(ctx, app.RepoURL, app.Branch, app.Name, app.DockerfilePath, appendLog)
 		if err != nil {
 			fail("Fetch failed", "clone", err)
 			return
@@ -635,10 +979,14 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		if buildArgs == nil {
 			buildArgs = map[string]string{}
 		}
-		if h.isUsingLocalVM() {
-			if _, hasArch := buildArgs["TARGETARCH"]; !hasArch && dockerfileDeclaresTargetArch(appDir, app.BuildContext, app.DockerfilePath) {
+		if h.isTargetARM64() {
+			if _, hasArch := buildArgs["TARGETARCH"]; !hasArch && dockerfileDeclaresBuildArg(appDir, app.BuildContext, app.DockerfilePath, "TARGETARCH") {
 				buildArgs["TARGETARCH"] = "arm64"
-				appendLog("→ Auto-set build arg TARGETARCH=arm64 (Dockerfile declares TARGETARCH and VM is ARM64)")
+				appendLog("→ Auto-set build arg TARGETARCH=arm64 (host/daemon is ARM64)")
+			}
+			if _, hasOS := buildArgs["TARGETOS"]; !hasOS && dockerfileDeclaresBuildArg(appDir, app.BuildContext, app.DockerfilePath, "TARGETOS") {
+				buildArgs["TARGETOS"] = "linux"
+				appendLog("→ Auto-set build arg TARGETOS=linux")
 			}
 		}
 		opts := docker.BuildOptions{
@@ -646,7 +994,7 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 			ContextSubdir:  app.BuildContext,
 			BuildArgs:      buildArgs,
 		}
-		buildOut, err := h.client.BuildImageWithOptionsStream(appDir, imageTag, opts, appendLog)
+		buildOut, err := h.client.BuildImageWithOptionsStreamContext(ctx, appDir, imageTag, opts, appendLog)
 		status.mu.Lock()
 		status.BuildOutput = buildOut
 		status.mu.Unlock()
@@ -657,11 +1005,48 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		app.ImageTag = imageTag
 		updateStatus("building", "Image built", "build", "done")
 		appendLog("✓ Built " + imageTag)
+	} else if app.SourceType == "image" {
+		if len(app.Volumes) == 0 {
+			if preset := docker.DefaultVolumesForImage(config.Get().AppsDir, app.Name, imageTag); len(preset) > 0 {
+				app.Volumes = preset
+				appendLog(fmt.Sprintf("→ Auto-configured %d persistent volume(s) for %s", len(preset), imageTag))
+			}
+		}
+		exists, _ := h.client.ImageExists(imageTag)
+		if !exists || pullLatest {
+			updateStatus("building", "Pulling image "+imageTag+"...", "build", "active")
+			appendLog(fmt.Sprintf("→ [%s] Pulling image %s...", trigger, imageTag))
+			if err := h.client.PullImageStream(ctx, imageTag, appendLog); err != nil {
+				fail("Image pull failed", "build", err)
+				return
+			}
+			updateStatus("building", "Image ready", "build", "done")
+			appendLog("✓ Pulled " + imageTag)
+		} else {
+			appendLog(fmt.Sprintf("→ [%s] Using cached image %s", trigger, imageTag))
+		}
 	} else {
 		appendLog(fmt.Sprintf("→ [%s] Using image %s", trigger, imageTag))
 	}
 
-	// Step 3: Safe Swap — rename old container aside so rollback works if new container fails!
+	if ctx.Err() != nil {
+		fail("Cancelled", "start", ctx.Err())
+		return
+	}
+
+	// Prepare persistent host volume directories before stopping the old container.
+	if err := docker.ValidateVolumeMounts(app.Volumes); err != nil {
+		fail("Invalid volume configuration", "start", err)
+		return
+	}
+	for _, vm := range app.Volumes {
+		if err := os.MkdirAll(vm.HostPath, 0755); err != nil {
+			fail("Failed to create volume directory "+vm.HostPath, "start", err)
+			return
+		}
+	}
+
+	// Step 3: Safe Swap — rename old container aside so rollback works if new container fails or crashes!
 	updateStatus("starting", "Swapping container...", "start", "active")
 	var oldBackupName string
 	if cts, err := h.client.ListContainers(true); err == nil {
@@ -680,6 +1065,21 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		}
 	}
 
+	rollback := func() {
+		if oldBackupName != "" {
+			appendLog("→ Rolling back to previous container " + oldBackupName + "...")
+			if err := h.client.RenameContainer(oldBackupName, app.Name); err == nil {
+				if serr := h.client.StartContainer(app.Name); serr != nil {
+					appendLog("⚠ Rollback start error: " + serr.Error())
+				} else {
+					appendLog("✓ Previous container restored")
+				}
+			} else {
+				appendLog("⚠ Rollback rename error: " + err.Error())
+			}
+		}
+	}
+
 	hostPortStr := fmt.Sprintf("%d", app.HostPort)
 	internalPortStr := fmt.Sprintf("%d", app.InternalPort)
 	createReq := docker.CreateContainerRequest{
@@ -687,17 +1087,14 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		Image:         imageTag,
 		Ports:         map[string]string{internalPortStr + "/tcp": hostPortStr},
 		Env:           docker.EnvVarsToDockerSlice(app.EnvVars),
+		VolumeMounts:  app.Volumes,
 		RestartPolicy: app.RestartPolicy,
 	}
 
-	appendLog(fmt.Sprintf("→ Starting %s (%d env vars, host:%d → container:%d)", app.Name, len(createReq.Env), app.HostPort, app.InternalPort))
-	containerID, err := h.client.CreateContainer(createReq)
+	appendLog(fmt.Sprintf("→ Starting %s (%d env vars, %d volumes, host:%d → container:%d)", app.Name, len(createReq.Env), len(app.Volumes), app.HostPort, app.InternalPort))
+	containerID, err := h.client.CreateContainerContext(ctx, createReq)
 	if err != nil {
-		if oldBackupName != "" {
-			appendLog("→ Rolling back to previous container...")
-			_ = h.client.RenameContainer(oldBackupName, app.Name)
-			_ = h.client.StartContainer(app.Name)
-		}
+		rollback()
 		fail("Container start failed (rolled back if previous existed)", "start", err)
 		return
 	}
@@ -717,30 +1114,50 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 		}
 	}
 
-	// Step 4: HTTP Healthcheck probe
+	// Step 4: HTTP Healthcheck probe + crash detection
 	updateStatus("healthcheck", "Running healthcheck "+app.HealthPath+"...", "health", "active")
-	healthy := waitHTTPHealthcheck(app.HostPort, app.HealthPath, 30*time.Second, appendLog)
+	healthy, crashed, exitCode, crashLogs := waitHTTPHealthcheckWithState(ctx, h.client, containerID, app.HostPort, app.HealthPath, 30*time.Second, appendLog)
+	if ctx.Err() != nil {
+		_ = h.client.RemoveContainer(containerID, true)
+		rollback()
+		fail("Cancelled during healthcheck", "health", ctx.Err())
+		return
+	}
+	if crashed {
+		if strings.TrimSpace(crashLogs) != "" {
+			appendLog("--- Crashed container logs ---")
+			appendLog(strings.TrimSpace(crashLogs))
+			appendLog("------------------------------")
+		}
+		_ = h.client.RemoveContainer(containerID, true)
+		app.ActiveContainerID = ""
+		rollback()
+		fail(fmt.Sprintf("Container crashed on startup (exit %d) — rolled back", exitCode), "health",
+			fmt.Errorf("container exited unexpectedly with code %d", exitCode))
+		return
+	}
+	finalStep := "Deployment complete!"
 	if healthy {
 		updateStatus("healthcheck", "App is healthy", "health", "done")
 	} else {
-		updateStatus("healthcheck", "Healthcheck warning", "health", "warn")
+		updateStatus("healthcheck", "Container running (healthcheck timeout)", "health", "warn")
+		finalStep = "Container running (healthcheck timeout)"
 	}
 
-	// Clean up backup container once new container is up
+	// Clean up backup container & obsolete build tags only after new container is verified alive!
 	if oldBackupName != "" {
 		_ = h.client.RemoveContainer(oldBackupName, true)
 		appendLog("✓ Removed previous container backup")
 	}
+	if app.SourceType == "git" {
+		h.pruneOldAppTags(app.Name, imageTag, appendLog)
+	}
 
 	// Step 5: Auto-tunnel
-	finalStep := "Deployment complete!"
 	if app.TunnelDomain != "" && h.tunnelMgr != nil {
 		updateStatus("tunneling", "Configuring tunnel for "+app.TunnelDomain+"...", "tunnel", "active")
 		appendLog("\n→ Setting up Cloudflare tunnel: https://" + app.TunnelDomain + " → localhost:" + hostPortStr)
-		_, _ = database.DB().Exec(
-			"INSERT OR REPLACE INTO docker_apps (container_id, name, domain, mapped_port, image, status) VALUES (?, ?, ?, ?, ?, 'running')",
-			containerID, app.Name, app.TunnelDomain, app.HostPort, imageTag,
-		)
+		_ = upsertDockerAppRow(containerID, app.Name, app.TunnelDomain, app.HostPort, app.InternalPort, imageTag, "running", app.Volumes)
 		if err := h.tunnelMgr.AddIngressRule(app.TunnelDomain, app.HostPort, "docker", 0); err != nil {
 			status.mu.Lock()
 			status.TunnelStatus = "Tunnel failed: " + err.Error()
@@ -753,7 +1170,11 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 			status.TunnelStatus = "Live at https://" + app.TunnelDomain
 			status.Steps["tunnel"] = "done"
 			status.mu.Unlock()
-			finalStep = "Live at https://" + app.TunnelDomain
+			if healthy {
+				finalStep = "Live at https://" + app.TunnelDomain
+			} else {
+				finalStep = "Running (healthcheck timeout) at https://" + app.TunnelDomain
+			}
 			appendLog("✓ Tunnel active: https://" + app.TunnelDomain)
 		}
 	}
@@ -771,7 +1192,7 @@ func (h *DockerHandler) runPaaSDeploy(deployID string, app *DeployApp, trigger, 
 	saveDeployHistory(status, app.Name, trigger, ref, imageTag)
 }
 
-func dockerfileDeclaresTargetArch(appDir, ctxSubdir, dfRel string) bool {
+func dockerfileDeclaresBuildArg(appDir, ctxSubdir, dfRel, argName string) bool {
 	if strings.TrimSpace(dfRel) == "" {
 		dfRel = "Dockerfile"
 	}
@@ -785,7 +1206,7 @@ func dockerfileDeclaresTargetArch(appDir, ctxSubdir, dfRel string) bool {
 		if b, err := os.ReadFile(p); err == nil {
 			for _, ln := range strings.Split(string(b), "\n") {
 				t := strings.TrimSpace(ln)
-				if strings.HasPrefix(strings.ToUpper(t), "ARG ") && strings.Contains(t, "TARGETARCH") {
+				if strings.HasPrefix(strings.ToUpper(t), "ARG ") && strings.Contains(t, argName) {
 					return true
 				}
 			}

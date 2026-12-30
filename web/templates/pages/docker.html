@@ -718,7 +718,7 @@
                     </div>
                     <div style="font-size:0.78rem; color:var(--text-muted); margin-bottom:12px;">${note}</div>
                     <div class="cc-actions">
-                        <a class="btn btn-primary btn-sm" href="/docker/apps/${encodeURIComponent(a.name)}"><i data-lucide="scroll-text" style="width:14px;height:14px;"></i> Manage / View Log</a>
+                        <a class="btn btn-primary btn-sm" href="/docker/apps/${encodeURIComponent(a.name)}${st === 'deploying' || st === 'failed' ? '?tab=deployments' : ''}"><i data-lucide="scroll-text" style="width:14px;height:14px;"></i> Manage / View Log</a>
                     </div>
                 </div>`;
             };
@@ -871,19 +871,35 @@
             return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
         }
 
+        let activeBannerDeploy = null;
+        let activeBannerOffset = 0;
+        let activeBannerTimer = null;
+
+        function renderActiveBanner() {
+            const text = document.getElementById('activeDeployText');
+            if (!activeBannerDeploy || !text) return;
+            const nowSec = Math.floor(Date.now() / 1000) + activeBannerOffset;
+            const elapsed = activeBannerDeploy.started_at ? Math.max(0, nowSec - activeBannerDeploy.started_at) : (activeBannerDeploy.elapsed_sec || 0);
+            text.textContent = `● Deploying ${activeBannerDeploy.name || 'app'} — ${activeBannerDeploy.step || activeBannerDeploy.status} (${fmtElapsed(elapsed)})`;
+        }
+
         async function checkActiveDeploys() {
             const res = await API.get('/docker/deploys');
             const banner = document.getElementById('activeDeployBanner');
-            const text = document.getElementById('activeDeployText');
             const link = document.getElementById('activeDeployLink');
             if (!res.success || !Array.isArray(res.data)) return;
             const running = res.data.find(d => !d.complete);
-            if (running && banner && text && link) {
+            if (running && banner && link) {
+                activeBannerDeploy = running;
+                if (running.server_now) activeBannerOffset = running.server_now - Math.floor(Date.now() / 1000);
                 banner.classList.add('active');
-                text.textContent = `Deploying ${running.name || 'app'} — ${running.step || running.status} (${fmtElapsed(running.elapsed_sec)})`;
-                link.href = '/docker/apps/' + encodeURIComponent(running.name || '');
-                setTimeout(checkActiveDeploys, 4000);
+                link.href = '/docker/apps/' + encodeURIComponent(running.name || '') + '?tab=deployments&deploy=' + encodeURIComponent(running.id || '');
+                renderActiveBanner();
+                if (!activeBannerTimer) activeBannerTimer = setInterval(renderActiveBanner, 1000);
+                setTimeout(checkActiveDeploys, 3000);
             } else if (banner) {
+                activeBannerDeploy = null;
+                if (activeBannerTimer) { clearInterval(activeBannerTimer); activeBannerTimer = null; }
                 banner.classList.remove('active');
             }
         }

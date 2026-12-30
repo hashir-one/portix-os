@@ -373,6 +373,7 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.POST("/docker/deploy", dockerHandler.DeployFromRepo)
 		protectedAPI.GET("/docker/deploys", dockerHandler.ListDeploys)
 		protectedAPI.GET("/docker/deploy/:id/status", dockerHandler.GetDeployStatus)
+		protectedAPI.POST("/docker/deploy/:id/cancel", dockerHandler.CancelDeploy)
 		protectedAPI.POST("/docker/env/parse", dockerHandler.ParseEnv)
 		protectedAPI.GET("/docker/apps", dockerHandler.ListApps)
 		protectedAPI.GET("/docker/apps/:name", dockerHandler.GetApp)

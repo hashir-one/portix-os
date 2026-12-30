@@ -275,9 +275,21 @@ func migrate() error {
 		"ALTER TABLE sites ADD COLUMN proxy_port INTEGER DEFAULT 0",
 		"ALTER TABLE sites ADD COLUMN redirect_url TEXT DEFAULT ''",
 		"ALTER TABLE sites ADD COLUMN redirect_code INTEGER DEFAULT 301",
+		"ALTER TABLE deploy_apps ADD COLUMN volumes_json TEXT DEFAULT '[]'",
 	}
 	for _, stmt := range siteCols {
 		_, _ = db.Exec(stmt)
+	}
+
+	// Deduplicate docker_apps by name (keep newest row) before enforcing UNIQUE(name).
+	_, _ = db.Exec(`
+		DELETE FROM docker_apps
+		WHERE id NOT IN (
+			SELECT MAX(id) FROM docker_apps GROUP BY name
+		)
+	`)
+	if _, err := db.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_docker_apps_name ON docker_apps(name)"); err != nil {
+		return fmt.Errorf("failed to create unique index on docker_apps(name): %w", err)
 	}
 	return nil
 }

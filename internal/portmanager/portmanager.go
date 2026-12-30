@@ -62,6 +62,73 @@ func Get() *PortManager {
 	return instance
 }
 
+// Reserved system ports must never be handed out to hosted apps.
+var reservedPorts = map[int]bool{
+	22: true, 53: true, 80: true, 443: true,
+	2375: true, 3306: true, 5555: true, 8080: true,
+	8443: true, 20241: true, 20242: true,
+}
+
+// IsReservedPort reports whether port is reserved by Portix or core system services.
+func IsReservedPort(port int) bool {
+	return reservedPorts[port]
+}
+
+// CheckHostPortConflict verifies a manually selected host port is unprivileged,
+// not reserved by system services, and not already assigned to another site or app.
+func (pm *PortManager) CheckHostPortConflict(port int, excludeAppName string, checkListening bool) error {
+	if port < 1024 || port > 65535 {
+		return fmt.Errorf("host port %d must be between 1024 and 65535", port)
+	}
+	if reservedPorts[port] {
+		return fmt.Errorf("host port %d is reserved by Portix/system services", port)
+	}
+	if db := database.DB(); db != nil {
+		var siteName string
+		if err := db.QueryRow("SELECT name FROM sites WHERE port = ?", port).Scan(&siteName); err == nil && siteName != "" {
+			return fmt.Errorf("host port %d is already used by site %q", port, siteName)
+		}
+		var appName string
+		if err := db.QueryRow("SELECT name FROM deploy_apps WHERE host_port = ? AND name != ?", port, excludeAppName).Scan(&appName); err == nil && appName != "" {
+			return fmt.Errorf("host port %d is already assigned to app %q", port, appName)
+		}
+		var dName string
+		if err := db.QueryRow("SELECT name FROM docker_apps WHERE mapped_port = ? AND name != ?", port, excludeAppName).Scan(&dName); err == nil && dName != "" {
+			return fmt.Errorf("host port %d is already used by container %q", port, dName)
+		}
+		var pType string
+		var pID int
+		if err := db.QueryRow("SELECT app_type, app_id FROM ports WHERE port = ?", port).Scan(&pType, &pID); err == nil {
+			if pType != "docker" || excludeAppName == "" {
+				return fmt.Errorf("host port %d is already reserved (%s)", port, pType)
+			}
+			// Allow when this port belongs to the same managed docker app being updated/redeployed.
+			var ownPort int
+			if err2 := db.QueryRow("SELECT host_port FROM deploy_apps WHERE name = ?", excludeAppName).Scan(&ownPort); err2 != nil || ownPort != port {
+				return fmt.Errorf("host port %d is already reserved (%s)", port, pType)
+			}
+		}
+	}
+	if checkListening && !isPortFree(port) {
+		return fmt.Errorf("host port %d is already in use by another process", port)
+	}
+	return nil
+}
+
+// ReserveSpecific records a manually chosen port in the ports table if not already present.
+func (pm *PortManager) ReserveSpecific(port int, appType string, appID int) error {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if database.DB() == nil {
+		return nil
+	}
+	_, err := database.DB().Exec(
+		"INSERT OR IGNORE INTO ports (port, app_type, app_id) VALUES (?, ?, ?)",
+		port, appType, appID,
+	)
+	return err
+}
+
 // Allocate finds and reserves the next available port in the range
 func (pm *PortManager) Allocate(appType string, appID int, appName string) (int, error) {
 	pm.mu.Lock()
@@ -83,9 +150,24 @@ func (pm *PortManager) Allocate(appType string, appID int, appName string) (int,
 		usedPorts[port] = true
 	}
 
-	// Reserved Portix system ports must never be handed out to hosted apps
-	reservedPorts := map[int]bool{
-		2375: true, 5555: true, 8443: true, 20241: true, 20242: true,
+	// Also account for host ports stored directly in deploy_apps or sites
+	if r2, err2 := database.DB().Query("SELECT host_port FROM deploy_apps WHERE host_port > 0"); err2 == nil {
+		for r2.Next() {
+			var p int
+			if r2.Scan(&p) == nil {
+				usedPorts[p] = true
+			}
+		}
+		r2.Close()
+	}
+	if r3, err3 := database.DB().Query("SELECT port FROM sites WHERE port > 0"); err3 == nil {
+		for r3.Next() {
+			var p int
+			if r3.Scan(&p) == nil {
+				usedPorts[p] = true
+			}
+		}
+		r3.Close()
 	}
 
 	// Find next available port that is not in use by another process

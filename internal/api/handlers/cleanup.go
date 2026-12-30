@@ -40,18 +40,20 @@ type CleanupResult struct {
 
 // CleanupHandler scans and safely reclaims disk space across Docker and OS caches.
 type CleanupHandler struct {
-	diskPath      string
-	logDirs       []string
-	pkgCacheDirs  []string
-	tmpDirs       []string
-	backupDir     string
-	dockerVFSDir  string
-	keepBackups   int
-	backupMaxAge  time.Duration
-	tmpMaxAge     time.Duration
-	activeLogMin  int64
-	nowFn         func() time.Time
-	dockerEnabled bool
+	diskPath             string
+	logDirs              []string
+	pkgCacheDirs         []string
+	tmpDirs              []string
+	backupDir            string
+	dockerVFSDir         string
+	fuseOverlayDir       string
+	containerdContentDir string
+	keepBackups          int
+	backupMaxAge         time.Duration
+	tmpMaxAge            time.Duration
+	activeLogMin         int64
+	nowFn                func() time.Time
+	dockerEnabled        bool
 }
 
 // NewCleanupHandler creates a CleanupHandler configured for the current runtime mode.
@@ -74,18 +76,20 @@ func NewCleanupHandler() *CleanupHandler {
 		}
 	}
 	return &CleanupHandler{
-		diskPath:      "/",
-		logDirs:       []string{"/var/log/portix", "/var/log/nginx", "/var/log/php83", "/var/log/php8.3", "/var/log/mariadb", "/var/log/mysql"},
-		pkgCacheDirs:  []string{"/var/cache/apk", "/var/cache/apt/archives"},
-		tmpDirs:       []string{"/tmp"},
-		backupDir:     "/var/backups/portixos",
-		dockerVFSDir:  "/var/lib/docker/vfs",
-		keepBackups:   2,
-		backupMaxAge:  7 * 24 * time.Hour,
-		tmpMaxAge:     24 * time.Hour,
-		activeLogMin:  1 << 20,
-		nowFn:         time.Now,
-		dockerEnabled: true,
+		diskPath:             "/",
+		logDirs:              []string{"/var/log/portix", "/var/log/nginx", "/var/log/php83", "/var/log/php8.3", "/var/log/mariadb", "/var/log/mysql"},
+		pkgCacheDirs:         []string{"/var/cache/apk", "/var/cache/apt/archives"},
+		tmpDirs:              []string{"/tmp"},
+		backupDir:            "/var/backups/portixos",
+		dockerVFSDir:         "/var/lib/docker/vfs",
+		fuseOverlayDir:       "/var/lib/containerd-fuse-overlayfs",
+		containerdContentDir: "/var/lib/containerd/io.containerd.content.v1.content",
+		keepBackups:          2,
+		backupMaxAge:         7 * 24 * time.Hour,
+		tmpMaxAge:            24 * time.Hour,
+		activeLogMin:         1 << 20,
+		nowFn:                time.Now,
+		dockerEnabled:        true,
 	}
 }
 
@@ -371,6 +375,9 @@ func (h *CleanupHandler) scanDocker() (dangling, unused CleanupCategory, unusedI
 	driver = h.detectDockerDriver()
 	if driver == "vfs" && h.dockerVFSDir != "" {
 		vfsBytes = dirSizeBytes(h.dockerVFSDir)
+	} else if driver == "fuse-overlayfs" {
+		// Measure snapshotter and content store directly; NEVER recurse into /var/lib/containerd/tmpmounts.
+		vfsBytes = dirSizeBytes(h.fuseOverlayDir) + dirSizeBytes(h.containerdContentDir)
 	}
 
 	if out, err := exec.Command("docker", "system", "df", "--format", "{{json .}}").Output(); err == nil {
@@ -426,6 +433,8 @@ func (h *CleanupHandler) scanDocker() (dangling, unused CleanupCategory, unusedI
 		if dangling.Bytes == 0 && dangling.ItemCount > 0 {
 			dangling.Bytes = vfsBytes
 		}
+	} else if driver == "fuse-overlayfs" && vfsBytes > 0 {
+		dangling.Warning = fmt.Sprintf("Docker is using fuse-overlayfs (%.1f GB across snapshotter + content store).", float64(vfsBytes)/(1024*1024*1024))
 	}
 
 	// Find unused tagged images not referenced by any container.
@@ -525,6 +534,14 @@ func truncateFileList(paths []string) (int64, int) {
 	return freed, count
 }
 
+func (h *CleanupHandler) dockerStorageBytes() int64 {
+	driver := h.detectDockerDriver()
+	if driver == "fuse-overlayfs" {
+		return dirSizeBytes(h.fuseOverlayDir) + dirSizeBytes(h.containerdContentDir)
+	}
+	return dirSizeBytes(h.dockerVFSDir)
+}
+
 // Run handles POST /api/cleanup/run
 func (h *CleanupHandler) Run(c *gin.Context) {
 	var req struct {
@@ -542,7 +559,7 @@ func (h *CleanupHandler) Run(c *gin.Context) {
 	for _, id := range req.Categories {
 		switch id {
 		case "docker_dangling":
-			vfsBefore := dirSizeBytes(h.dockerVFSDir)
+			measureBefore := h.dockerStorageBytes()
 			msgs := []string{}
 			var errs []string
 			for _, sub := range [][]string{
@@ -557,10 +574,10 @@ func (h *CleanupHandler) Run(c *gin.Context) {
 					msgs = append(msgs, fmt.Sprintf("%s pruned", sub[0]))
 				}
 			}
-			vfsAfter := dirSizeBytes(h.dockerVFSDir)
+			measureAfter := h.dockerStorageBytes()
 			freed := int64(0)
-			if vfsBefore > vfsAfter {
-				freed = vfsBefore - vfsAfter
+			if measureBefore > measureAfter {
+				freed = measureBefore - measureAfter
 			}
 			sumReported += freed
 			results = append(results, CleanupResult{
@@ -572,7 +589,7 @@ func (h *CleanupHandler) Run(c *gin.Context) {
 
 		case "docker_unused_images":
 			_, _, unusedRefs, _, _ := h.scanDocker()
-			vfsBefore := dirSizeBytes(h.dockerVFSDir)
+			measureBefore := h.dockerStorageBytes()
 			if len(unusedRefs) == 0 {
 				results = append(results, CleanupResult{Category: id, Message: "No unused tagged images found"})
 				continue
@@ -586,10 +603,10 @@ func (h *CleanupHandler) Run(c *gin.Context) {
 					removed++
 				}
 			}
-			vfsAfter := dirSizeBytes(h.dockerVFSDir)
+			measureAfter := h.dockerStorageBytes()
 			freed := int64(0)
-			if vfsBefore > vfsAfter {
-				freed = vfsBefore - vfsAfter
+			if measureBefore > measureAfter {
+				freed = measureBefore - measureAfter
 			}
 			sumReported += freed
 			results = append(results, CleanupResult{

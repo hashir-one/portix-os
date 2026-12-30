@@ -1,11 +1,10 @@
 package handlers
 
 import (
+	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,8 +26,9 @@ type DockerHandler struct {
 	tunnelMgr *tunnel.Manager
 }
 
-// NewDockerHandler creates a new Docker handler
+// NewDockerHandler creates a new Docker handler and recovers any stale deploys from prior crashes/restarts.
 func NewDockerHandler(tunnelMgr *tunnel.Manager) *DockerHandler {
+	recoverStaleDeploys()
 	return &DockerHandler{
 		client:    docker.NewClient(),
 		tunnelMgr: tunnelMgr,
@@ -58,6 +58,7 @@ type DeployStatus struct {
 	TunnelStatus string            `json:"tunnel_status,omitempty"`
 	StartedAt    int64             `json:"started_at"`
 	ElapsedSec   int64             `json:"elapsed_sec"`
+	ServerNow    int64             `json:"server_now,omitempty"`
 	Complete     bool              `json:"complete"`
 }
 
@@ -80,6 +81,7 @@ type DeployStatusSnapshot struct {
 	TunnelStatus string            `json:"tunnel_status,omitempty"`
 	StartedAt    int64             `json:"started_at"`
 	ElapsedSec   int64             `json:"elapsed_sec"`
+	ServerNow    int64             `json:"server_now,omitempty"`
 	Complete     bool              `json:"complete"`
 }
 
@@ -116,13 +118,17 @@ func snapshotFromStatus(s *DeployStatus) DeployStatusSnapshot {
 		TunnelStatus: s.TunnelStatus,
 		StartedAt:    s.StartedAt,
 		ElapsedSec:   elapsed,
+		ServerNow:    time.Now().Unix(),
 		Complete:     s.Complete,
 	}
 }
 
 var (
-	deploys   = map[string]*DeployStatus{}
-	deploysMu sync.RWMutex
+	deploys             = map[string]*DeployStatus{}
+	deploysMu           sync.RWMutex
+	activeAppDeploys    = map[string]string{}
+	activeDeployCancels = map[string]context.CancelFunc{}
+	activeDeploysMu     sync.Mutex
 )
 
 func init() {
@@ -407,6 +413,14 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Image is required"})
 		return
 	}
+	if err := docker.ValidateImageRef(req.Image); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	if err := docker.ValidateRestartPolicy(req.RestartPolicy); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
 
 	if req.Name == "" {
 		req.Name = "tp-container"
@@ -416,11 +430,24 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 		return
 	}
 
+	var volMounts []docker.VolumeMount
+	for hp, cp := range req.Volumes {
+		volMounts = append(volMounts, docker.VolumeMount{HostPath: hp, ContainerPath: cp})
+	}
+	if err := docker.ValidateVolumeMounts(volMounts); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+
 	var hostPorts []int
 	for _, hp := range req.Ports {
 		p, err := strconv.Atoi(strings.TrimSpace(hp))
 		if err != nil || p <= 0 {
 			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid host port: " + hp})
+			return
+		}
+		if err := portmanager.Get().CheckHostPortConflict(p, req.Name, true); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
 			return
 		}
 		if h.isUsingLocalVM() {
@@ -478,10 +505,7 @@ func (h *DockerHandler) CreateContainer(c *gin.Context) {
 	var tunnelWarning string
 	if req.TunnelDomain != "" && h.tunnelMgr != nil && len(hostPorts) > 0 {
 		hostPort := hostPorts[0]
-		database.DB().Exec(
-			"INSERT OR REPLACE INTO docker_apps (container_id, name, domain, mapped_port, image, status) VALUES (?, ?, ?, ?, ?, 'running')",
-			containerID, req.Name, req.TunnelDomain, hostPort, req.Image,
-		)
+		_ = upsertDockerAppRow(containerID, req.Name, req.TunnelDomain, hostPort, 0, req.Image, "running", volMounts)
 
 		if err := h.tunnelMgr.AddIngressRule(req.TunnelDomain, hostPort, "docker", 0); err != nil {
 			log.Printf("[docker] Tunnel ingress failed for %s: %v", req.TunnelDomain, err)
@@ -545,22 +569,43 @@ func (h *DockerHandler) ContainerAction(c *gin.Context) {
 			}
 		}
 	case "remove":
-		// Clean up tunnel ingress + Cloudflare DNS if domain exists
-		var domain string
-		database.DB().QueryRow("SELECT domain FROM docker_apps WHERE container_id = ?", id).Scan(&domain)
-		if domain != "" && h.tunnelMgr != nil {
-			if err := h.tunnelMgr.RemoveIngressRule(domain); err != nil {
-				log.Printf("[docker] Warning: failed to remove tunnel for %s: %v", domain, err)
-			} else {
-				log.Printf("[docker] Removed tunnel + DNS for container %s (domain: %s)", id, domain)
+		removeVolumes := c.Query("volumes") == "true"
+		_, _, _, ctName, _ := h.client.InspectContainerState(id)
+		if ctName == "" {
+			ctName = id
+		}
+		err = h.client.RemoveContainerWithVolumes(id, true, removeVolumes)
+		// Treat already-gone container as cleaned so stale DB entries can be removed cleanly.
+		if err != nil {
+			low := strings.ToLower(err.Error())
+			if strings.Contains(low, "(404)") || strings.Contains(low, "no such container") {
+				err = nil
 			}
 		}
-		database.DB().Exec("DELETE FROM docker_apps WHERE container_id = ?", id)
-		err = h.client.RemoveContainer(id, true)
-		if err == nil && h.isUsingLocalVM() {
-			vm := docker.GetVMManager()
-			for _, hp := range fwdPorts {
-				_ = vm.RemoveHostFwd(hp)
+		if err == nil {
+			var domain string
+			var mappedPort int
+			_ = database.DB().QueryRow("SELECT domain, mapped_port FROM docker_apps WHERE container_id = ? OR name = ?", id, ctName).Scan(&domain, &mappedPort)
+			if domain != "" && h.tunnelMgr != nil {
+				if terr := h.tunnelMgr.RemoveIngressRule(domain); terr != nil {
+					log.Printf("[docker] Warning: failed to remove tunnel for %s: %v", domain, terr)
+				} else {
+					log.Printf("[docker] Removed tunnel + DNS for container %s (domain: %s)", id, domain)
+				}
+			}
+			_, _ = database.DB().Exec("DELETE FROM docker_apps WHERE container_id = ? OR name = ?", id, ctName)
+			// Mark managed app stopped rather than leaving a dangling container ID; keep its reserved port for redeploy.
+			var managedCount int
+			_ = database.DB().QueryRow("SELECT COUNT(*) FROM deploy_apps WHERE active_container_id = ? OR name = ?", id, ctName).Scan(&managedCount)
+			_, _ = database.DB().Exec("UPDATE deploy_apps SET active_container_id = '', status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE active_container_id = ? OR name = ?", id, ctName)
+			if managedCount == 0 && mappedPort > 0 {
+				_ = portmanager.Get().Release(mappedPort)
+			}
+			if h.isUsingLocalVM() {
+				vm := docker.GetVMManager()
+				for _, hp := range fwdPorts {
+					_ = vm.RemoveHostFwd(hp)
+				}
 			}
 		}
 	default:
@@ -630,8 +675,13 @@ func (h *DockerHandler) PullImage(c *gin.Context) {
 	var req struct {
 		Image string `json:"image"`
 	}
-	if err := c.ShouldBindJSON(&req); err != nil || req.Image == "" {
+	if err := c.ShouldBindJSON(&req); err != nil || strings.TrimSpace(req.Image) == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Image name is required"})
+		return
+	}
+	req.Image = strings.TrimSpace(req.Image)
+	if err := docker.ValidateImageRef(req.Image); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
 		return
 	}
 
@@ -664,9 +714,10 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 		RestartPolicy  string          `json:"restart_policy"`
 		Env            []string        `json:"env"`
 		EnvVars        []docker.EnvVar `json:"env_vars"`
-		EnvRaw         string          `json:"env_raw"`
-		BuildArgs      []docker.EnvVar `json:"build_args"`
-		TunnelDomain   string          `json:"tunnel_domain"`
+		EnvRaw         string               `json:"env_raw"`
+		BuildArgs      []docker.EnvVar      `json:"build_args"`
+		Volumes        []docker.VolumeMount `json:"volumes"`
+		TunnelDomain   string               `json:"tunnel_domain"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -706,19 +757,44 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 			httputil.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
+		if err := validateRelPath("dockerfile_path", req.DockerfilePath); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := validateRelPath("build_context", req.BuildContext); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
 	} else if sourceType == "image" {
-		if req.Image == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Docker image is required"})
+		if err := docker.ValidateImageRef(req.Image); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
 			return
 		}
 	} else {
 		httputil.Error(c, http.StatusBadRequest, "source_type must be git or image")
 		return
 	}
+	if err := docker.ValidateRestartPolicy(req.RestartPolicy); err != nil {
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
 
+	volumes := req.Volumes
+	if sourceType == "image" && len(volumes) == 0 {
+		volumes = docker.DefaultVolumesForImage(config.Get().AppsDir, req.Name, req.Image)
+	}
+	if err := docker.ValidateVolumeMounts(volumes); err != nil {
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	if volumes == nil {
+		volumes = []docker.VolumeMount{}
+	}
+
+	prevApp, _ := getDeployApp(req.Name)
 	if req.TunnelDomain != "" {
 		var existingDomain string
-		if prevApp, perr := getDeployApp(req.Name); perr == nil {
+		if prevApp != nil {
 			existingDomain = prevApp.TunnelDomain
 		}
 		fqdn, derr := EnforceDomainAvailability(nil, req.TunnelDomain, existingDomain, false)
@@ -739,6 +815,11 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 			httputil.Error(c, http.StatusBadRequest, err.Error())
 			return
 		}
+		checkListen := prevApp == nil || prevApp.HostPort != req.Port
+		if err := portmanager.Get().CheckHostPortConflict(req.Port, req.Name, checkListen); err != nil {
+			httputil.Error(c, http.StatusBadRequest, err.Error())
+			return
+		}
 		if h.isUsingLocalVM() {
 			if err := docker.ValidateHostPort(req.Port); err != nil {
 				httputil.Error(c, http.StatusBadRequest, err.Error())
@@ -754,13 +835,19 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 	}
 
 	if req.Port == 0 {
-		pm := portmanager.Get()
-		port, err := pm.Allocate("docker", 0, req.Name)
-		if err != nil {
-			httputil.Error(c, http.StatusInternalServerError, "Port allocation failed: "+err.Error())
-			return
+		if prevApp != nil && prevApp.HostPort > 0 {
+			req.Port = prevApp.HostPort
+		} else {
+			pm := portmanager.Get()
+			port, err := pm.Allocate("docker", 0, req.Name)
+			if err != nil {
+				httputil.Error(c, http.StatusInternalServerError, "Port allocation failed: "+err.Error())
+				return
+			}
+			req.Port = port
 		}
-		req.Port = port
+	} else {
+		_ = portmanager.Get().ReserveSpecific(req.Port, "docker", 0)
 	}
 	if req.Branch == "" {
 		req.Branch = "main"
@@ -807,10 +894,15 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 		TunnelDomain:   req.TunnelDomain,
 		EnvVars:        envVars,
 		BuildArgs:      req.BuildArgs,
+		Volumes:        volumes,
 		HealthPath:     req.HealthPath,
 		RestartPolicy:  req.RestartPolicy,
 	}
-	deployID := h.launchDeployJob(app, "initial", false)
+	deployID, err := h.launchDeployJob(app, "initial", false, false)
+	if err != nil {
+		httputil.Error(c, http.StatusConflict, err.Error())
+		return
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -819,167 +911,9 @@ func (h *DockerHandler) DeployFromRepo(c *gin.Context) {
 			"name":          req.Name,
 			"port":          req.Port,
 			"internal_port": effInternal,
+			"volumes":       volumes,
 		},
 	})
-}
-
-// runDeploy runs the deploy pipeline in the background with real-time step-by-step streaming logs
-func (h *DockerHandler) runDeploy(deployID, repoURL, branch, name string, port, internalPort int, env []string, tunnelDomain string) {
-	log.Printf("[docker] Deploy %s: starting (repo: %s, branch: %s, port: %d, internal: %d)", deployID, repoURL, branch, port, internalPort)
-
-	deploysMu.RLock()
-	status := deploys[deployID]
-	deploysMu.RUnlock()
-
-	appendLog := func(msg string) {
-		status.mu.Lock()
-		status.Log += msg + "\n"
-		if len(status.Log) > maxDeployLogBytes {
-			status.Log = "...(older output truncated)...\n" + status.Log[len(status.Log)-maxDeployLogBytes:]
-		}
-		status.mu.Unlock()
-	}
-
-	updateStatus := func(s, step, stepKey, stepState string) {
-		status.mu.Lock()
-		status.Status = s
-		status.Step = step
-		if stepKey != "" {
-			status.Steps[stepKey] = stepState
-		}
-		status.mu.Unlock()
-	}
-
-	finishFail := func(step, stepKey string, err error) {
-		status.mu.Lock()
-		status.Status = "failed"
-		status.Step = step
-		status.Steps[stepKey] = "failed"
-		status.Error = err.Error()
-		status.ElapsedSec = time.Now().Unix() - status.StartedAt
-		status.Complete = true
-		status.mu.Unlock()
-	}
-
-	// Step 1: Fetch repository (pure-Go archive download on Android, or system git when present)
-	updateStatus("cloning", "Fetching repository...", "clone", "active")
-	appendLog("→ Fetching " + repoURL + " (branch: " + branch + ")")
-
-	_, err := h.client.CloneRepoStream(repoURL, branch, name, func(line string) {
-		appendLog(line)
-	})
-	if err != nil {
-		finishFail("Fetch failed", "clone", err)
-		appendLog("✗ Fetch failed: " + err.Error())
-		log.Printf("[docker] Deploy %s: fetch FAILED — %v", deployID, err)
-		return
-	}
-	updateStatus("cloning", "Repository ready", "clone", "done")
-	appendLog("✓ Repository & Dockerfile verified")
-
-	// Step 2: Build (streams every line live over Docker Engine HTTP API)
-	imageTag := "tp-" + name + ":latest"
-	updateStatus("building", "Building Docker image "+imageTag+"...", "build", "active")
-	appendLog("\n→ Building image: " + imageTag)
-	if h.isUsingLocalVM() {
-		appendLog("→ Running inside Alpine QEMU VM (TCG emulation — expect ~1–5 min depending on Dockerfile).")
-	}
-
-	appDir := filepath.Join(config.Get().AppsDir, name)
-	buildOutput, err := h.client.BuildImageStream(appDir, imageTag, func(line string) {
-		appendLog(line)
-	})
-	status.mu.Lock()
-	status.BuildOutput = buildOutput
-	status.mu.Unlock()
-	if err != nil {
-		finishFail("Build failed", "build", err)
-		appendLog("✗ Build failed: " + err.Error())
-		log.Printf("[docker] Deploy %s: build FAILED — %v", deployID, err)
-		return
-	}
-	updateStatus("building", "Image built", "build", "done")
-	appendLog("✓ Image built successfully: " + imageTag)
-
-	// Step 3: Create and start container
-	updateStatus("starting", "Starting container...", "start", "active")
-	appendLog(fmt.Sprintf("\n→ Starting container %s (host:%d → container:%d)", name, port, internalPort))
-
-	hostPortStr := fmt.Sprintf("%d", port)
-	containerPortStr := fmt.Sprintf("%d", internalPort)
-	createReq := docker.CreateContainerRequest{
-		Name:  name,
-		Image: imageTag,
-		Ports: map[string]string{
-			containerPortStr + "/tcp": hostPortStr,
-		},
-		Env:           env,
-		RestartPolicy: "unless-stopped",
-	}
-
-	containerID, err := h.client.CreateContainer(createReq)
-	if err != nil {
-		if strings.Contains(err.Error(), "already in use") || strings.Contains(err.Error(), "Conflict") {
-			err = fmt.Errorf("container name %q already exists — remove it first or pick another name (%w)", name, err)
-		}
-		finishFail("Container start failed", "start", err)
-		appendLog("✗ Container failed: " + err.Error())
-		log.Printf("[docker] Deploy %s: container FAILED — %v", deployID, err)
-		return
-	}
-	status.mu.Lock()
-	status.ContainerID = containerID
-	status.mu.Unlock()
-	updateStatus("starting", "Container running", "start", "done")
-	appendLog("✓ Container started: " + containerID)
-
-	if h.isUsingLocalVM() {
-		if err := docker.GetVMManager().AddHostFwd(port, port); err != nil {
-			appendLog("⚠ Port forward warning: " + err.Error())
-		} else {
-			appendLog("✓ Localhost forwarded: 127.0.0.1:" + hostPortStr + " → VM:" + hostPortStr)
-		}
-	}
-
-	// Step 4: Auto-tunnel
-	finalStep := "Deployment complete!"
-	if tunnelDomain != "" && h.tunnelMgr != nil {
-		updateStatus("tunneling", "Setting up tunnel for "+tunnelDomain+"...", "tunnel", "active")
-		appendLog("\n→ Setting up Cloudflare tunnel: https://" + tunnelDomain + " → localhost:" + hostPortStr)
-
-		database.DB().Exec(
-			"INSERT OR REPLACE INTO docker_apps (container_id, name, domain, mapped_port, image, status) VALUES (?, ?, ?, ?, ?, 'running')",
-			containerID, name, tunnelDomain, port, imageTag,
-		)
-
-		if err := h.tunnelMgr.AddIngressRule(tunnelDomain, port, "docker", 0); err != nil {
-			status.mu.Lock()
-			status.TunnelStatus = "Tunnel failed: " + err.Error()
-			status.Steps["tunnel"] = "warn"
-			status.mu.Unlock()
-			finalStep = "Container running (tunnel warning)"
-			appendLog("⚠ Tunnel setup failed: " + err.Error())
-			log.Printf("[docker] Deploy %s: tunnel failed — %v", deployID, err)
-		} else {
-			status.mu.Lock()
-			status.TunnelStatus = "Tunneled to https://" + tunnelDomain
-			status.Steps["tunnel"] = "done"
-			status.mu.Unlock()
-			finalStep = "Deployed & live at https://" + tunnelDomain
-			appendLog("✓ Tunnel active: https://" + tunnelDomain)
-			log.Printf("[docker] Deploy %s: tunnel added %s → localhost:%d", deployID, tunnelDomain, port)
-		}
-	}
-
-	// Done
-	status.mu.Lock()
-	status.Status = "done"
-	status.Step = finalStep
-	status.ElapsedSec = time.Now().Unix() - status.StartedAt
-	status.Complete = true
-	status.mu.Unlock()
-	appendLog("\n✓ " + finalStep)
-	log.Printf("[docker] Deploy %s: SUCCESS (container: %s, port: %d)", deployID, containerID, port)
 }
 
 // GetDeployStatus returns the current status of an async deploy

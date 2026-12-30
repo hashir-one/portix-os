@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Muhammedhashirm009/portix/internal/config"
@@ -53,13 +54,14 @@ type Image struct {
 
 // CreateContainerRequest holds container creation params
 type CreateContainerRequest struct {
-	Name         string            `json:"name"`
-	Image        string            `json:"image"`
-	Ports        map[string]string `json:"ports"`        // "8080/tcp" -> "8080"
-	Env          []string          `json:"env"`           // ["KEY=VALUE"]
-	Volumes      map[string]string `json:"volumes"`       // "/host/path" -> "/container/path"
-	RestartPolicy string          `json:"restart_policy"` // "always", "unless-stopped", "on-failure", ""
-	Command      []string          `json:"command"`
+	Name          string            `json:"name"`
+	Image         string            `json:"image"`
+	Ports         map[string]string `json:"ports"`           // "8080/tcp" -> "8080"
+	Env           []string          `json:"env"`             // ["KEY=VALUE"]
+	Volumes       map[string]string `json:"volumes"`         // "/host/path" -> "/container/path"
+	VolumeMounts  []VolumeMount     `json:"volume_mounts"`   // ordered mounts with optional ReadOnly flag
+	RestartPolicy string            `json:"restart_policy"`  // "always", "unless-stopped", "on-failure", "no", ""
+	Command       []string          `json:"command"`
 }
 
 // Client communicates with Docker Engine API via Unix socket
@@ -182,6 +184,11 @@ func (c *Client) ListContainers(all bool) ([]Container, error) {
 
 // CreateContainer creates and starts a container
 func (c *Client) CreateContainer(req CreateContainerRequest) (string, error) {
+	return c.CreateContainerContext(context.Background(), req)
+}
+
+// CreateContainerContext creates and starts a container, cleaning up if start fails.
+func (c *Client) CreateContainerContext(ctx context.Context, req CreateContainerRequest) (string, error) {
 	// Build Docker API request body
 	body := map[string]interface{}{
 		"Image": req.Image,
@@ -209,11 +216,21 @@ func (c *Client) CreateContainer(req CreateContainerRequest) (string, error) {
 	}
 
 	// Volumes / Binds
-	if len(req.Volumes) > 0 {
-		binds := []string{}
+	binds := []string{}
+	if len(req.VolumeMounts) > 0 {
+		for _, m := range req.VolumeMounts {
+			entry := strings.TrimSpace(m.HostPath) + ":" + strings.TrimSpace(m.ContainerPath)
+			if m.ReadOnly {
+				entry += ":ro"
+			}
+			binds = append(binds, entry)
+		}
+	} else if len(req.Volumes) > 0 {
 		for hostPath, containerPath := range req.Volumes {
 			binds = append(binds, hostPath+":"+containerPath)
 		}
+	}
+	if len(binds) > 0 {
 		hostConfig["Binds"] = binds
 	}
 
@@ -243,7 +260,7 @@ func (c *Client) CreateContainer(req CreateContainerRequest) (string, error) {
 			return "", fmt.Errorf("local image %s not found (build may have failed or timed out): %s", req.Image, strings.TrimSpace(string(errBody)))
 		}
 		log.Printf("[docker] Image %s missing locally (%s) — pulling automatically...", req.Image, strings.TrimSpace(string(errBody)))
-		if err := c.PullImage(req.Image); err != nil {
+		if err := c.PullImageStream(ctx, req.Image, nil); err != nil {
 			return "", fmt.Errorf("auto-pull %s failed: %w", req.Image, err)
 		}
 		resp, err = c.doJSON("POST", apiURL, body)
@@ -254,8 +271,8 @@ func (c *Client) CreateContainer(req CreateContainerRequest) (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 201 {
-		errBody, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("create failed (%d): %s", resp.StatusCode, string(errBody))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return "", fmt.Errorf("create failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 
 	var result struct {
@@ -266,12 +283,18 @@ func (c *Client) CreateContainer(req CreateContainerRequest) (string, error) {
 	}
 	containerID := result.ID
 
-	// Start the container
-	startResp, err := c.do("POST", "/containers/"+containerID+"/start", nil)
+	// Start the container and verify Docker returned 204 (started) or 304 (already started).
+	startResp, err := c.do("POST", "/containers/"+url.PathEscape(containerID)+"/start", nil)
 	if err != nil {
-		return containerID, fmt.Errorf("start container: %w", err)
+		_ = c.RemoveContainer(containerID, true)
+		return "", fmt.Errorf("start container: %w", err)
 	}
-	defer startResp.Body.Close()
+	startBody, _ := io.ReadAll(io.LimitReader(startResp.Body, 4096))
+	_ = startResp.Body.Close()
+	if startResp.StatusCode != http.StatusNoContent && startResp.StatusCode != http.StatusNotModified {
+		_ = c.RemoveContainer(containerID, true)
+		return "", fmt.Errorf("start failed (%d): %s", startResp.StatusCode, strings.TrimSpace(string(startBody)))
+	}
 
 	id := containerID
 	if len(id) > 12 {
@@ -329,22 +352,92 @@ func (c *Client) RestartContainer(id string) error {
 	return nil
 }
 
-// RemoveContainer removes a container (force stops first)
+// RemoveContainer removes a container without wiping anonymous volumes by default.
 func (c *Client) RemoveContainer(id string, force bool) error {
-	apiURL := "/containers/" + id + "?v=true"
+	return c.RemoveContainerWithVolumes(id, force, false)
+}
+
+// RemoveContainerWithVolumes removes a container and optionally its anonymous volumes.
+func (c *Client) RemoveContainerWithVolumes(id string, force, removeVolumes bool) error {
+	q := url.Values{}
+	if removeVolumes {
+		q.Set("v", "true")
+	}
 	if force {
-		apiURL += "&force=true"
+		q.Set("force", "true")
+	}
+	apiURL := "/containers/" + url.PathEscape(id)
+	if enc := q.Encode(); enc != "" {
+		apiURL += "?" + enc
 	}
 	resp, err := c.do("DELETE", apiURL, nil)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 204 {
-		errBody, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("remove failed (%d): %s", resp.StatusCode, string(errBody))
+	if resp.StatusCode != http.StatusNoContent {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("remove failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
 	return nil
+}
+
+// InspectContainerState returns running state, status string, exit code, and container name.
+func (c *Client) InspectContainerState(id string) (running bool, status string, exitCode int, name string, err error) {
+	resp, err := c.do("GET", "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		return false, "", 0, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return false, "", 0, "", fmt.Errorf("inspect failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	var info struct {
+		Name  string `json:"Name"`
+		State struct {
+			Running  bool   `json:"Running"`
+			Status   string `json:"Status"`
+			ExitCode int    `json:"ExitCode"`
+		} `json:"State"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return false, "", 0, "", err
+	}
+	return info.State.Running, info.State.Status, info.State.ExitCode, strings.TrimPrefix(info.Name, "/"), nil
+}
+
+// RemoveImage deletes a local image tag or ID.
+func (c *Client) RemoveImage(ref string) error {
+	resp, err := c.do("DELETE", "/images/"+url.PathEscape(ref), nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return fmt.Errorf("remove image failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+	return nil
+}
+
+// DaemonArch returns the Docker daemon architecture (e.g. "aarch64", "arm64", "x86_64").
+func (c *Client) DaemonArch() (string, error) {
+	resp, err := c.do("GET", "/info", nil)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("info failed (%d)", resp.StatusCode)
+	}
+	var info struct {
+		Architecture string `json:"Architecture"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(info.Architecture), nil
 }
 
 // InspectContainerHostPorts returns unique TCP host ports published by a container.
@@ -470,8 +563,18 @@ func (c *Client) ListImages() ([]Image, error) {
 func (c *Client) PullImage(image string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
+	return c.PullImageStream(ctx, image, nil)
+}
+
+// PullImageStream pulls an image while decoding events incrementally (low memory) and emitting throttled progress.
+func (c *Client) PullImageStream(ctx context.Context, image string, onLine func(string)) error {
+	if err := ValidateImageRef(image); err != nil {
+		return err
+	}
+	pullCtx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	apiURL := "/images/create?fromImage=" + url.QueryEscape(image)
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://localhost/v1.43"+apiURL, nil)
+	req, err := http.NewRequestWithContext(pullCtx, "POST", "http://localhost/v1.43"+apiURL, nil)
 	if err != nil {
 		return err
 	}
@@ -481,15 +584,53 @@ func (c *Client) PullImage(image string) error {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return fmt.Errorf("pull stream error: %w", err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("pull failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("pull failed (%d): %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
 	}
-	if errMsg := extractDockerStreamError(body); errMsg != "" {
-		return fmt.Errorf("pull error: %s", errMsg)
+
+	dec := json.NewDecoder(resp.Body)
+	lastState := map[string]string{}
+	lastEmit := map[string]time.Time{}
+	for {
+		var evt struct {
+			ID          string `json:"id"`
+			Status      string `json:"status"`
+			Progress    string `json:"progress"`
+			Error       string `json:"error"`
+			ErrorDetail struct {
+				Message string `json:"message"`
+			} `json:"errorDetail"`
+		}
+		if err := dec.Decode(&evt); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return fmt.Errorf("pull stream error: %w", err)
+		}
+		if evt.Error != "" {
+			return fmt.Errorf("pull error: %s", evt.Error)
+		}
+		if evt.ErrorDetail.Message != "" {
+			return fmt.Errorf("pull error: %s", evt.ErrorDetail.Message)
+		}
+		if onLine != nil && evt.Status != "" {
+			key := evt.ID
+			now := time.Now()
+			isNoisy := evt.Status == "Downloading" || evt.Status == "Extracting"
+			if lastState[key] != evt.Status || (isNoisy && now.Sub(lastEmit[key]) >= 4*time.Second) {
+				lastState[key] = evt.Status
+				lastEmit[key] = now
+				msg := evt.Status
+				if evt.ID != "" {
+					msg = evt.ID + ": " + msg
+				}
+				if isNoisy && evt.Progress != "" {
+					msg += " " + strings.TrimSpace(evt.Progress)
+				}
+				onLine(msg)
+			}
+		}
 	}
 	log.Printf("[docker] Image pulled: %s", image)
 	return nil
@@ -564,6 +705,11 @@ func (c *Client) CloneRepoStream(repoURL, branch, name string, onLine func(strin
 
 // CloneRepoWithDockerfileStream fetches a repo and validates that dockerfileRel exists inside it.
 func (c *Client) CloneRepoWithDockerfileStream(repoURL, branch, name, dockerfileRel string, onLine func(string)) (string, error) {
+	return c.CloneRepoWithDockerfileStreamContext(context.Background(), repoURL, branch, name, dockerfileRel, onLine)
+}
+
+// CloneRepoWithDockerfileStreamContext is the cancellable variant of CloneRepoWithDockerfileStream.
+func (c *Client) CloneRepoWithDockerfileStreamContext(ctx context.Context, repoURL, branch, name, dockerfileRel string, onLine func(string)) (string, error) {
 	if err := validate.ContainerName(name); err != nil {
 		return "", fmt.Errorf("invalid app name: %w", err)
 	}
@@ -572,7 +718,7 @@ func (c *Client) CloneRepoWithDockerfileStream(repoURL, branch, name, dockerfile
 	_ = os.MkdirAll(appsDir, 0755)
 	appDir := filepath.Join(appsDir, name)
 
-	output, err := FetchRepoStream(repoURL, branch, appDir, onLine)
+	output, err := FetchRepoStreamContext(ctx, repoURL, branch, appDir, onLine)
 	if err != nil {
 		return output, err
 	}
@@ -689,6 +835,89 @@ func (c *Client) BuildImageStream(contextDir, tag string, onLine func(string)) (
 
 // BuildImageWithOptionsStream supports custom Dockerfile path, monorepo build context subdir, and ARG build args.
 func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOptions, onLine func(string)) (string, error) {
+	return c.BuildImageWithOptionsStreamContext(context.Background(), repoDir, tag, opts, onLine)
+}
+
+type dockerIgnoreRule struct {
+	pattern string
+	negate  bool
+}
+
+func loadDockerIgnore(contextDir string) []dockerIgnoreRule {
+	data, err := os.ReadFile(filepath.Join(contextDir, ".dockerignore"))
+	if err != nil {
+		return nil
+	}
+	var rules []dockerIgnoreRule
+	for _, raw := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		neg := false
+		if strings.HasPrefix(line, "!") {
+			neg = true
+			line = strings.TrimSpace(strings.TrimPrefix(line, "!"))
+		}
+		line = strings.TrimPrefix(line, "./")
+		line = strings.TrimPrefix(line, "/")
+		line = strings.TrimSuffix(line, "/")
+		if line == "" || line == "." {
+			continue
+		}
+		rules = append(rules, dockerIgnoreRule{pattern: filepath.ToSlash(line), negate: neg})
+	}
+	return rules
+}
+
+func matchDockerIgnore(relSlash string, rules []dockerIgnoreRule) bool {
+	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
+		return true
+	}
+	ignored := false
+	for _, r := range rules {
+		if matchDockerIgnorePattern(relSlash, r.pattern) {
+			ignored = !r.negate
+		}
+	}
+	return ignored
+}
+
+func matchDockerIgnorePattern(relSlash, pattern string) bool {
+	if relSlash == pattern || strings.HasPrefix(relSlash, pattern+"/") {
+		return true
+	}
+	if strings.HasPrefix(pattern, "**/") {
+		sub := strings.TrimPrefix(pattern, "**/")
+		if matchDockerIgnorePattern(relSlash, sub) {
+			return true
+		}
+		parts := strings.Split(relSlash, "/")
+		for i := 1; i < len(parts); i++ {
+			if matchDockerIgnorePattern(strings.Join(parts[i:], "/"), sub) {
+				return true
+			}
+		}
+		return false
+	}
+	if ok, _ := filepath.Match(pattern, relSlash); ok {
+		return true
+	}
+	// Match parent directory globs (e.g. "node_modules" or "*.tmp")
+	base := relSlash
+	if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
+		base = relSlash[idx+1:]
+	}
+	if !strings.Contains(pattern, "/") {
+		if ok, _ := filepath.Match(pattern, base); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// BuildImageWithOptionsStreamContext supports cancellation, .dockerignore filtering, and Dockerfile path traversal checks.
+func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir, tag string, opts BuildOptions, onLine func(string)) (string, error) {
 	contextDir := filepath.Clean(repoDir)
 	if sub := strings.TrimSpace(opts.ContextSubdir); sub != "" && sub != "." {
 		subClean := filepath.Clean(filepath.FromSlash(sub))
@@ -701,13 +930,44 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 		return "", fmt.Errorf("build context directory not found: %s", opts.ContextSubdir)
 	}
 
+	q := url.Values{}
+	q.Set("t", tag)
+	dfKeep := "Dockerfile"
+	if df := strings.TrimSpace(opts.DockerfilePath); df != "" && df != "Dockerfile" {
+		dfClean := filepath.Clean(filepath.FromSlash(df))
+		if filepath.IsAbs(dfClean) || strings.HasPrefix(dfClean, "..") {
+			return "", fmt.Errorf("invalid Dockerfile path %q", df)
+		}
+		dfSlash := filepath.ToSlash(dfClean)
+		if sub := strings.Trim(filepath.ToSlash(filepath.Clean(filepath.FromSlash(opts.ContextSubdir))), "./"); sub != "" {
+			if strings.HasPrefix(dfSlash, sub+"/") {
+				dfSlash = strings.TrimPrefix(dfSlash, sub+"/")
+			}
+		}
+		if strings.HasPrefix(dfSlash, "..") || strings.HasPrefix(dfSlash, "/") {
+			return "", fmt.Errorf("invalid Dockerfile path %q", df)
+		}
+		dfKeep = dfSlash
+		q.Set("dockerfile", dfSlash)
+	}
+	if len(opts.BuildArgs) > 0 {
+		if ba, err := json.Marshal(opts.BuildArgs); err == nil {
+			q.Set("buildargs", string(ba))
+		}
+	}
+
+	ignoreRules := loadDockerIgnore(contextDir)
 	pr, pw := io.Pipe()
+	defer pr.Close()
 	tarErrCh := make(chan error, 1)
 	go func() {
 		tw := tar.NewWriter(pw)
 		walkErr := filepath.WalkDir(contextDir, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
+			}
+			if cerr := ctx.Err(); cerr != nil {
+				return cerr
 			}
 			rel, err := filepath.Rel(contextDir, path)
 			if err != nil {
@@ -716,8 +976,15 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 			if rel == "." {
 				return nil
 			}
+			relSlash := filepath.ToSlash(rel)
 			if d.Name() == ".git" && d.IsDir() {
 				return filepath.SkipDir
+			}
+			if relSlash != dfKeep && relSlash != ".dockerignore" && matchDockerIgnore(relSlash, ignoreRules) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
 			info, err := d.Info()
 			if err != nil {
@@ -731,7 +998,7 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 			if err != nil {
 				return err
 			}
-			hdr.Name = filepath.ToSlash(rel)
+			hdr.Name = relSlash
 			if err := tw.WriteHeader(hdr); err != nil {
 				return err
 			}
@@ -751,34 +1018,19 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 		tarErrCh <- walkErr
 	}()
 
-	q := url.Values{}
-	q.Set("t", tag)
-	if df := strings.TrimSpace(opts.DockerfilePath); df != "" && df != "Dockerfile" {
-		// If Dockerfile was specified relative to repo root while contextDir is a subdir, compute relative path cleanly.
-		dfClean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(df)))
-		if sub := strings.Trim(filepath.ToSlash(filepath.Clean(filepath.FromSlash(opts.ContextSubdir))), "./"); sub != "" {
-			if strings.HasPrefix(dfClean, sub+"/") {
-				dfClean = strings.TrimPrefix(dfClean, sub+"/")
-			}
-		}
-		q.Set("dockerfile", dfClean)
-	}
-	if len(opts.BuildArgs) > 0 {
-		if ba, err := json.Marshal(opts.BuildArgs); err == nil {
-			q.Set("buildargs", string(ba))
-		}
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+	buildCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "POST", "http://localhost/v1.43/build?"+q.Encode(), pr)
+	req, err := http.NewRequestWithContext(buildCtx, "POST", "http://localhost/v1.43/build?"+q.Encode(), pr)
 	if err != nil {
 		_ = pr.Close()
+		<-tarErrCh
 		return "", err
 	}
 	req.Header.Set("Content-Type", "application/x-tar")
 	resp, err := c.httpc.Do(req)
 	if err != nil {
+		_ = pr.Close()
+		<-tarErrCh
 		return "", fmt.Errorf("build request failed: %w", err)
 	}
 	defer resp.Body.Close()
@@ -788,10 +1040,38 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 	var streamErr string
 	var decodeErr error
 	lastStatus := ""
+	lastStatusEmit := map[string]time.Time{}
+	buildStart := time.Now()
+	var lastActivity atomic.Int64
+	lastActivity.Store(buildStart.Unix())
+	stopBeat := make(chan struct{})
+	defer close(stopBeat)
+	if onLine != nil {
+		go func() {
+			tk := time.NewTicker(15 * time.Second)
+			defer tk.Stop()
+			for {
+				select {
+				case <-stopBeat:
+					return
+				case <-buildCtx.Done():
+					return
+				case <-tk.C:
+					now := time.Now()
+					if now.Unix()-lastActivity.Load() >= 15 {
+						elapsed := int(now.Sub(buildStart).Seconds())
+						onLine(fmt.Sprintf("… still building / committing layer (%dm%02ds elapsed)", elapsed/60, elapsed%60))
+						lastActivity.Store(now.Unix())
+					}
+				}
+			}
+		}()
+	}
 	for {
 		var evt struct {
 			Stream      string `json:"stream"`
 			Status      string `json:"status"`
+			Progress    string `json:"progress"`
 			ID          string `json:"id"`
 			Error       string `json:"error"`
 			ErrorDetail struct {
@@ -804,6 +1084,7 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 			}
 			break
 		}
+		lastActivity.Store(time.Now().Unix())
 		if evt.Stream != "" {
 			logBuf.WriteString(evt.Stream)
 			if onLine != nil {
@@ -813,14 +1094,23 @@ func (c *Client) BuildImageWithOptionsStream(repoDir, tag string, opts BuildOpti
 					}
 				}
 			}
-		} else if evt.Status != "" && evt.Status != lastStatus {
-			lastStatus = evt.Status
-			line := evt.Status
-			if evt.ID != "" {
-				line = evt.ID + ": " + evt.Status
-			}
-			if onLine != nil {
-				onLine(line)
+		} else if evt.Status != "" {
+			key := evt.ID + ":" + evt.Status
+			now := time.Now()
+			isNoisy := evt.Status == "Downloading" || evt.Status == "Extracting" || evt.Status == "Pushing"
+			if key != lastStatus || (isNoisy && now.Sub(lastStatusEmit[key]) >= 3*time.Second) {
+				lastStatus = key
+				lastStatusEmit[key] = now
+				line := evt.Status
+				if evt.ID != "" {
+					line = evt.ID + ": " + evt.Status
+				}
+				if isNoisy && strings.TrimSpace(evt.Progress) != "" {
+					line += " " + strings.TrimSpace(evt.Progress)
+				}
+				if onLine != nil {
+					onLine(line)
+				}
 			}
 		}
 		if evt.Error != "" {
