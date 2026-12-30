@@ -187,16 +187,47 @@ func roleFor(name, wanIF, lanIF string) string {
 }
 
 func inferSubnet(ipStr, cidrStr, gw string) (sugCIDR, dhcpStart, dhcpEnd string) {
+	calcPool := func(ipn *net.IPNet) (string, string) {
+		ones, bits := ipn.Mask.Size()
+		if bits != 32 || ones >= 31 {
+			return "", ""
+		}
+		net4 := ipn.IP.To4()
+		if net4 == nil {
+			return "", ""
+		}
+		size := uint32(1) << uint32(32-ones)
+		startOff := uint32(100)
+		endOff := uint32(220)
+		if size <= 256 {
+			if size >= 240 {
+				startOff, endOff = 100, min(uint32(220), size-2)
+			} else if size >= 16 {
+				startOff, endOff = size/4, size-2
+			} else {
+				startOff, endOff = 2, size-2
+			}
+		}
+		addOff := func(base net.IP, off uint32) string {
+			v := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+			v += off
+			return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v)).String()
+		}
+		return addOff(net4, startOff), addOff(net4, endOff)
+	}
 	if ipStr != "" {
 		if ip := net.ParseIP(ipStr).To4(); ip != nil {
-			if cidrStr != "" {
-				sugCIDR = cidrStr
-			} else {
+			sugCIDR = cidrStr
+			if sugCIDR == "" {
 				sugCIDR = fmt.Sprintf("%s/24", ipStr)
 			}
-			dhcpStart = fmt.Sprintf("%d.%d.%d.100", ip[0], ip[1], ip[2])
-			dhcpEnd = fmt.Sprintf("%d.%d.%d.220", ip[0], ip[1], ip[2])
-			return sugCIDR, dhcpStart, dhcpEnd
+			if _, ipn, err := net.ParseCIDR(sugCIDR); err == nil {
+				s, e := calcPool(ipn)
+				if s != "" && e != "" {
+					return sugCIDR, s, e
+				}
+			}
+			return sugCIDR, fmt.Sprintf("%d.%d.%d.100", ip[0], ip[1], ip[2]), fmt.Sprintf("%d.%d.%d.220", ip[0], ip[1], ip[2])
 		}
 	}
 	if gw != "" {

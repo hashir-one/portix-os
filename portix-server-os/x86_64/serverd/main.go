@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
@@ -28,7 +29,7 @@ func main() {
 
 	ver := os.Getenv("PORTIX_VERSION")
 	if ver == "" {
-		ver = "1.0.0-alpha.6-beta"
+		ver = "2.0.0"
 	}
 	if *showVer {
 		fmt.Printf("PortixOS Server %s (%s)\n", ver, netos.ReleaseCodename)
@@ -52,7 +53,7 @@ func main() {
 
 	mon := netos.NewMonitor(*demo, ver)
 	inst := netos.NewInstallerRunner(*demo)
-	auth := api.NewAuth(st, *kioskTokenFile, *demo)
+	auth := api.NewAuthWithKeyDir(st, *kioskTokenFile, *dbPath, *demo)
 	applier := netos.NewPolicyApplier()
 	watchdog := netos.NewWANWatchdog(*demo)
 	tracker := netos.NewCounterTracker()
@@ -78,14 +79,20 @@ func main() {
 		}
 	}
 
-	// Smart 15s sync loop: live DHCP leases, nft quota deltas, guest expiry, WAN watchdog & battery UPS alerts.
-	// Calls PolicyApplier.ApplyDiff(..., false) so dnsmasq/tc NEVER restart unless config/state actually changed!
+	// Smart 15s sync loop: live DHCP leases, nft quota deltas, guest expiry, adblock auto-resume, WAN watchdog & battery UPS alerts.
+	// Calls PolicyApplier.ApplyFromStore(..., false) inside lock so dnsmasq/tc NEVER restart unless config/state actually changed!
 	stop := make(chan struct{})
 	if !*demo {
 		go func() {
 			t := time.NewTicker(15 * time.Second)
 			defer t.Stop()
+			acInit := false
 			wasAC := true
+			wasPaused := netos.IsAdblockPaused()
+			lastDay := time.Now().Format("2006-01-02")
+			notify := func(ac store.AlertsConfig, key, title, body string) {
+				go func() { _ = netos.SendAlertWebhook(ac, key, title, body, false) }()
+			}
 			for {
 				select {
 				case <-stop:
@@ -98,29 +105,46 @@ func main() {
 					leasesChanged, newDevs := netos.SyncDnsmasqLeases(st, "", false)
 					ac, _ := st.GetAlertsConfig()
 					for _, nd := range newDevs {
-						_ = netos.SendAlertWebhook(ac, "new_device", "New Device Joined", fmt.Sprintf("%s (%s · %s)", nd.Name, nd.IP, nd.MAC), false)
+						notify(ac, "new_device", "New Device Joined", fmt.Sprintf("%s (%s · %s)", nd.Name, nd.IP, nd.MAC))
 					}
-					crossed := tracker.Sample(st, false)
+					crossed, warned := tracker.SampleDetailed(st, false)
+					for _, wd := range warned {
+						notify(ac, "quota", "Quota Warning (80%)", fmt.Sprintf("%s reached 80%% of data quota", wd.Name))
+					}
 					for _, cd := range crossed {
-						_ = netos.SendAlertWebhook(ac, "quota", "Quota Limit Reached", fmt.Sprintf("%s -> %s", cd.Name, cd.QuotaState), false)
+						notify(ac, "quota", "Quota Limit Reached", fmt.Sprintf("%s -> %s", cd.Name, cd.QuotaState))
 					}
 					expired := st.ExpireGuests(time.Now().Unix())
-					wentDown, recovered, wdSt := watchdog.Probe(cfg.UpstreamGW, cfg.AutoFailover)
+					wentDown, recovered, wdSt := watchdog.ProbeWithIFace(cfg.WANIFace, cfg.UpstreamGW, cfg.AutoFailover)
+					if wdSt.InternetOK {
+						mon.SetLatency(wdSt.InternetMs)
+					} else {
+						mon.SetLatency(0)
+					}
 					if wentDown {
-						_ = netos.SendAlertWebhook(ac, "isp", "WAN Outage", wdSt.Summary(), false)
+						notify(ac, "isp", "WAN Outage", wdSt.Summary())
 					} else if recovered {
-						_ = netos.SendAlertWebhook(ac, "isp", "WAN Restored", wdSt.Summary(), false)
+						notify(ac, "isp", "WAN Restored", wdSt.Summary())
 					}
 					hm := mon.SampleHost(cfg.WANIFace)
-					if wasAC && !hm.ACOnline && hm.BatteryPct > 0 {
-						_ = netos.SendAlertWebhook(ac, "battery", "Power Outage (UPS Battery)", fmt.Sprintf("Switched to battery (%d%%)", hm.BatteryPct), false)
+					if !acInit {
+						wasAC = hm.ACOnline
+						acInit = true
+					} else if wasAC && !hm.ACOnline && hm.BatteryPct > 0 {
+						notify(ac, "battery", "Power Outage (UPS Battery)", fmt.Sprintf("Switched to battery (%d%%)", hm.BatteryPct))
 					}
 					wasAC = hm.ACOnline
 
-					if leasesChanged || len(crossed) > 0 || expired > 0 {
-						if b, err := st.ExportBundle(); err == nil {
-							_, _ = applier.ApplyDiff(b, false, false)
-						}
+					pausedNow := netos.IsAdblockPaused()
+					adblockResumed := wasPaused && !pausedNow
+					wasPaused = pausedNow
+
+					curDay := time.Now().Format("2006-01-02")
+					dayRolled := curDay != lastDay
+					lastDay = curDay
+
+					if leasesChanged || len(crossed) > 0 || expired > 0 || adblockResumed || dayRolled {
+						_, _ = applier.ApplyFromStore(st.ExportBundle, false, false)
 					}
 				}
 			}
@@ -131,11 +155,17 @@ func main() {
 		Addr:              *listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	guestSrv := &http.Server{
 		Addr:              *guestListen,
 		Handler:           srv.GuestPortalHandler(),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -143,8 +173,10 @@ func main() {
 		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 		<-sig
 		close(stop)
-		_ = httpSrv.Close()
-		_ = guestSrv.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+		_ = guestSrv.Shutdown(ctx)
 	}()
 
 	go func() {

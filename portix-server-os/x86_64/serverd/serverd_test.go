@@ -295,9 +295,11 @@ func TestSingleNicHairpinNatAndGuestIsolation(t *testing.T) {
 		"192.168.1.0/24",
 		"guest_allowed",
 		"de:ad:be:ef:77:01 . 192.168.77.120",
-		"guest_input",
+		"guest_dns_dhcp",
+		"guest_portal",
+		"guest_block_admin",
 		"guest_forward",
-		"tcp dport { 53, 8088 } accept",
+		"tcp dport { 53, 80, 8088 } accept",
 		"drop",
 	} {
 		if !strings.Contains(out, must) {
@@ -359,13 +361,18 @@ func TestLeaseSyncAndCounterReset(t *testing.T) {
 	if phone.Name != "Hashir Phone" || phone.DLMbps != 25 || phone.IP != "192.168.1.111" {
 		t.Fatalf("lease sync overwrote custom metadata or missed IP update: %+v", phone)
 	}
-	// Reset-safe counter accounting
+	// Reset-safe counter accounting (first sample seeds baseline so daemon restart never double-counts!)
 	nftJSON := []byte(`{"nftables":[{"rule":{"comment":"rx_aa1122334455","expr":[{"counter":{"bytes":60000000}}]}},{"rule":{"comment":"tx_aa1122334455","expr":[{"counter":{"bytes":10000000}}]}}]}`)
 	snap1 := netos.ParseNftAcctJSON(nftJSON)
 	ct := netos.NewCounterTracker()
 	now := time.Now()
-	ct.ApplyDeltas(st, snap1, now)
-	// Counter drops to 50MB after nft reload -> must ADD 50MB, not ignore or go negative!
+	if c := ct.ApplyDeltas(st, snap1, now); len(c) != 0 {
+		t.Fatalf("first baseline sample should not add cumulative counters, got %+v", c)
+	}
+	// +60MB RX delta
+	snapMid := map[string][2]int64{"aa:11:22:33:44:55": {120000000, 10000000}}
+	ct.ApplyDeltas(st, snapMid, now)
+	// Counter drops to 50MB after nft reload -> must ADD 50MB, crossing 100MB!
 	snap2 := map[string][2]int64{"aa:11:22:33:44:55": {50 * 1024 * 1024, 0}}
 	crossed := ct.ApplyDeltas(st, snap2, now)
 	if len(crossed) != 1 {
@@ -393,8 +400,8 @@ func TestPolicyApplierSkipsUnchanged(t *testing.T) {
 	}
 	b.DNSRules = append(b.DNSRules, store.DNSRule{Domain: "track.example.com", Action: "block", Enabled: true})
 	third, err := pa.ApplyDiff(b, true, false)
-	if err != nil || len(third) != 1 || third[0] != "dnsmasq-sighup" {
-		t.Fatalf("expected DNS-only change to trigger only dnsmasq-sighup, got %v err=%v", third, err)
+	if err != nil || len(third) != 1 || third[0] != "dnsmasq-reload" {
+		t.Fatalf("expected DNS-only change to trigger only dnsmasq-reload, got %v err=%v", third, err)
 	}
 }
 
@@ -465,7 +472,7 @@ func TestIWListAPAndWoLAndAppBlocksAndConntrack(t *testing.T) {
 	}
 	ctRaw := "ipv4 2 tcp 6 431999 ESTABLISHED src=192.168.1.120 dst=142.250.193.78 sport=51234 dport=443 packets=12 bytes=4096 src=142.250.193.78 dst=192.168.1.120 sport=443 dport=51234 packets=8 bytes=8192 [ASSURED]\n"
 	flows := netos.ParseConntrackLines(ctRaw, "192.168.1.120")
-	if len(flows) != 1 || flows[0].Proto != "tcp" || flows[0].DPort != 443 || flows[0].Bytes != 12288 {
+	if len(flows) != 1 || flows[0].Proto != "tcp" || flows[0].State != "ESTABLISHED" || flows[0].DPort != 443 || flows[0].Bytes != 12288 {
 		t.Fatalf("unexpected parsed conntrack flows: %+v", flows)
 	}
 }
@@ -518,5 +525,157 @@ func TestGuestPortalIsolation(t *testing.T) {
 	_ = pr2.Body.Close()
 	if out2["status"] != "pending" {
 		t.Fatalf("expected manual approval mode to yield pending, got %+v", out2)
+	}
+	// Guest status MUST require matching status_token (no sequential IDOR!)
+	rBadTok, _ := http.Get(ts.URL + "/api/guest/status?id=1&token=wrong")
+	if rBadTok == nil || rBadTok.StatusCode != 404 {
+		t.Fatalf("expected 404 on wrong guest status token, got %v", rBadTok)
+	}
+	if rBadTok != nil {
+		_ = rBadTok.Body.Close()
+	}
+}
+
+func TestAuditCriticalSecurityAndPacketPathRegressions(t *testing.T) {
+	// 1. POST /api/auth/setup MUST reject proxied loopback & demo mode
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	auth := api.NewAuth(st, "nonexistent", false)
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(false), auth, false, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	req, _ := http.NewRequest("POST", ts.URL+"/api/auth/setup", bytes.NewReader([]byte(`{"username":"hacker","password":"password123"}`)))
+	req.Header.Set("X-Forwarded-For", "203.0.113.9")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 403 {
+		t.Fatalf("proxied /api/auth/setup MUST return 403, got err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	// Proxied /api/wifi on fresh server MUST return 401 (no cloudflared loopback bypass!)
+	reqW, _ := http.NewRequest("GET", ts.URL+"/api/wifi", nil)
+	reqW.Header.Set("CF-Connecting-IP", "203.0.113.9")
+	rw, err := http.DefaultClient.Do(reqW)
+	if err != nil || rw.StatusCode != 401 {
+		t.Fatalf("proxied /api/wifi MUST return 401, got err=%v resp=%v", err, rw)
+	}
+	_ = rw.Body.Close()
+
+	// Cross-origin mutating request MUST return 403 CSRF guard
+	reqC, _ := http.NewRequest("POST", ts.URL+"/api/auth/login", bytes.NewReader([]byte(`{"username":"admin","password":"x"}`)))
+	reqC.Header.Set("Origin", "https://evil.example")
+	rc, err := http.DefaultClient.Do(reqC)
+	if err != nil || rc.StatusCode != 403 {
+		t.Fatalf("cross-origin login MUST return 403, got err=%v resp=%v", err, rc)
+	}
+	_ = rc.Body.Close()
+
+	// 2. nftables injection, SYNFloodGuard, Guest AP chain input & port-80 redirect, vlan:1 & self dst, IPv6
+	b := store.ConfigBundle{
+		Config: store.Config{
+			Mode: "dual-nic-gw", WANIFace: "eth1", LANIFace: "eth0", LANIP: "192.168.1.2",
+			LANCIDR: "192.168.1.2/24", SYNFloodGuard: true, BogonFilter: true,
+		},
+		Devices: []store.Device{
+			{MAC: "aa:bb:cc:11:22:33\nflush ruleset\n", IP: "192.168.1.50"},
+		},
+		ACLRules: []store.ACLRule{
+			{Num: 130, Chain: "FWD", Action: "DROP", Proto: "any", Src: "vlan:20", Dst: "vlan:1", Enabled: true},
+			{Num: 140, Chain: "FWD", Action: "DROP", Proto: "tcp", Src: "vlan:30", Dst: "self", DstPort: "22,8443", Enabled: true},
+			{Num: 150, Chain: "FWD", Action: "DROP", Proto: "any", Src: "vlan:20\ndrop", Dst: "any", Enabled: true},
+			{Num: 160, Chain: "INPUT", Action: "DROP", Proto: "any", Src: "2001:db8::1", Dst: "self", Enabled: true},
+		},
+		GuestConfig: store.GuestConfig{Enabled: true, Iface: "wlan0", SubnetCIDR: "192.168.77.1/24", GatewayIP: "192.168.77.1"},
+		GuestAllowed: []store.GuestSession{
+			{MAC: "00:00:00:00:00:00", IP: "192.168.77.105", Status: "active"},
+			{MAC: "de:ad:be:ef:77:09", IP: "192.168.77.109", Status: "active"},
+		},
+	}
+	nft := netos.RenderNftRuleset(b, time.Now())
+	for _, forbidden := range []string{"flush ruleset", "00:00:00:00:00:00", "ip saddr 2001:db8::1", "limit rate 40/second burst 80 packets accept"} {
+		if strings.Contains(nft, forbidden) {
+			t.Fatalf("forbidden string %q found in nft ruleset:\n%s", forbidden, nft)
+		}
+	}
+	for _, must := range []string{
+		"limit rate over 40/second burst 80 packets drop",
+		`iifname "wlan0" tcp dport { 53, 80, 8088 } accept`,
+		`redirect to :8088`,
+		`oifname != "wlan0" ip saddr 192.168.77.0/24 masquerade`,
+		`iifname "eth0.20" oifname "eth0" counter drop`,
+		`iifname "eth0.30" fib daddr type local tcp dport { 22,8443 } counter drop`,
+		`ip6 saddr 2001:db8::1 fib daddr type local counter drop`,
+		`iifname != "eth1" ip saddr { 10.0.0.0/8`,
+		"de:ad:be:ef:77:09 . 192.168.77.109",
+	} {
+		if !strings.Contains(nft, must) {
+			t.Fatalf("missing %q in hardened nft ruleset:\n%s", must, nft)
+		}
+	}
+
+	if idxBlock, idxMgmt := strings.Index(nft, `guest_block_admin`), strings.Index(nft, `tcp dport { 22, 80, 443, 8443 } accept`); idxBlock < 0 || idxMgmt < 0 || idxBlock >= idxMgmt {
+		t.Fatalf("guest_block_admin (idx=%d) MUST appear BEFORE RFC1918 mgmt accept (idx=%d):\n%s", idxBlock, idxMgmt, nft)
+	}
+	// 3. Tunnel token newline injection & dnsmasq/hostapd SSID injection
+	if err := netos.SaveTunnelToken("panel", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9\nLD_PRELOAD=/tmp/pwn.so", "portix.hashir.one", true); err == nil {
+		t.Fatal("newline inside tunnel token must be rejected")
+	}
+	hCfg := netos.RenderHostapdGuestConfig(store.GuestConfig{Iface: "wlan0\nlogger=bad", SSID: "Guest\nauth_algs=3", IsolateClients: true})
+	if strings.Contains(hCfg, "\nlogger=bad") || strings.Contains(hCfg, "\nauth_algs=3") {
+		t.Fatalf("hostapd directive injection escaped sanitizer:\n%s", hCfg)
+	}
+	dm := netos.RenderDnsmasqConfig(store.ConfigBundle{
+		Config: store.Config{
+			Mode: "single-nic-gw", LANIFace: "eth0\ndhcp-script=/tmp/evil", LANIP: "192.168.1.2",
+			DHCPStart: "192.168.1.100", DHCPEnd: "192.168.1.220", DHCPLease: "12h\ndhcp-script=/tmp/evil",
+			SafeSearch: true,
+		},
+	})
+	if strings.Contains(dm, "dhcp-script=") || strings.Contains(dm, "cname=") {
+		t.Fatalf("dnsmasq injection or broken cname leaked:\n%s", dm)
+	}
+}
+
+func TestEmptyNonDemoAllEndpointsNoNullSlices(t *testing.T) {
+	st, _ := store.Open(":memory:")
+	defer st.Close()
+	auth := api.NewAuth(st, "", false)
+	_ = auth.SetupAdmin("admin", "secret123")
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6-beta"), netos.NewInstallerRunner(false), auth, false, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	lr, _ := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader([]byte(`{"username":"admin","password":"secret123"}`)))
+	ck := lr.Cookies()[0]
+	_ = lr.Body.Close()
+
+	for _, ep := range []string{
+		"/api/devices", "/api/acl", "/api/vlans", "/api/nat", "/api/dns",
+		"/api/revisions", "/api/audit", "/api/interfaces", "/api/server/docker",
+		"/api/server/sites", "/api/server/disks",
+	} {
+		req, _ := http.NewRequest("GET", ts.URL+ep, nil)
+		req.AddCookie(ck)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil || r.StatusCode != 200 {
+			t.Fatalf("GET %s failed: %v %v", ep, err, r)
+		}
+		var body any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = r.Body.Close()
+		if _, ok := body.([]any); !ok {
+			t.Fatalf("endpoint %s returned %T (%v) instead of JSON array []", ep, body, body)
+		}
+	}
+	// /api/adblock must return app_blocks: [] (not null)
+	req, _ := http.NewRequest("GET", ts.URL+"/api/adblock", nil)
+	req.AddCookie(ck)
+	r, _ := http.DefaultClient.Do(req)
+	var ab map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&ab)
+	_ = r.Body.Close()
+	if _, ok := ab["app_blocks"].([]any); !ok {
+		t.Fatalf("/api/adblock app_blocks returned %T instead of []", ab["app_blocks"])
 	}
 }

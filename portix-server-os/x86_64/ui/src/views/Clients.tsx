@@ -1,8 +1,8 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Activity, Download, Plus, Power, Search, ShieldAlert, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { Modal } from '../components/Modal';
-import type { Config, ConntrackFlow, Device } from '../types';
+import type { Config, ConntrackFlow, Device, VLAN } from '../types';
 
 export function ClientsView({
   devices: rawDevices,
@@ -21,19 +21,49 @@ export function ClientsView({
   const [statusFilter, setStatusFilter] = useState('all');
   const [selected, setSelected] = useState<Device | null>(devices[1] || devices[0] || null);
   const [draft, setDraft] = useState<Device | null>(selected);
+  const [isNew, setIsNew] = useState(false);
+  const [vlans, setVLANs] = useState<VLAN[]>([]);
   const [saving, setSaving] = useState(false);
   const [wolMsg, setWolMsg] = useState('');
+  const [wolErr, setWolErr] = useState('');
   const [flowsOpen, setFlowsOpen] = useState(false);
   const [flows, setFlows] = useState<ConntrackFlow[]>([]);
 
+  useEffect(() => {
+    void api.get<VLAN[]>('/api/vlans').then((v) => setVLANs(v || [])).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (isNew) return;
+    if (!selected && devices.length > 0) {
+      const first = devices[1] || devices[0];
+      setSelected(first);
+      setDraft({ ...first });
+      return;
+    }
+    if (selected) {
+      const fresh = devices.find((d) => d.mac === selected.mac);
+      if (fresh) {
+        setSelected(fresh);
+      } else if (devices.length > 0) {
+        setSelected(devices[0]);
+        setDraft({ ...devices[0] });
+      } else {
+        setSelected(null);
+        setDraft(null);
+      }
+    }
+  }, [devices, isNew, selected?.mac]);
+
   const sendWoL = async (mac: string) => {
     setWolMsg('');
+    setWolErr('');
     try {
       await api.post(`/api/devices/${encodeURIComponent(mac)}/wol`);
       setWolMsg(`Wake-on-LAN packet sent to ${mac}`);
       setTimeout(() => setWolMsg(''), 3000);
     } catch (e) {
-      setWolMsg(String(e));
+      setWolErr(String(e));
     }
   };
 
@@ -47,9 +77,12 @@ export function ClientsView({
     }
   };
 
-  const pick = (d: Device) => {
+  const pick = (d: Device, createMode = false) => {
+    setIsNew(createMode);
     setSelected(d);
     setDraft({ ...d });
+    setWolErr('');
+    setWolMsg('');
   };
 
   const filtered = devices.filter((d) => {
@@ -64,22 +97,54 @@ export function ClientsView({
   const apply = async () => {
     if (!draft) return;
     setSaving(true);
+    setWolErr('');
+    setWolMsg('');
     try {
-      await api.put(`/api/devices/${encodeURIComponent(draft.mac)}`, draft);
+      await api.put(`/api/devices/${encodeURIComponent(draft.mac.trim())}`, { ...draft, mac: draft.mac.trim() });
+      setIsNew(false);
+      setSelected({ ...draft });
+      setWolMsg(`Saved policy for ${draft.name || draft.mac}`);
+      setTimeout(() => setWolMsg(''), 2500);
       onRefresh();
+    } catch (e) {
+      setWolErr(String(e));
     } finally {
       setSaving(false);
     }
   };
 
+  const pauseDevice = async (minutes: number) => {
+    if (!draft || draft.is_admin) return;
+    setWolErr('');
+    setWolMsg('');
+    try {
+      await api.post(`/api/devices/${encodeURIComponent(draft.mac)}/pause`, { minutes });
+      const nextPause = minutes > 0 ? Math.floor(Date.now() / 1000) + minutes * 60 : 0;
+      const updated = { ...draft, blocked: false, pause_until: nextPause };
+      setDraft(updated);
+      setSelected(updated);
+      setWolMsg(minutes > 0 ? `Paused ${draft.name} for 1 hour (flows flushed).` : `Resumed ${draft.name}.`);
+      onRefresh();
+    } catch (e) {
+      setWolErr(String(e));
+    }
+  };
+
   const exportCSV = () => {
+    const csvCell = (val: unknown) => {
+      const s = String(val ?? '');
+      const safe = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+      return `"${safe.replace(/"/g, '""')}"`;
+    };
     const hdr = 'Name,MAC,IP,VLAN,DL_Mbps,UL_Mbps,DailyUsedMB,DailyQuotaMB,QoS,State\n';
-    const rows = devices.map((d) => `${d.name},${d.mac},${d.ip},${d.vlan_id},${d.dl_mbps},${d.ul_mbps},${d.daily_used_mb.toFixed(1)},${d.daily_quota_mb},${d.qos_tier},${d.quota_state}`).join('\n');
-    const blob = new Blob([hdr + rows], { type: 'text/csv' });
+    const rows = devices.map((d) => [d.name, d.mac, d.ip, d.vlan_id, d.dl_mbps, d.ul_mbps, d.daily_used_mb.toFixed(1), d.daily_quota_mb, d.qos_tier, d.quota_state].map(csvCell).join(',')).join('\n');
+    const blob = new Blob([hdr + rows], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    a.href = url;
     a.download = 'portix-clients.csv';
     a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   return (
@@ -98,9 +163,9 @@ export function ClientsView({
           </div>
           <select value={vlanFilter} onChange={(e) => setVlanFilter(e.target.value)} className="field-input h-8 px-1.5 text-xs">
             <option value="all">All VLANs</option>
-            <option value="1">VLAN 1</option>
-            <option value="20">VLAN 20</option>
-            <option value="30">VLAN 30</option>
+            {(vlans.length > 0 ? vlans : [{ id: 1, name: 'Core LAN' } as VLAN]).map((v) => (
+              <option key={v.id} value={String(v.id)}>VLAN {v.id}</option>
+            ))}
           </select>
           <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)} className="field-input h-8 px-1.5 text-xs">
             <option value="all">All</option>
@@ -125,11 +190,11 @@ export function ClientsView({
             type="button"
             onClick={() =>
               pick({
-                mac: '02:00:00:00:00:99',
-                name: 'New-Device',
+                mac: '',
+                name: '',
                 hostname: '',
                 vendor: 'Custom',
-                ip: '192.168.1.200',
+                ip: '',
                 static_ip: true,
                 vlan_id: 1,
                 dl_mbps: 10,
@@ -152,7 +217,7 @@ export function ClientsView({
                 quota_state: 'ok',
                 connections: 0,
                 last_seen: 0,
-              })
+              }, true)
             }
             className="btn-ghost flex h-8 items-center gap-1 px-2 text-xs whitespace-nowrap"
           >
@@ -255,13 +320,48 @@ export function ClientsView({
               <input
                 value={draft.name}
                 onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                placeholder="Device name"
                 className="field-input mt-1 h-8 w-full px-2 text-sm font-medium"
               />
-              <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-dim">
-                <span>MAC: {draft.mac.toUpperCase()}</span>
-                <label className="flex items-center gap-1.5 text-muted">
-                  <input type="checkbox" checked={draft.static_ip} onChange={(e) => setDraft({ ...draft, static_ip: e.target.checked })} />
-                  Static IP
+              {isNew ? (
+                <div className="mt-1.5 font-mono text-[10px]">
+                  <input
+                    value={draft.mac}
+                    onChange={(e) => setDraft({ ...draft, mac: e.target.value })}
+                    placeholder="MAC e.g. aa:bb:cc:dd:ee:ff"
+                    className="field-input h-7 w-full px-2 font-mono text-[11px]"
+                  />
+                </div>
+              ) : (
+                <div className="mt-1.5 flex items-center justify-between font-mono text-[10px] text-dim">
+                  <span>MAC: {draft.mac.toUpperCase()}</span>
+                  <label className="flex items-center gap-1.5 text-muted">
+                    <input type="checkbox" checked={draft.static_ip} onChange={(e) => setDraft({ ...draft, static_ip: e.target.checked })} />
+                    Static IP
+                  </label>
+                </div>
+              )}
+              <div className="mt-2 grid grid-cols-3 gap-1.5">
+                <label className="col-span-2 text-[10px] text-muted">
+                  IPv4 Address
+                  <input
+                    value={draft.ip}
+                    onChange={(e) => setDraft({ ...draft, ip: e.target.value })}
+                    placeholder="192.168.1.50"
+                    className="field-input mt-0.5 h-7 w-full px-2 font-mono text-[11px]"
+                  />
+                </label>
+                <label className="text-[10px] text-muted">
+                  VLAN
+                  <select
+                    value={draft.vlan_id}
+                    onChange={(e) => setDraft({ ...draft, vlan_id: Number(e.target.value) })}
+                    className="field-input mt-0.5 h-7 w-full px-1 font-mono text-[11px]"
+                  >
+                    {(vlans.length > 0 ? vlans : [{ id: 1, name: 'Core LAN' } as VLAN]).map((v) => (
+                      <option key={v.id} value={v.id}>V{v.id}</option>
+                    ))}
+                  </select>
                 </label>
               </div>
             </div>
@@ -331,10 +431,12 @@ export function ClientsView({
                 Daily Limit (GB)
                 <input
                   data-osk="num"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   type="number"
-                  value={Math.round(draft.daily_quota_mb / 1024)}
-                  onChange={(e) => setDraft({ ...draft, daily_quota_mb: Number(e.target.value) * 1024 })}
+                  min="0"
+                  step="0.5"
+                  value={Number((draft.daily_quota_mb / 1024).toFixed(2))}
+                  onChange={(e) => setDraft({ ...draft, daily_quota_mb: Math.max(0, Math.round(Number(e.target.value || 0) * 1024)) })}
                   className="field-input mt-1 h-8 w-full px-2 font-mono text-xs tabular-nums"
                 />
               </label>
@@ -342,10 +444,12 @@ export function ClientsView({
                 Monthly Limit (GB)
                 <input
                   data-osk="num"
-                  inputMode="numeric"
+                  inputMode="decimal"
                   type="number"
-                  value={Math.round(draft.monthly_quota_mb / 1024)}
-                  onChange={(e) => setDraft({ ...draft, monthly_quota_mb: Number(e.target.value) * 1024 })}
+                  min="0"
+                  step="0.5"
+                  value={Number((draft.monthly_quota_mb / 1024).toFixed(2))}
+                  onChange={(e) => setDraft({ ...draft, monthly_quota_mb: Math.max(0, Math.round(Number(e.target.value || 0) * 1024)) })}
                   className="field-input mt-1 h-8 w-full px-2 font-mono text-xs tabular-nums"
                 />
               </label>
@@ -392,7 +496,7 @@ export function ClientsView({
               <button
                 type="button"
                 disabled={draft.is_admin}
-                onClick={() => setDraft({ ...draft, blocked: false, pause_until: Math.floor(Date.now() / 1000) + 3600 })}
+                onClick={() => void pauseDevice(60)}
                 className={`rounded-[4px] border py-1.5 text-[11px] ${!draft.blocked && draft.pause_until > Date.now() / 1000 ? 'border-warn bg-warn/15 text-warn' : 'border-line text-muted'}`}
               >
                 Pause 1h
@@ -425,14 +529,33 @@ export function ClientsView({
               <Activity className="size-3.5 text-cobalt" /> Live Flows
             </button>
           </div>
+          {wolErr && <div className="font-mono text-[10px] text-bad">{wolErr}</div>}
           {wolMsg && <div className="font-mono text-[10px] text-ok">{wolMsg}</div>}
 
           <div className="flex items-center gap-2 border-t border-linesub pt-3">
-            <button type="button" onClick={() => selected && setDraft({ ...selected })} className="btn-ghost h-9 flex-1 text-xs">
+            {!isNew && !draft.is_admin && (
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!window.confirm(`Delete device "${draft.name || draft.mac}"?`)) return;
+                  try {
+                    await api.del(`/api/devices/${encodeURIComponent(draft.mac)}`);
+                    setSelected(null);
+                    setDraft(null);
+                    onRefresh();
+                  } catch (e) { setWolErr(String(e)); }
+                }}
+                className="btn-ghost flex h-9 items-center justify-center px-2.5 text-bad hover:bg-bad/10"
+                aria-label="Delete device"
+              >
+                <Trash2 className="size-3.5" />
+              </button>
+            )}
+            <button type="button" onClick={() => { if (isNew) { setIsNew(false); const next = devices[0] || null; setSelected(next); setDraft(next ? { ...next } : null); } else if (selected) { setDraft({ ...selected }); } }} className="btn-ghost h-9 flex-1 text-xs">
               Discard
             </button>
             <button type="button" disabled={saving} onClick={apply} className="btn-cobalt h-9 flex-[2] text-xs">
-              {saving ? 'Applying...' : 'Apply Policy'}
+              {saving ? 'Applying...' : isNew ? 'Save Lease' : 'Apply Policy'}
             </button>
           </div>
         </aside>
@@ -453,8 +576,12 @@ export function ClientsView({
                 <button
                   type="button"
                   onClick={async () => {
-                    await api.post('/api/flows/kill', { src: f.src, dst: f.dst });
-                    setFlows((cur) => cur.filter((_, j) => j !== idx));
+                    try {
+                      await api.post('/api/flows/kill', { src: f.src, dst: f.dst });
+                      setFlows((cur) => cur.filter((_, j) => j !== idx));
+                    } catch (e) {
+                      setWolErr(String(e));
+                    }
                   }}
                   className="text-dim hover:text-bad"
                   aria-label="Kill flow"

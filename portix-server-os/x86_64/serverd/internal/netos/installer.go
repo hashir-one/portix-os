@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 )
+
+var safeTzRe = regexp.MustCompile(`^[A-Za-z0-9_+/.-]{1,64}$`)
 
 type InstallReq struct {
 	Disk     string `json:"disk"`
@@ -56,9 +61,20 @@ func (ir *InstallerRunner) Start(req InstallReq) error {
 		ir.mu.Unlock()
 		return fmt.Errorf("installation already running")
 	}
-	if req.Disk == "" || !strings.HasPrefix(req.Disk, "/dev/") {
+	if req.Disk == "" || !strings.HasPrefix(req.Disk, "/dev/") || strings.Contains(req.Disk, "..") {
 		ir.mu.Unlock()
 		return fmt.Errorf("select a valid target disk")
+	}
+	tz := orDefault(req.Timezone, "Asia/Kolkata")
+	if !safeTzRe.MatchString(tz) || strings.Contains(tz, "..") {
+		ir.mu.Unlock()
+		return fmt.Errorf("invalid timezone")
+	}
+	if !ir.demo {
+		if _, err := os.Stat(filepath.Join("/usr/share/zoneinfo", tz)); err != nil {
+			ir.mu.Unlock()
+			return fmt.Errorf("timezone not found: %s", tz)
+		}
 	}
 	ir.st = InstallStatus{Running: true, Pct: 2, Stage: "Launching Debian 12 installer backend..."}
 	ir.mu.Unlock()
@@ -75,39 +91,55 @@ func (ir *InstallerRunner) Start(req InstallReq) error {
 			"--disk", req.Disk,
 			"--scheme", orDefault(req.Scheme, "mbr"),
 			"--hostname", orDefault(req.Hostname, "portix-server"),
-			"--tz", orDefault(req.Timezone, "Asia/Kolkata"),
+			"--tz", tz,
 			"--keymap", orDefault(req.Keymap, "us"),
 			"--profile", orDefault(req.Profile, "full"),
 			"--lid", orDefault(req.Lid, "server"),
 			"--gw-mode", orDefault(req.GWMode, "host"),
 		}
 		if req.Password != "" {
-			if f, err := os.CreateTemp("", "portix-pw-*"); err == nil {
-				_ = f.Chmod(0600)
-				_, _ = f.WriteString(req.Password)
-				_ = f.Close()
-				defer os.Remove(f.Name())
-				args = append(args, "--password-file", f.Name())
+			f, err := os.CreateTemp("", "portix-pw-*")
+			if err != nil {
+				ir.fail("failed creating temporary password file: " + err.Error())
+				return
 			}
+			_ = f.Chmod(0600)
+			if _, werr := f.WriteString(req.Password); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(f.Name())
+				ir.fail("failed writing temporary password file: " + werr.Error())
+				return
+			}
+			_ = f.Close()
+			defer os.Remove(f.Name())
+			args = append(args, "--password-file", f.Name())
 		}
 		cmd := exec.Command("/usr/local/bin/portix-install", args...)
-		stdout, err := cmd.StdoutPipe()
-		if err != nil {
-			ir.fail(err.Error())
-			return
-		}
+		pr, pw := io.Pipe()
+		cmd.Stdout = pw
+		cmd.Stderr = pw
 		if err := cmd.Start(); err != nil {
+			_ = pw.Close()
+			_ = pr.Close()
 			ir.fail(err.Error())
 			return
 		}
-		sc := bufio.NewScanner(stdout)
-		for sc.Scan() {
-			raw := sc.Text()
-			ir.mu.Lock()
-			ir.ingestLineLocked(raw)
-			ir.mu.Unlock()
-		}
-		err = cmd.Wait()
+		doneRead := make(chan struct{})
+		go func() {
+			defer close(doneRead)
+			sc := bufio.NewScanner(pr)
+			sc.Buffer(make([]byte, 64*1024), 1<<20)
+			for sc.Scan() {
+				raw := sc.Text()
+				ir.mu.Lock()
+				ir.ingestLineLocked(raw)
+				ir.mu.Unlock()
+			}
+		}()
+		err := cmd.Wait()
+		_ = pw.Close()
+		<-doneRead
+		_ = pr.Close()
 		ir.mu.Lock()
 		ir.st.Running = false
 		ir.st.Done = true

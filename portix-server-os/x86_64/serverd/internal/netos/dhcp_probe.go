@@ -96,12 +96,13 @@ func probeDHCPBroadcast(iface string) DHCPProbeResult {
 	xid := binary.BigEndian.Uint32(xidBuf[:])
 	pkt := EncodeDHCPDiscover(mac, xid)
 
-	pc, err := net.ListenPacket("udp4", "0.0.0.0:68")
+	pc, err := listenDHCPPacketConn(iface)
 	if err != nil {
 		return DHCPProbeResult{
-			IFace:    iface,
-			Conflict: false,
-			Detail:   fmt.Sprintf("Could not bind UDP :68 (%v) — verify modem DHCP is OFF before switching to Single-NIC GW.", err),
+			IFace:            iface,
+			Conflict:         false,
+			ProbeUnavailable: true,
+			Detail:           fmt.Sprintf("Probe unavailable on %s (UDP :68 busy: %v) — manually verify modem DHCP is OFF before enabling Single-NIC GW.", iface, err),
 		}
 	}
 	defer pc.Close()

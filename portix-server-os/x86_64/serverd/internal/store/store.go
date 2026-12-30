@@ -1,7 +1,9 @@
 package store
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -58,20 +60,21 @@ type GuestConfig struct {
 
 // GuestSession tracks one guest Wi-Fi captive-portal request or active lease.
 type GuestSession struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Reason     string `json:"reason"`
-	MAC        string `json:"mac"`
-	IP         string `json:"ip"`
-	Status     string `json:"status"` // pending | active | denied | expired | kicked
-	DLMbps     int    `json:"dl_mbps"`
-	ULMbps     int    `json:"ul_mbps"`
-	QuotaMB    int64  `json:"quota_mb"`
-	UsedBytes  int64  `json:"used_bytes"`
-	CreatedAt  int64  `json:"created_at"`
-	ExpiresAt  int64  `json:"expires_at"`
-	EndedAt    int64  `json:"ended_at"`
-	EndReason  string `json:"end_reason"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Reason      string `json:"reason"`
+	MAC         string `json:"mac"`
+	IP          string `json:"ip"`
+	Status      string `json:"status"` // pending | active | denied | expired | kicked
+	DLMbps      int    `json:"dl_mbps"`
+	ULMbps      int    `json:"ul_mbps"`
+	QuotaMB     int64  `json:"quota_mb"`
+	UsedBytes   int64  `json:"used_bytes"`
+	CreatedAt   int64  `json:"created_at"`
+	ExpiresAt   int64  `json:"expires_at"`
+	EndedAt     int64  `json:"ended_at"`
+	EndReason   string `json:"end_reason"`
+	StatusToken string `json:"status_token,omitempty"`
 }
 
 // AlertsConfig stores Discord/Telegram webhook settings (secrets masked on GET!).
@@ -79,8 +82,10 @@ type AlertsConfig struct {
 	Enabled        bool   `json:"enabled"`
 	DiscordWebhook string `json:"discord_webhook,omitempty"`
 	HasDiscord     bool   `json:"has_discord"`
+	ClearDiscord   bool   `json:"clear_discord,omitempty"`
 	TelegramToken  string `json:"telegram_token,omitempty"`
 	HasTelegram    bool   `json:"has_telegram"`
+	ClearTelegram  bool   `json:"clear_telegram,omitempty"`
 	TelegramChatID string `json:"telegram_chat_id"`
 	OnISP          bool   `json:"on_isp"`
 	OnNewDevice    bool   `json:"on_new_device"`
@@ -276,6 +281,11 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if path != ":memory:" {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Chmod(path+suffix, 0600)
+		}
+	}
 	return s, nil
 }
 
@@ -333,7 +343,8 @@ func (s *Store) migrate() error {
 			dl_mbps INTEGER NOT NULL DEFAULT 5, ul_mbps INTEGER NOT NULL DEFAULT 2,
 			quota_mb INTEGER NOT NULL DEFAULT 1024, used_bytes INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL DEFAULT 0,
-			ended_at INTEGER NOT NULL DEFAULT 0, end_reason TEXT NOT NULL DEFAULT ''
+			ended_at INTEGER NOT NULL DEFAULT 0, end_reason TEXT NOT NULL DEFAULT '',
+			status_token TEXT NOT NULL DEFAULT ''
 		);`,
 	}
 	for _, st := range stmts {
@@ -341,6 +352,16 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	// Safe additive column migrations for databases upgraded from alpha.5 / alpha.6
+	_ = s.ensureColumn("guest_sessions", "status_token", "TEXT NOT NULL DEFAULT ''")
+	_ = s.ensureColumn("devices", "schedule", "TEXT NOT NULL DEFAULT ''")
+	_ = s.ensureColumn("devices", "pause_until", "INTEGER NOT NULL DEFAULT 0")
+	_ = s.ensureColumn("devices", "trusted", "INTEGER NOT NULL DEFAULT 1")
+	_ = s.ensureColumn("devices", "is_admin", "INTEGER NOT NULL DEFAULT 0")
+	_ = s.ensureColumn("devices", "burst_mbps", "INTEGER NOT NULL DEFAULT 0")
+	_ = s.ensureColumn("devices", "monthly_quota_mb", "INTEGER NOT NULL DEFAULT 0")
+	_ = s.ensureColumn("devices", "quota_action", "TEXT NOT NULL DEFAULT 'throttle_1m'")
+	_, _ = s.db.Exec(`PRAGMA user_version = 2;`)
 	if _, err := s.getMeta("config"); errors.Is(err, sql.ErrNoRows) {
 		if err := s.SaveConfig(DefaultConfig()); err != nil {
 			return err
@@ -348,6 +369,26 @@ func (s *Store) migrate() error {
 		_ = s.seedDefaults()
 	}
 	return nil
+}
+
+func (s *Store) ensureColumn(table, col, def string) error {
+	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err == nil && name == col {
+			return nil
+		}
+	}
+	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + def)
+	return err
 }
 
 func (s *Store) seedDefaults() error {
@@ -392,10 +433,22 @@ func (s *Store) GetConfig() (Config, error) {
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		return DefaultConfig(), err
 	}
+	if c.DNSUpstream == nil {
+		c.DNSUpstream = []string{"1.1.1.1", "8.8.8.8"}
+	}
+	if c.AppBlocks == nil {
+		c.AppBlocks = []string{}
+	}
 	return c, nil
 }
 
 func (s *Store) SaveConfig(c Config) error {
+	if c.DNSUpstream == nil {
+		c.DNSUpstream = []string{"1.1.1.1", "8.8.8.8"}
+	}
+	if c.AppBlocks == nil {
+		c.AppBlocks = []string{}
+	}
 	c.UpdatedAt = time.Now().Unix()
 	b, err := json.Marshal(c)
 	if err != nil {
@@ -465,8 +518,9 @@ func (s *Store) UpsertDevice(d Device) error {
 }
 
 func (s *Store) ListDevices() ([]Device, error) {
-	dayB := time.Now().Format("2006-01-02")
-	monB := time.Now().Format("2006-01")
+	now := time.Now()
+	dayB := now.Format("2006-01-02")
+	monB := now.Format("2006-01")
 	rows, err := s.db.Query(`SELECT d.mac,d.name,d.hostname,d.vendor,d.ip,d.static_ip,d.vlan_id,d.dl_mbps,d.ul_mbps,d.burst_mbps,d.qos_tier,
 		d.daily_quota_mb,d.monthly_quota_mb,d.quota_action,d.blocked,d.pause_until,d.schedule,d.trusted,d.is_admin,d.last_seen,
 		COALESCE(qd.rx_bytes + qd.tx_bytes, 0), COALESCE(qm.rx_bytes + qm.tx_bytes, 0)
@@ -478,8 +532,7 @@ func (s *Store) ListDevices() ([]Device, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	now := time.Now()
-	var out []Device
+	out := make([]Device, 0)
 	for rows.Next() {
 		var d Device
 		var st, bl, tr, ad int
@@ -560,7 +613,7 @@ func (s *Store) ListACLRules() ([]ACLRule, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []ACLRule
+	out := make([]ACLRule, 0)
 	for rows.Next() {
 		var r ACLRule
 		var en, lk int
@@ -607,7 +660,7 @@ func (s *Store) ListVLANs() ([]VLAN, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []VLAN
+	out := make([]VLAN, 0)
 	for rows.Next() {
 		var v VLAN
 		var iso, en int
@@ -643,7 +696,7 @@ func (s *Store) ListPortForwards() ([]PortForward, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PortForward
+	out := make([]PortForward, 0)
 	for rows.Next() {
 		var pf PortForward
 		var en int
@@ -678,7 +731,7 @@ func (s *Store) ListDNSRules() ([]DNSRule, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []DNSRule
+	out := make([]DNSRule, 0)
 	for rows.Next() {
 		var r DNSRule
 		var en int
@@ -725,7 +778,7 @@ func (s *Store) ListAudit(limit int) ([]AuditEntry, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []AuditEntry
+	out := make([]AuditEntry, 0)
 	for rows.Next() {
 		var a AuditEntry
 		if err := rows.Scan(&a.ID, &a.TS, &a.Category, &a.Message); err != nil {
@@ -741,19 +794,33 @@ func (s *Store) ExportBundle() (ConfigBundle, error) {
 	if err != nil {
 		return ConfigBundle{}, err
 	}
-	devs, _ := s.ListDevices()
-	acls, _ := s.ListACLRules()
-	vlans, _ := s.ListVLANs()
-	pfs, _ := s.ListPortForwards()
-	dns, _ := s.ListDNSRules()
-	gc, _ := s.GetGuestConfig()
-	gs, _ := s.ListGuestSessions(100)
-	var allowed []GuestSession
-	now := time.Now().Unix()
-	for _, g := range gs {
-		if g.Status == "active" && (g.ExpiresAt == 0 || g.ExpiresAt > now) && (g.QuotaMB == 0 || g.UsedBytes < g.QuotaMB*1024*1024) {
-			allowed = append(allowed, g)
-		}
+	devs, err := s.ListDevices()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export devices: %w", err)
+	}
+	acls, err := s.ListACLRules()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export acl: %w", err)
+	}
+	vlans, err := s.ListVLANs()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export vlans: %w", err)
+	}
+	pfs, err := s.ListPortForwards()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export port forwards: %w", err)
+	}
+	dns, err := s.ListDNSRules()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export dns: %w", err)
+	}
+	gc, err := s.GetGuestConfig()
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export guest config: %w", err)
+	}
+	allowed, err := s.ListActiveGuestSessions(time.Now().Unix())
+	if err != nil {
+		return ConfigBundle{}, fmt.Errorf("export active guests: %w", err)
 	}
 	return ConfigBundle{Config: cfg, Devices: devs, ACLRules: acls, VLANs: vlans, PortForwards: pfs, DNSRules: dns, GuestConfig: gc, GuestAllowed: allowed}, nil
 }
@@ -781,7 +848,7 @@ func (s *Store) ListRevisions(includeSnap bool) ([]Revision, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []Revision
+	out := make([]Revision, 0)
 	for rows.Next() {
 		var r Revision
 		var snap string
@@ -805,24 +872,117 @@ func (s *Store) RestoreRevision(id int64) error {
 	if err := json.Unmarshal([]byte(raw), &b); err != nil {
 		return err
 	}
-	if err := s.SaveConfig(b.Config); err != nil {
+	if b.Config.DNSUpstream == nil {
+		b.Config.DNSUpstream = []string{"1.1.1.1", "8.8.8.8"}
+	}
+	if b.Config.AppBlocks == nil {
+		b.Config.AppBlocks = []string{}
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, _ = s.db.Exec(`DELETE FROM acl_rules WHERE locked=0`)
+	defer func() { _ = tx.Rollback() }()
+
+	b.Config.UpdatedAt = time.Now().Unix()
+	cfgJSON, err := json.Marshal(b.Config)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(cfgJSON)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM acl_rules WHERE locked=0`); err != nil {
+		return err
+	}
 	for _, r := range b.ACLRules {
 		if !r.Locked {
-			r.ID = 0
-			_, _ = s.UpsertACLRule(r)
+			if r.Proto == "" {
+				r.Proto = "any"
+			}
+			if r.Src == "" {
+				r.Src = "any"
+			}
+			if r.Dst == "" {
+				r.Dst = "any"
+			}
+			if _, err := tx.Exec(`INSERT INTO acl_rules(num,chain,action,proto,src,dst,dst_port,vlan_spec,enabled,locked,comment) VALUES(?,?,?,?,?,?,?,?,?,0,?)`,
+				r.Num, r.Chain, r.Action, r.Proto, r.Src, r.Dst, r.DstPort, r.VLANSpec, boolInt(r.Enabled), r.Comment); err != nil {
+				return err
+			}
 		}
 	}
-	_, _ = s.db.Exec(`DELETE FROM port_forwards`)
-	for _, pf := range b.PortForwards {
-		pf.ID = 0
-		_ = s.SavePortForward(pf)
+	if _, err := tx.Exec(`DELETE FROM port_forwards`); err != nil {
+		return err
 	}
-	_, _ = s.db.Exec(`DELETE FROM dns_rules`)
+	for _, pf := range b.PortForwards {
+		if _, err := tx.Exec(`INSERT INTO port_forwards(name,proto,ext_port,int_ip,int_port,enabled) VALUES(?,?,?,?,?,?)`,
+			pf.Name, pf.Proto, pf.ExtPort, pf.IntIP, pf.IntPort, boolInt(pf.Enabled)); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM dns_rules`); err != nil {
+		return err
+	}
 	for _, dr := range b.DNSRules {
-		_ = s.SaveDNSRule(dr)
+		dom := strings.ToLower(strings.TrimSpace(dr.Domain))
+		if dom == "" {
+			continue
+		}
+		act := "block"
+		if dr.Action == "allow" {
+			act = "allow"
+		}
+		if _, err := tx.Exec(`INSERT INTO dns_rules(domain,action,note,enabled) VALUES(?,?,?,?)`, dom, act, dr.Note, boolInt(dr.Enabled)); err != nil {
+			return err
+		}
+	}
+	if len(b.VLANs) > 0 || b.VLANs != nil {
+		if _, err := tx.Exec(`DELETE FROM vlans`); err != nil {
+			return err
+		}
+		for _, v := range b.VLANs {
+			if _, err := tx.Exec(`INSERT INTO vlans(id,name,parent,cidr,dhcp_start,dhcp_end,isolated,rate_mbps,enabled) VALUES(?,?,?,?,?,?,?,?,?)`,
+				v.ID, v.Name, v.Parent, v.CIDR, v.DHCPStart, v.DHCPEnd, boolInt(v.Isolated), v.RateMbps, boolInt(v.Enabled)); err != nil {
+				return err
+			}
+		}
+	}
+	if b.Devices != nil {
+		if _, err := tx.Exec(`DELETE FROM devices`); err != nil {
+			return err
+		}
+		for _, d := range b.Devices {
+			m := normMAC(d.MAC)
+			if m == "" {
+				continue
+			}
+			if d.VLANID == 0 {
+				d.VLANID = 1
+			}
+			if d.QoSTier == "" {
+				d.QoSTier = "normal"
+			}
+			if d.QuotaAction == "" {
+				d.QuotaAction = "throttle_1m"
+			}
+			if _, err := tx.Exec(`INSERT INTO devices(mac,name,hostname,vendor,ip,static_ip,vlan_id,dl_mbps,ul_mbps,burst_mbps,qos_tier,daily_quota_mb,monthly_quota_mb,quota_action,blocked,pause_until,schedule,trusted,is_admin,last_seen)
+				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				m, d.Name, d.Hostname, d.Vendor, d.IP, boolInt(d.StaticIP), d.VLANID, d.DLMbps, d.ULMbps, d.BurstMbps,
+				d.QoSTier, d.DailyQuotaMB, d.MonthlyQuotaMB, d.QuotaAction, boolInt(d.Blocked), d.PauseUntil, d.Schedule,
+				boolInt(d.Trusted), boolInt(d.IsAdmin), d.LastSeen); err != nil {
+				return err
+			}
+		}
+	}
+	if b.GuestConfig.SSID != "" {
+		gcJSON, _ := json.Marshal(b.GuestConfig)
+		if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('guest_config',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, string(gcJSON)); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
 	}
 	_ = s.AddAudit("CONFIG", fmt.Sprintf("Rolled back policy to Revision #%d", id))
 	return nil
@@ -859,6 +1019,7 @@ func (s *Store) GetGuestConfig() (GuestConfig, error) {
 }
 
 func (s *Store) SaveGuestConfig(gc GuestConfig) error {
+	gc.SSID = strings.TrimSpace(gc.SSID)
 	if gc.SSID == "" {
 		gc.SSID = "Portix-Guest"
 	}
@@ -871,26 +1032,40 @@ func (s *Store) SaveGuestConfig(gc GuestConfig) error {
 	if gc.ApprovalMode != "manual" {
 		gc.ApprovalMode = "instant"
 	}
-	if gc.DefaultDLMbps <= 0 {
+	if gc.DefaultDLMbps <= 0 || gc.DefaultDLMbps > 1000 {
 		gc.DefaultDLMbps = 5
 	}
-	if gc.DefaultULMbps <= 0 {
+	if gc.DefaultULMbps <= 0 || gc.DefaultULMbps > 1000 {
 		gc.DefaultULMbps = 2
 	}
-	if gc.DefaultMins <= 0 {
+	if gc.DefaultQuotaMB < 0 || gc.DefaultQuotaMB > 1048576 {
+		gc.DefaultQuotaMB = 1024
+	}
+	if gc.DefaultMins <= 0 || gc.DefaultMins > 10080 {
 		gc.DefaultMins = 120
 	}
 	b, _ := json.Marshal(gc)
 	return s.setMeta("guest_config", string(b))
 }
 
+func randomHexToken(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(buf)
+}
+
 func (s *Store) CreateGuestSession(g GuestSession) (int64, error) {
 	if g.CreatedAt == 0 {
 		g.CreatedAt = time.Now().Unix()
 	}
-	res, err := s.db.Exec(`INSERT INTO guest_sessions(name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		g.Name, g.Reason, normMAC(g.MAC), g.IP, g.Status, g.DLMbps, g.ULMbps, g.QuotaMB, g.UsedBytes, g.CreatedAt, g.ExpiresAt, g.EndedAt, g.EndReason)
+	if g.StatusToken == "" {
+		g.StatusToken = randomHexToken(16)
+	}
+	res, err := s.db.Exec(`INSERT INTO guest_sessions(name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason,status_token)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		g.Name, g.Reason, normMAC(g.MAC), g.IP, g.Status, g.DLMbps, g.ULMbps, g.QuotaMB, g.UsedBytes, g.CreatedAt, g.ExpiresAt, g.EndedAt, g.EndReason, g.StatusToken)
 	if err != nil {
 		return 0, err
 	}
@@ -915,14 +1090,34 @@ func (s *Store) ListGuestSessions(limit int) ([]GuestSession, error) {
 		}
 		out = append(out, g)
 	}
-	return out, nil
+	return out, rows.Err()
+}
+
+func (s *Store) ListActiveGuestSessions(now int64) ([]GuestSession, error) {
+	rows, err := s.db.Query(`SELECT id,name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason
+		FROM guest_sessions
+		WHERE status='active' AND (expires_at=0 OR expires_at>?) AND (quota_mb<=0 OR used_bytes < quota_mb*1048576)
+		ORDER BY id DESC`, now)
+	if err != nil {
+		return []GuestSession{}, err
+	}
+	defer rows.Close()
+	out := make([]GuestSession, 0)
+	for rows.Next() {
+		var g GuestSession
+		if err := rows.Scan(&g.ID, &g.Name, &g.Reason, &g.MAC, &g.IP, &g.Status, &g.DLMbps, &g.ULMbps, &g.QuotaMB, &g.UsedBytes, &g.CreatedAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason); err != nil {
+			return out, err
+		}
+		out = append(out, g)
+	}
+	return out, rows.Err()
 }
 
 func (s *Store) GetGuestByID(id int64) (GuestSession, error) {
 	var g GuestSession
-	err := s.db.QueryRow(`SELECT id,name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason
+	err := s.db.QueryRow(`SELECT id,name,reason,mac,ip,status,dl_mbps,ul_mbps,quota_mb,used_bytes,created_at,expires_at,ended_at,end_reason,status_token
 		FROM guest_sessions WHERE id=?`, id).
-		Scan(&g.ID, &g.Name, &g.Reason, &g.MAC, &g.IP, &g.Status, &g.DLMbps, &g.ULMbps, &g.QuotaMB, &g.UsedBytes, &g.CreatedAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason)
+		Scan(&g.ID, &g.Name, &g.Reason, &g.MAC, &g.IP, &g.Status, &g.DLMbps, &g.ULMbps, &g.QuotaMB, &g.UsedBytes, &g.CreatedAt, &g.ExpiresAt, &g.EndedAt, &g.EndReason, &g.StatusToken)
 	return g, err
 }
 
@@ -935,13 +1130,25 @@ func (s *Store) UpdateGuestStatus(id int64, status string, expiresAt int64, endR
 	return err
 }
 
-func (s *Store) ExpireGuests(now int64) int64 {
-	res, err := s.db.Exec(`UPDATE guest_sessions SET status='expired', ended_at=?, end_reason='time_limit' WHERE status='active' AND expires_at > 0 AND expires_at <= ?`, now, now)
-	if err != nil {
-		return 0
+func (s *Store) AddGuestBytes(id int64, delta int64) error {
+	if id <= 0 || delta <= 0 {
+		return nil
 	}
-	n, _ := res.RowsAffected()
-	return n
+	_, err := s.db.Exec(`UPDATE guest_sessions SET used_bytes = used_bytes + ? WHERE id=? AND status='active'`, delta, id)
+	return err
+}
+
+func (s *Store) ExpireGuests(now int64) int64 {
+	var total int64
+	if res, err := s.db.Exec(`UPDATE guest_sessions SET status='expired', ended_at=?, end_reason='time_limit' WHERE status='active' AND expires_at > 0 AND expires_at <= ?`, now, now); err == nil {
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	if res, err := s.db.Exec(`UPDATE guest_sessions SET status='expired', ended_at=?, end_reason='quota_limit' WHERE status='active' AND quota_mb > 0 AND used_bytes >= quota_mb * 1048576`, now); err == nil {
+		n, _ := res.RowsAffected()
+		total += n
+	}
+	return total
 }
 
 func (s *Store) GetAlertsConfig() (AlertsConfig, error) {
@@ -957,14 +1164,22 @@ func (s *Store) GetAlertsConfig() (AlertsConfig, error) {
 }
 
 func (s *Store) SaveAlertsConfig(ac AlertsConfig) error {
-	// Keep existing secrets if caller submitted masked empty strings
 	prev, _ := s.GetAlertsConfig()
-	if strings.TrimSpace(ac.DiscordWebhook) == "" && ac.HasDiscord {
+	ac.DiscordWebhook = strings.TrimSpace(ac.DiscordWebhook)
+	ac.TelegramToken = strings.TrimSpace(ac.TelegramToken)
+	ac.TelegramChatID = strings.TrimSpace(ac.TelegramChatID)
+	if ac.ClearDiscord {
+		ac.DiscordWebhook = ""
+	} else if ac.DiscordWebhook == "" && prev.DiscordWebhook != "" {
 		ac.DiscordWebhook = prev.DiscordWebhook
 	}
-	if strings.TrimSpace(ac.TelegramToken) == "" && ac.HasTelegram {
+	if ac.ClearTelegram {
+		ac.TelegramToken = ""
+	} else if ac.TelegramToken == "" && prev.TelegramToken != "" {
 		ac.TelegramToken = prev.TelegramToken
 	}
+	ac.ClearDiscord = false
+	ac.ClearTelegram = false
 	ac.HasDiscord = ac.DiscordWebhook != ""
 	ac.HasTelegram = ac.TelegramToken != ""
 	b, _ := json.Marshal(ac)

@@ -47,6 +47,7 @@ export function NetworkModeView({
   const [dhcpEnd, setDhcpEnd] = useState(config.dhcp_end);
   const [probeMsg, setProbeMsg] = useState('');
   const [probeConflict, setProbeConflict] = useState(false);
+  const [probeUnavailable, setProbeUnavailable] = useState(false);
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [errMsg, setErrMsg] = useState('');
@@ -102,8 +103,10 @@ export function NetworkModeView({
     setErrMsg('');
     setProbeMsg('Checking LAN for competing DHCP servers...');
     try {
-      const res = await api.post<{ conflict: boolean; detail: string }>(`/api/netctl/probe-dhcp?iface=${encodeURIComponent(lanIF)}`);
+      const probeIF = mode === 'single-nic-gw' ? wanIF : lanIF;
+      const res = await api.post<{ conflict: boolean; probe_unavailable?: boolean; detail: string }>(`/api/netctl/probe-dhcp?iface=${encodeURIComponent(probeIF)}`);
       setProbeConflict(res.conflict);
+      setProbeUnavailable(Boolean(res.probe_unavailable));
       setProbeMsg(res.detail);
     } catch (e) {
       setProbeMsg('');
@@ -318,7 +321,7 @@ export function NetworkModeView({
 
         {probeMsg && (
           <div className={`rounded-[4px] border px-3 py-2 font-mono text-[11px] ${
-            probeConflict ? 'border-warn/40 bg-warn/10 text-warn' : 'border-ok/40 bg-ok/10 text-ok'
+            probeConflict || probeUnavailable ? 'border-warn/40 bg-warn/10 text-warn' : 'border-ok/40 bg-ok/10 text-ok'
           }`}>
             {probeMsg}
           </div>

@@ -68,25 +68,25 @@ export function TopologyView({ config, clients: rawClients, hostname }: { config
           <line x1="470" y1="140" x2="620" y2="140" stroke="#3B82F6" strokeWidth="1.5" />
           <line x1="470" y1="140" x2="620" y2="210" stroke="#F59E0B" strokeWidth="1.5" />
 
-          <rect x="20" y="105" width="120" height="70" rx="6" fill="#16191E" stroke="#23272F" />
-          <text x="80" y="135" fill="#F4F5F7" textAnchor="middle" fontSize="12" fontWeight="600">ISP / WAN</text>
-          <text x="80" y="155" fill="#9CA3AF" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.upstream_gw}</text>
+          <rect x="20" y="105" width="120" height="70" rx="6" fill="var(--bg-card)" stroke="var(--border-hairline)" />
+          <text x="80" y="135" fill="var(--text-primary)" textAnchor="middle" fontSize="12" fontWeight="600">ISP / WAN</text>
+          <text x="80" y="155" fill="var(--text-secondary)" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.upstream_gw}</text>
 
-          <rect x="280" y="92" width="190" height="96" rx="6" fill="#16191E" stroke="#3B82F6" strokeWidth="1.5" />
-          <text x="375" y="124" fill="#F4F5F7" textAnchor="middle" fontSize="13" fontWeight="600">{hostname}</text>
-          <text x="375" y="144" fill="#3B82F6" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.mode}</text>
-          <text x="375" y="164" fill="#9CA3AF" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.lan_ip} · {config.global_dl_mbps}/{config.global_ul_mbps}M</text>
+          <rect x="280" y="92" width="190" height="96" rx="6" fill="var(--bg-card)" stroke="rgb(var(--accent-cobalt-rgb))" strokeWidth="1.5" />
+          <text x="375" y="124" fill="var(--text-primary)" textAnchor="middle" fontSize="13" fontWeight="600">{hostname}</text>
+          <text x="375" y="144" fill="rgb(var(--accent-cobalt-rgb))" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.mode}</text>
+          <text x="375" y="164" fill="var(--text-secondary)" textAnchor="middle" fontSize="10" fontFamily="JetBrains Mono">{config.lan_ip} · {config.global_dl_mbps}/{config.global_ul_mbps}M</text>
 
           {[
-            [620, 42, 'VLAN 1 · Core LAN', `${clients.filter((c) => c.vlan_id === 1).length} devices`, '#22C55E'],
-            [620, 112, 'VLAN 20 · IoT', `${clients.filter((c) => c.vlan_id === 20).length} devices · Isolated`, '#3B82F6'],
-            [620, 182, 'VLAN 30 · Guest', `${clients.filter((c) => c.vlan_id === 30).length} devices · Capped`, '#F59E0B'],
+            [620, 42, 'VLAN 1 · Core LAN', `${clients.filter((c) => c.vlan_id === 1).length} ${clients.filter((c) => c.vlan_id === 1).length === 1 ? 'device' : 'devices'}`, 'rgb(var(--accent-ok-rgb))'],
+            [620, 112, 'VLAN 20 · IoT', `${clients.filter((c) => c.vlan_id === 20).length} ${clients.filter((c) => c.vlan_id === 20).length === 1 ? 'device' : 'devices'} · Isolated`, 'rgb(var(--accent-cobalt-rgb))'],
+            [620, 182, 'VLAN 30 · Guest', `${clients.filter((c) => c.vlan_id === 30).length} ${clients.filter((c) => c.vlan_id === 30).length === 1 ? 'device' : 'devices'} · Capped`, 'rgb(var(--accent-warn-rgb))'],
           ].map(([x, y, t, s, col]) => (
             <g key={String(t)}>
-              <rect x={Number(x)} y={Number(y)} width="230" height="56" rx="6" fill="#16191E" stroke="#23272F" />
+              <rect x={Number(x)} y={Number(y)} width="230" height="56" rx="6" fill="var(--bg-card)" stroke="var(--border-hairline)" />
               <circle cx={Number(x) + 16} cy={Number(y) + 28} r="4" fill={String(col)} />
-              <text x={Number(x) + 30} y={Number(y) + 24} fill="#F4F5F7" fontSize="12" fontWeight="500">{t}</text>
-              <text x={Number(x) + 30} y={Number(y) + 42} fill="#9CA3AF" fontSize="10" fontFamily="JetBrains Mono">{s}</text>
+              <text x={Number(x) + 30} y={Number(y) + 24} fill="var(--text-primary)" fontSize="12" fontWeight="500">{t}</text>
+              <text x={Number(x) + 30} y={Number(y) + 42} fill="var(--text-secondary)" fontSize="10" fontFamily="JetBrains Mono">{s}</text>
             </g>
           ))}
         </svg>
@@ -99,6 +99,10 @@ export function QoSView({ config, devices: rawDevices, onSave }: { config: Confi
   const devices = rawDevices || [];
   const [dl, setDl] = useState(config.global_dl_mbps);
   const [ul, setUl] = useState(config.global_ul_mbps);
+  useEffect(() => {
+    setDl(config.global_dl_mbps);
+    setUl(config.global_ul_mbps);
+  }, [config.global_dl_mbps, config.global_ul_mbps]);
   return (
     <div className="space-y-3">
       <div className="card-flat p-4">
@@ -150,20 +154,32 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
   const [adStatus, setAdStatus] = useState<{ entry_count: number; paused: boolean; pause_seconds: number } | null>(null);
   const [updating, setUpdating] = useState(false);
   const [msg, setMsg] = useState('');
+  const [errMsg, setErrMsg] = useState('');
 
   const load = async () => {
     setRules((await api.get<DNSRule[]>('/api/dns')) || []);
     const ab = await api.get<{ status: { entry_count: number; paused: boolean; pause_seconds: number } }>('/api/adblock');
     setAdStatus(ab.status);
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => {
+    void load();
+    const id = setInterval(() => {
+      setAdStatus((cur) => (cur && cur.paused && cur.pause_seconds > 0 ? { ...cur, pause_seconds: cur.pause_seconds - 1, paused: cur.pause_seconds - 1 > 0 } : cur));
+    }, 1000);
+    return () => clearInterval(id);
+  }, []);
 
   const add = async () => {
     if (!domain.trim()) return;
-    await api.post('/api/dns', { domain, action: 'block', note, enabled: true });
-    setDomain('');
-    setNote('');
-    await load();
+    setErrMsg('');
+    try {
+      await api.post('/api/dns', { domain, action: 'block', note, enabled: true });
+      setDomain('');
+      setNote('');
+      await load();
+    } catch (e) {
+      setErrMsg(String(e));
+    }
   };
 
   const toggleApp = (cat: string) => {
@@ -186,8 +202,13 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
           <button
             type="button"
             onClick={async () => {
-              await api.post('/api/adblock/pause', { minutes: adStatus?.paused ? 0 : 10 });
-              await load();
+              setErrMsg('');
+              try {
+                await api.post('/api/adblock/pause', { minutes: adStatus?.paused ? 0 : 10 });
+                await load();
+              } catch (e) {
+                setErrMsg(String(e));
+              }
             }}
             className="btn-ghost h-8 px-2.5 text-xs"
           >
@@ -200,11 +221,12 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
               setUpdating(true);
               setMsg('');
               try {
+                setErrMsg('');
                 const r = await api.post<{ entry_count: number }>('/api/adblock/update', {});
                 setMsg(`Updated blocklist (${r.entry_count.toLocaleString()} domains).`);
                 await load();
               } catch (e) {
-                setMsg(String(e));
+                setErrMsg(String(e));
               } finally {
                 setUpdating(false);
               }
@@ -223,6 +245,7 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
         </div>
       </div>
 
+      {errMsg && <div className="rounded border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{errMsg}</div>}
       {/* One-Tap App / Category Blocking & SafeSearch */}
       <div className="card-flat space-y-2.5 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -275,7 +298,7 @@ export function DNSView({ config, onConfigToggle }: { config: Config; onConfigTo
                 <span className="text-ink">{r.domain}</span>
                 {r.note && <span className="ml-2 font-sans text-muted">{r.note}</span>}
               </div>
-              <button type="button" onClick={async () => { await api.del(`/api/dns/${encodeURIComponent(r.domain)}`); await load(); }} className="text-dim hover:text-bad" aria-label={`Remove ${r.domain}`}>
+              <button type="button" onClick={async () => { setErrMsg(''); try { await api.del(`/api/dns/${encodeURIComponent(r.domain)}`); await load(); } catch (e) { setErrMsg(String(e)); } }} className="text-dim hover:text-bad" aria-label={`Remove ${r.domain}`}>
                 <Trash2 className="size-3.5" />
               </button>
             </div>

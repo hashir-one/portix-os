@@ -49,19 +49,27 @@ function rsEncode(data: Uint8Array, ecLen: number): Uint8Array {
 }
 
 // Single-block Version specs for EC Level L: [version, size, totalDataBytes, ecBytes, alignPos]
+// V1-V5 are strictly single-block in ISO/IEC 18004 Table 9 (supports URLs up to 106 bytes!).
 const VER_SPECS: [number, number, number, number, number[]][] = [
   [1, 21, 19, 7, []],
   [2, 25, 34, 10, [6, 18]],
   [3, 29, 55, 15, [6, 22]],
   [4, 33, 80, 20, [6, 26]],
+  [5, 37, 108, 26, [6, 30]],
 ];
 
 function encodeQR(text: string): boolean[][] {
   const bytes = new TextEncoder().encode(text);
-  const spec = VER_SPECS.find((s) => bytes.length + 2 <= s[2]) || VER_SPECS[3];
+  const spec = VER_SPECS.find((s) => bytes.length + 2 <= s[2]) || VER_SPECS[VER_SPECS.length - 1];
   const [, size, dataCap, ecLen, align] = spec;
   const maxBytes = dataCap - 2;
-  const payload = bytes.length > maxBytes ? bytes.slice(0, maxBytes) : bytes;
+  let payload = bytes;
+  if (bytes.length > maxBytes) {
+    // Truncate on UTF-8 character boundary rather than slicing mid-sequence
+    let end = maxBytes;
+    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+    payload = bytes.slice(0, end);
+  }
 
   const bits: number[] = [];
   const push = (val: number, len: number) => {
@@ -165,7 +173,7 @@ function encodeQR(text: string): boolean[][] {
 
 export function QRCode({ value, size = 148 }: { value: string; size?: number }) {
   const matrix = encodeQR(value || 'http://portix.local:8443');
-  const quiet = 3;
+  const quiet = 4; // Strict ISO/IEC 18004 minimum quiet zone
   const dim = matrix.length + quiet * 2;
   const paths: string[] = [];
   for (let r = 0; r < matrix.length; r++) {
@@ -181,7 +189,7 @@ export function QRCode({ value, size = 148 }: { value: string; size?: number }) 
       height={size}
       viewBox={`0 0 ${dim} ${dim}`}
       shapeRendering="crispEdges"
-      className="rounded-[6px] bg-white p-1"
+      className="rounded-[6px] bg-white"
       role="img"
       aria-label={`QR code for ${value}`}
     >

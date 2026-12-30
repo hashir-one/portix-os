@@ -11,7 +11,11 @@
   --border-subtle: #EEF0F3;
   --text-primary: #111827;
   --text-secondary: #4B5563;
-  --text-muted: #6B7280;
+  --text-muted: #525B68;
+  --accent-cobalt-rgb: 37 99 235;
+  --accent-ok-rgb: 21 128 61;
+  --accent-warn-rgb: 180 83 9;
+  --accent-bad-rgb: 220 38 38;
 }
 
 .dark {
@@ -22,8 +26,12 @@
   --border-hairline: #23272F;
   --border-subtle: #1E222A;
   --text-primary: #F4F5F7;
-  --text-secondary: #9CA3AF;
-  --text-muted: #6B7280;
+  --text-secondary: #A1AAB8;
+  --text-muted: #8B95A5;
+  --accent-cobalt-rgb: 59 130 246;
+  --accent-ok-rgb: 74 222 128;
+  --accent-warn-rgb: 251 191 36;
+  --accent-bad-rgb: 248 113 113;
 }
 
 html, body, #root {
@@ -134,7 +142,7 @@ html, body, #root {
 }
 
 .btn-cobalt {
-  background: #3B82F6;
+  background: #2563EB;
   color: #FFFFFF;
   border-radius: 4px;
   font-weight: 500;

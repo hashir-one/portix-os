@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,9 +26,10 @@ type WatchdogState struct {
 }
 
 type WANWatchdog struct {
-	mu   sync.Mutex
-	st   WatchdogState
-	demo bool
+	mu          sync.Mutex
+	st          WatchdogState
+	downAlerted bool
+	demo        bool
 }
 
 func NewWANWatchdog(demo bool) *WANWatchdog {
@@ -56,11 +58,16 @@ func (w *WANWatchdog) Status() WatchdogState {
 
 var pingTimeRe = regexp.MustCompile(`time[=<]([0-9.]+)\s*ms`)
 
-func pingOne(host string) (ok bool, ms float64) {
+func pingVia(iface, host string) (ok bool, ms float64) {
 	if net.ParseIP(host) == nil {
 		return false, 0
 	}
-	out, err := exec.Command("ping", "-c", "1", "-W", "2", host).CombinedOutput()
+	args := []string{"-c", "1", "-W", "2"}
+	if iface != "" && IsSafeIFace(iface) {
+		args = append(args, "-I", iface)
+	}
+	args = append(args, host)
+	out, err := exec.Command("ping", args...).CombinedOutput()
 	if err != nil {
 		return false, 0
 	}
@@ -71,18 +78,37 @@ func pingOne(host string) (ok bool, ms float64) {
 	return true, 1.0
 }
 
+func pingOne(host string) (ok bool, ms float64) {
+	return pingVia("", host)
+}
+
 // Probe samples modem vs. public DNS latency and returns (changedDown, recovered, state).
 func (w *WANWatchdog) Probe(upstreamGW string, autoFailover bool) (wentDown, recovered bool, st WatchdogState) {
+	return w.ProbeWithIFace("", upstreamGW, autoFailover)
+}
+
+// ProbeWithIFace probes primary WAN (never confused by failover route!) and switches/restores metric-50 backup default route when autoFailover is enabled.
+func (w *WANWatchdog) ProbeWithIFace(primaryWAN, upstreamGW string, autoFailover bool) (wentDown, recovered bool, st WatchdogState) {
 	if w.demo {
 		return false, false, w.Status()
 	}
+	w.mu.Lock()
+	currentlyFailedOver := w.st.Failover
+	prevBackup := w.st.BackupIFace
+	w.mu.Unlock()
+
 	modOK, modMs := false, 0.0
 	if upstreamGW != "" && net.ParseIP(upstreamGW) != nil {
-		modOK, modMs = pingOne(upstreamGW)
+		modOK, modMs = pingVia(primaryWAN, upstreamGW)
 	}
-	inetOK, inetMs := pingOne("1.1.1.1")
+	probeIf := ""
+	if currentlyFailedOver && primaryWAN != "" {
+		// Probe primary directly while failed over so recovery detection never flaps!
+		probeIf = primaryWAN
+	}
+	inetOK, inetMs := pingVia(probeIf, "1.1.1.1")
 	if !inetOK {
-		inetOK, inetMs = pingOne("8.8.8.8")
+		inetOK, inetMs = pingVia(probeIf, "8.8.8.8")
 	}
 
 	w.mu.Lock()
@@ -100,8 +126,12 @@ func (w *WANWatchdog) Probe(upstreamGW string, autoFailover bool) (wentDown, rec
 		if len(w.st.HistoryMs) > 24 {
 			w.st.HistoryMs = w.st.HistoryMs[len(w.st.HistoryMs)-24:]
 		}
-		if prevStatus == "isp_down" || prevStatus == "modem_down" {
-			recovered = true
+		if w.downAlerted || prevStatus == "isp_down" || prevStatus == "modem_down" {
+			recovered = w.downAlerted
+			w.downAlerted = false
+		}
+		if w.st.Failover && prevBackup != "" {
+			clearFailoverRoute(prevBackup)
 		}
 		w.st.Failover = false
 		w.st.BackupIFace = ""
@@ -113,31 +143,90 @@ func (w *WANWatchdog) Probe(upstreamGW string, autoFailover bool) (wentDown, rec
 		} else {
 			w.st.Status = "isp_down"
 		}
-		if w.st.FailCount == 3 && prevStatus != "isp_down" && prevStatus != "modem_down" {
+		if w.st.FailCount >= 3 && !w.downAlerted {
 			wentDown = true
+			w.downAlerted = true
 		}
 		if autoFailover && w.st.FailCount >= 3 {
-			if bk := findBackupWAN(); bk != "" {
-				w.st.Failover = true
-				w.st.BackupIFace = bk
+			if bk := findBackupWAN(primaryWAN); bk != "" {
+				if applyFailoverRoute(bk) {
+					w.st.Failover = true
+					w.st.BackupIFace = bk
+				}
 			}
 		}
 	}
-	return wentDown, recovered, w.st
+	cp := w.st
+	cp.HistoryMs = append([]float64(nil), w.st.HistoryMs...)
+	return wentDown, recovered, cp
 }
 
-func findBackupWAN() string {
-	for _, cand := range []string{"usb0", "rndis0", "wlan0", "wwan0"} {
-		ifc, err := net.InterfaceByName(cand)
-		if err != nil || (ifc.Flags&net.FlagUp) == 0 {
+func nmDeviceGateway(iface string) string {
+	if !IsSafeIFace(iface) {
+		return ""
+	}
+	out, err := exec.Command("nmcli", "-t", "-f", "IP4.GATEWAY", "device", "show", iface).Output()
+	if err != nil {
+		return ""
+	}
+	for _, ln := range strings.Split(string(out), "\n") {
+		if idx := strings.IndexByte(ln, ':'); idx >= 0 {
+			gw := strings.TrimSpace(ln[idx+1:])
+			if ip := net.ParseIP(gw); ip != nil && ip.To4() != nil {
+				return ip.String()
+			}
+		}
+	}
+	return ""
+}
+
+func applyFailoverRoute(iface string) bool {
+	gw := nmDeviceGateway(iface)
+	if gw == "" {
+		return false
+	}
+	return exec.Command("ip", "route", "replace", "default", "via", gw, "dev", iface, "metric", "50").Run() == nil
+}
+
+func clearFailoverRoute(iface string) {
+	if !IsSafeIFace(iface) {
+		return
+	}
+	_ = exec.Command("ip", "route", "del", "default", "dev", iface, "metric", "50").Run()
+}
+
+func findBackupWAN(primaryWAN string) string {
+	ifs, err := net.Interfaces()
+	if err != nil {
+		return ""
+	}
+	var usbCands, wifiCands []string
+	for _, ifc := range ifs {
+		n := ifc.Name
+		if n == primaryWAN || isVirtualNIC(n) || strings.Contains(n, ".") || (ifc.Flags&net.FlagUp) == 0 {
 			continue
 		}
-		if addrs, err := ifc.Addrs(); err == nil {
+		hasV4 := false
+		if addrs, aerr := ifc.Addrs(); aerr == nil {
 			for _, a := range addrs {
-				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
-					return cand
+				if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && !ipn.IP.IsLinkLocalUnicast() {
+					hasV4 = true
+					break
 				}
 			}
+		}
+		if !hasV4 {
+			continue
+		}
+		if strings.HasPrefix(n, "usb") || strings.HasPrefix(n, "rndis") || strings.HasPrefix(n, "enx") || strings.HasPrefix(n, "wwan") {
+			usbCands = append(usbCands, n)
+		} else if strings.HasPrefix(n, "wl") {
+			wifiCands = append(wifiCands, n)
+		}
+	}
+	for _, c := range append(usbCands, wifiCands...) {
+		if nmDeviceGateway(c) != "" {
+			return c
 		}
 	}
 	return ""

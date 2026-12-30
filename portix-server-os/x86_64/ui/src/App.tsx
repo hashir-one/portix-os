@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Activity, AlertTriangle, Cloud, Gauge, Keyboard, Lock, Moon, Network,
-  Settings, Shield, Sun, Users, Wifi,
+  Activity, AlertTriangle, Cloud, Gauge, Keyboard, Lock, Menu, Moon, Network,
+  Settings, Shield, Sun, Users, Wifi, X,
 } from 'lucide-react';
-import { api } from './api';
+import { api, APIError } from './api';
 import { OSK } from './components/OSK';
 import { Modal } from './components/Modal';
 import { PortixLogo } from './components/PortixLogo';
@@ -40,8 +40,9 @@ const AUTO_RELOCK_MS = 15 * 60 * 1000;
 
 export default function App() {
   const isInstallerRoute = window.location.pathname.startsWith('/installer');
-  const [dark, setDark] = useState(() => localStorage.getItem('portix_theme') !== 'light');
+  const [dark, setDark] = useState(() => localStorage.getItem('portix-theme') !== 'light');
   const [showInstaller, setShowInstaller] = useState(isInstallerRoute);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   // Tier 1 (public read-only Server Status)
   const [pubStatus, setPubStatus] = useState<PublicStatusPayload | null>(null);
@@ -57,7 +58,7 @@ export default function App() {
   const [tab, setTab] = useState('status');
   const [appsSub, setAppsSub] = useState<'tunnels' | 'sites' | 'docker' | 'services'>('tunnels');
   const [wifiSub, setWifiSub] = useState<'wifi' | 'guest'>('wifi');
-  const [fwSub, setFwSub] = useState<'FWD' | 'NAT' | 'VLAN' | 'DNS' | 'IFACE' | 'TOPO'>('FWD');
+  const [fwSub, setFwSub] = useState<'FWD' | 'NAT' | 'VLAN' | 'DOS' | 'DNS' | 'IFACE' | 'TOPO'>('FWD');
   const [sysSub, setSysSub] = useState<'storage' | 'diag' | 'audit' | 'settings'>('storage');
   const [wizardOpen, setWizardOpen] = useState(false);
   const wizardAutoRef = useRef(false);
@@ -86,9 +87,12 @@ export default function App() {
   const activeInputRef = useRef<HTMLInputElement | null>(null);
   const idleTimerRef = useRef<number | null>(null);
 
+  const configRef = useRef<Config | null>(null);
+  useEffect(() => { configRef.current = data?.config || null; }, [data?.config]);
+
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
-    localStorage.setItem('portix_theme', dark ? 'dark' : 'light');
+    localStorage.setItem('portix-theme', dark ? 'dark' : 'light');
   }, [dark]);
 
   // Auto-bind OSK layout to whichever input the user taps
@@ -99,7 +103,8 @@ export default function App() {
         activeInputRef.current = t;
         const mode = t.dataset.osk === 'num' || t.type === 'number' || t.inputMode === 'numeric' ? 'num' : 'qwerty';
         setOskLayout(mode);
-        setOskPW(t.type === 'password');
+        setOskPW(t.type === 'password' || t.dataset.oskPw === '1');
+        setOskShowPW(t.type === 'text' && t.dataset.oskPw === '1');
         setOskLabel(t.placeholder || t.name || 'Input');
         if (oskOpen) {
           setTimeout(() => t.scrollIntoView({ block: 'center', behavior: 'smooth' }), 60);
@@ -136,7 +141,8 @@ export default function App() {
   const togglePWVisibility = () => {
     const el = activeInputRef.current;
     if (!el) return;
-    const next = !oskShowPW;
+    if (!el.dataset.oskPw && el.type === 'password') el.dataset.oskPw = '1';
+    const next = el.type === 'password';
     setOskShowPW(next);
     el.type = next ? 'text' : 'password';
   };
@@ -155,7 +161,7 @@ export default function App() {
       const d = await api.get<OverviewPayload>('/api/overview');
       setData(d);
     } catch (e) {
-      if (String(e).includes('authentication required') || String(e).includes('401')) {
+      if (e instanceof APIError && e.status === 401) {
         setUnlocked(false);
         setData(null);
       }
@@ -216,9 +222,17 @@ export default function App() {
   }, [unlocked, lockConsole]);
 
   const updateConfig = async (patch: Partial<Config>) => {
-    if (!data) return;
-    await api.put('/api/config', { ...data.config, ...patch });
-    await refresh();
+    const cur = configRef.current;
+    if (!cur) return;
+    const next = { ...cur, ...patch };
+    configRef.current = next;
+    try {
+      await api.put('/api/config', next);
+      await refresh();
+    } catch (e) {
+      console.error('Failed updating config:', e);
+      await refresh();
+    }
   };
 
   const openTopModeAlert = async (target: GatewayMode) => {
@@ -342,9 +356,14 @@ export default function App() {
           hostname={pubStatus?.hostname || 'portix-server'}
           onClose={() => setWizardOpen(false)}
           onOpenOSK={() => setOskOpen((v) => !v)}
+          onWifiConnected={() => {
+            void fetchPublicStatus();
+          }}
           onSetupComplete={() => {
             setNeedsSetup(false);
+            setUnlocked(true);
             void fetchPublicStatus();
+            void refresh();
           }}
         />
 
@@ -458,15 +477,73 @@ export default function App() {
           <div className="space-y-0.5 px-1 font-mono text-[10px] text-dim">
             <div className="flex items-center justify-between">
               <span>hashir.one</span>
-              <span>{pubStatus?.codename || 'Kestrel'}</span>
+              <span>{pubStatus?.codename || 'Harrier'}</span>
             </div>
-            <div className="truncate opacity-80">v{data?.host.version || pubStatus?.version || '1.0'}</div>
+            <div className="truncate opacity-80">v{data?.host.version || pubStatus?.version || '2.0.0'}</div>
           </div>
         </div>
       </aside>
 
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 flex lg:hidden" role="dialog" aria-modal="true" aria-label="Navigation menu">
+          <div className="fixed inset-0 bg-black/60" onClick={() => setMobileNavOpen(false)} />
+          <aside className="relative z-10 flex w-[230px] flex-col justify-between border-r border-line bg-rail p-3 shadow-xl">
+            <div>
+              <div className="flex items-center justify-between border-b border-line px-1.5 pb-3 pt-1">
+                <div className="flex items-center gap-2">
+                  <PortixLogo size={26} />
+                  <span className="text-sm font-semibold text-ink">PortixOS</span>
+                </div>
+                <button type="button" onClick={() => setMobileNavOpen(false)} className="rounded p-1 text-muted hover:text-ink" aria-label="Close navigation">
+                  <X className="size-4" />
+                </button>
+              </div>
+              <nav className="mt-3 space-y-4">
+                {NAV.map((sec) => (
+                  <div key={sec.group}>
+                    <div className="px-2 pb-1 font-mono text-[10px] tracking-wide text-dim">{sec.group}</div>
+                    <div className="space-y-0.5">
+                      {sec.items.map((item) => {
+                        const Ic = item.icon;
+                        const active = tab === item.id;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => { setTab(item.id); setMobileNavOpen(false); }}
+                            className={`relative flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-2 text-left text-xs ${
+                              active ? 'bg-elevated font-medium text-ink' : 'text-muted hover:bg-elevated/60 hover:text-ink'
+                            }`}
+                          >
+                            {active && <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded bg-cobalt" />}
+                            <Ic className={`size-3.5 ${active ? 'text-cobalt' : 'text-dim'}`} />
+                            {item.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </nav>
+            </div>
+            <button type="button" onClick={() => { setMobileNavOpen(false); void lockConsole(); }} className="btn-ghost flex h-8 w-full items-center justify-center gap-1.5 text-xs">
+              <Lock className="size-3.5" /> Lock Console
+            </button>
+          </aside>
+        </div>
+      )}
+
       <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-rail px-4 py-1.5">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className="btn-ghost flex h-8 w-8 items-center justify-center lg:hidden"
+              aria-label="Open navigation menu"
+            >
+              <Menu className="size-4" />
+            </button>
           {/* Quick Mode Switcher triggers inline confirmation alert with NIC selector */}
           <div className="flex items-center gap-1 rounded-[4px] border border-line bg-canvas p-0.5" role="group" aria-label="Network mode switcher">
             {([
@@ -488,6 +565,7 @@ export default function App() {
                 </button>
               );
             })}
+          </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -610,6 +688,7 @@ export default function App() {
                 { id: 'FWD', label: 'Rules' },
                 { id: 'NAT', label: 'Port Forwards' },
                 { id: 'VLAN', label: 'VLANs' },
+                { id: 'DOS', label: 'DoS Protection' },
                 { id: 'DNS', label: 'DNS Filter' },
                 { id: 'IFACE', label: 'Interfaces' },
                 { id: 'TOPO', label: 'Topology' },
@@ -617,7 +696,7 @@ export default function App() {
               active={fwSub}
               onChange={setFwSub}
             >
-              {(fwSub === 'FWD' || fwSub === 'NAT' || fwSub === 'VLAN') && (
+              {(fwSub === 'FWD' || fwSub === 'NAT' || fwSub === 'VLAN' || fwSub === 'DOS') && (
                 <FirewallView config={data.config} pending={data.pending} revision={data.revision} initialSub={fwSub} onRefresh={refresh} onConfigToggle={updateConfig} />
               )}
               {fwSub === 'DNS' && <DNSView config={data.config} onConfigToggle={updateConfig} />}
@@ -744,6 +823,9 @@ export default function App() {
         hostname={pubStatus?.hostname || 'portix-server'}
         onClose={() => setWizardOpen(false)}
         onOpenOSK={() => setOskOpen((v) => !v)}
+        onWifiConnected={() => {
+          void fetchPublicStatus();
+        }}
         onSetupComplete={() => {
           setNeedsSetup(false);
           void refresh();

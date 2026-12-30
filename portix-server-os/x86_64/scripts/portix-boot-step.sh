@@ -5,7 +5,11 @@
 set -eu
 
 DIR="${PORTIX_BOOT_STEPS_DIR:-/run/portix-boot-steps}"
-mkdir -p "$DIR"
+if [ ! -d "$DIR" ]; then
+    mkdir -p "$DIR" 2>/dev/null || true
+    chown root:portix-ui "$DIR" 2>/dev/null || true
+    chmod 0775 "$DIR" 2>/dev/null || true
+fi
 
 if [ "${1:-}" = "--shutdown" ]; then
     shift
@@ -18,12 +22,15 @@ fi
 
 STEP="${1:-}"
 [ -n "$STEP" ] || exit 0
-touch "$DIR/$STEP"
+case "$STEP" in
+    kernel|early|network|firewall|stack|console) ;;
+    *) exit 0 ;;
+esac
+touch "$DIR/$STEP" 2>/dev/null || true
 
-# On Live ISO, Docker is intentionally skipped (overlay2 on overlay root),
-# so treat stack as auto-satisfied when .live-iso is present.
-if [ -f /etc/portix/.live-iso ]; then
-    touch "$DIR/stack"
+# On Live ISO or minimal profile, Docker is intentionally skipped, so mark stack done.
+if [ -f /etc/portix/.live-iso ] || { [ -d /etc/systemd/system/multi-user.target.wants ] && [ ! -e /etc/systemd/system/multi-user.target.wants/docker.service ]; }; then
+    touch "$DIR/stack" 2>/dev/null || true
 fi
 
 DONE=0
@@ -38,7 +45,7 @@ PCT=$((DONE * 100 / 6))
 
 if command -v plymouth >/dev/null 2>&1; then
     plymouth display-message --text="STEP:${DONE}" 2>/dev/null || true
-    plymouth system-update --progress="$PCT" 2>/dev/null || true
+    plymouth update --status="STEP:${DONE}" 2>/dev/null || true
 fi
 
 echo "STEP:${DONE} PCT:${PCT}"

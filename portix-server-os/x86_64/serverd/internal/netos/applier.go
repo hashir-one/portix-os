@@ -43,11 +43,25 @@ func (pa *PolicyApplier) Invalidate() {
 	pa.dnsDynHash = ""
 }
 
+// ApplyFromStore exports the latest bundle INSIDE pa.mu so concurrent async edits never apply stale state!
+func (pa *PolicyApplier) ApplyFromStore(export func() (store.ConfigBundle, error), demo bool, force bool) ([]string, error) {
+	pa.mu.Lock()
+	defer pa.mu.Unlock()
+	b, err := export()
+	if err != nil {
+		return nil, err
+	}
+	return pa.applyDiffLocked(b, demo, force)
+}
+
 // ApplyDiff applies only subsystems whose rendered output actually changed.
 func (pa *PolicyApplier) ApplyDiff(b store.ConfigBundle, demo bool, force bool) (applied []string, err error) {
 	pa.mu.Lock()
 	defer pa.mu.Unlock()
+	return pa.applyDiffLocked(b, demo, force)
+}
 
+func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force bool) (applied []string, err error) {
 	cfg := b.Config
 	if err := ValidateModeConfig(cfg, demo); err != nil {
 		return nil, err
@@ -68,7 +82,11 @@ func (pa *PolicyApplier) ApplyDiff(b store.ConfigBundle, demo bool, force bool) 
 	dnsCore := fmt.Sprintf("%s|%s|%s|%s|%s|%s", cfg.Mode, cfg.LANIFace, cfg.LANIP, cfg.DHCPStart, cfg.DHCPEnd, cfg.DHCPLease)
 	dnsCoreSig := shaHex(dnsCore)
 	dnsConf := RenderDnsmasqConfig(b)
-	dnsDynSig := shaHex(dnsConf)
+	blockMeta := ""
+	if info, err := os.Stat(adblockHostsPath); err == nil {
+		blockMeta = fmt.Sprintf("|%d:%d", info.ModTime().UnixNano(), info.Size())
+	}
+	dnsDynSig := shaHex(dnsConf + blockMeta + fmt.Sprintf("|paused=%v", IsAdblockPaused()))
 
 	if force || pa.nftHash != nftSig {
 		if err := ValidateAndApplyNft(nftRules, demo); err != nil {
@@ -87,14 +105,24 @@ func (pa *PolicyApplier) ApplyDiff(b store.ConfigBundle, demo bool, force bool) 
 					"net.ipv4.conf."+cfg.LANIFace+".send_redirects=0",
 				).Run()
 			}
+			// Release old LAN interface back to DHCP if switching onto a different LAN NIC (e.g. dual -> single).
+			if pa.lanPrev != "" && pa.lanPrev != cfg.LANIFace && pa.modePrev != "" && pa.modePrev != "host" {
+				_ = RestoreDHCPviaNM(pa.lanPrev, false)
+			}
 			applyVLANs(b.VLANs)
+			var nmErr error
 			if cfg.Mode == "single-nic-gw" {
-				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, false)
+				nmErr = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, false)
 			} else {
-				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
+				nmErr = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
+			}
+			if nmErr != nil {
+				return applied, fmt.Errorf("network config: %w", nmErr)
 			}
 		} else if pa.modePrev != "" && pa.modePrev != "host" && pa.lanPrev != "" {
-			_ = RestoreDHCPviaNM(pa.lanPrev, false)
+			if nmErr := RestoreDHCPviaNM(pa.lanPrev, false); nmErr != nil {
+				return applied, fmt.Errorf("restore dhcp: %w", nmErr)
+			}
 		}
 		pa.modePrev = cfg.Mode
 		pa.lanPrev = cfg.LANIFace
@@ -118,36 +146,22 @@ func (pa *PolicyApplier) ApplyDiff(b store.ConfigBundle, demo bool, force bool) 
 		pa.dnsDynHash = dnsDynSig
 		applied = append(applied, "dnsmasq-restart")
 	} else if pa.dnsDynHash != dnsDynSig {
-		if err := ReloadDnsmasqConfig(b, demo); err != nil {
+		// Restart ONLY portix-server dnsmasq via PID file (--conf-file is NOT re-read on SIGHUP!).
+		if err := ApplyDnsmasq(b, demo); err != nil {
 			return applied, fmt.Errorf("dnsmasq reload: %w", err)
 		}
 		pa.dnsDynHash = dnsDynSig
-		applied = append(applied, "dnsmasq-sighup")
+		applied = append(applied, "dnsmasq-reload")
 	}
 
 	return applied, nil
 }
 
-// ReloadDnsmasqConfig updates portix-server.conf atomically and sends SIGHUP instead of restarting!
+// ReloadDnsmasqConfig safely validates and restarts ONLY portix-server dnsmasq via PID file.
+// (dnsmasq does NOT re-read --conf-file on SIGHUP.)
 func ReloadDnsmasqConfig(b store.ConfigBundle, demo bool) error {
 	if demo || b.Config.Mode == "host" {
 		return nil
 	}
-	confPath := "/etc/dnsmasq.d/portix-server.conf"
-	tmpPath := confPath + ".tmp"
-	if err := os.WriteFile(tmpPath, []byte(RenderDnsmasqConfig(b)), 0644); err != nil {
-		return err
-	}
-	if testOut, err := exec.Command("dnsmasq", "--test", "--conf-file="+tmpPath).CombinedOutput(); err != nil {
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("dnsmasq config invalid: %s", strings.TrimSpace(string(testOut)))
-	}
-	if err := os.Rename(tmpPath, confPath); err != nil {
-		return err
-	}
-	// If dnsmasq isn't running yet, start it cleanly; otherwise SIGHUP reloads without drops
-	if err := exec.Command("pkill", "-HUP", "-x", "dnsmasq").Run(); err != nil {
-		return ApplyDnsmasq(b, demo)
-	}
-	return nil
+	return ApplyDnsmasq(b, demo)
 }

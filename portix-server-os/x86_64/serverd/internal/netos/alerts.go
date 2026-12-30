@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -25,7 +27,21 @@ func MaskAlerts(cfg store.AlertsConfig) store.AlertsConfig {
 	return cp
 }
 
+func IsAllowedDiscordWebhook(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Scheme != "https" || u.User != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch host {
+	case "discord.com", "discordapp.com", "canary.discord.com", "ptb.discord.com":
+		return strings.HasPrefix(u.Path, "/api/webhooks/")
+	}
+	return false
+}
+
 // SendAlertWebhook dispatches a concise event notification to Discord and/or Telegram (if enabled).
+// Never leaks webhook URLs or bot tokens in returned error messages.
 func SendAlertWebhook(cfg store.AlertsConfig, eventKey, title, body string, demo bool) error {
 	if !cfg.Enabled {
 		return nil
@@ -37,25 +53,53 @@ func SendAlertWebhook(cfg store.AlertsConfig, eventKey, title, body string, demo
 	if demo {
 		return nil
 	}
-	client := &http.Client{Timeout: 8 * time.Second}
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var firstErr error
-	if cfg.DiscordWebhook != "" && strings.HasPrefix(cfg.DiscordWebhook, "https://") {
-		payload, _ := json.Marshal(map[string]string{"content": msg})
-		resp, err := client.Post(cfg.DiscordWebhook, "application/json", bytes.NewReader(payload))
-		if err != nil {
-			firstErr = err
+	if wh := strings.TrimSpace(cfg.DiscordWebhook); wh != "" {
+		if !IsAllowedDiscordWebhook(wh) {
+			firstErr = fmt.Errorf("discord webhook must be an https://discord.com/api/webhooks/ URL")
 		} else {
-			_ = resp.Body.Close()
+			payload, _ := json.Marshal(map[string]string{"content": msg})
+			resp, err := client.Post(wh, "application/json", bytes.NewReader(payload))
+			if err != nil {
+				firstErr = fmt.Errorf("discord delivery failed (network error)")
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+					firstErr = fmt.Errorf("discord rejected alert (HTTP %d)", resp.StatusCode)
+				}
+			}
 		}
 	}
-	if cfg.TelegramToken != "" && cfg.TelegramChatID != "" {
-		url := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", cfg.TelegramToken)
-		payload, _ := json.Marshal(map[string]string{"chat_id": cfg.TelegramChatID, "text": msg})
-		resp, err := client.Post(url, "application/json", bytes.NewReader(payload))
-		if err != nil && firstErr == nil {
-			firstErr = err
-		} else if resp != nil {
+	if tok := strings.TrimSpace(cfg.TelegramToken); tok != "" && strings.TrimSpace(cfg.TelegramChatID) != "" {
+		tgURL := fmt.Sprintf("https://api.telegram.org/bot%s/sendMessage", tok)
+		payload, _ := json.Marshal(map[string]string{"chat_id": strings.TrimSpace(cfg.TelegramChatID), "text": msg})
+		resp, err := client.Post(tgURL, "application/json", bytes.NewReader(payload))
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("telegram delivery failed (network error)")
+			}
+		} else {
+			bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 8192))
 			_ = resp.Body.Close()
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("telegram rejected alert (HTTP %d)", resp.StatusCode)
+				}
+			} else {
+				var tgResp struct {
+					OK bool `json:"ok"`
+				}
+				if json.Unmarshal(bodyBytes, &tgResp) == nil && !tgResp.OK && firstErr == nil {
+					firstErr = fmt.Errorf("telegram API returned ok=false")
+				}
+			}
 		}
 	}
 	return firstErr

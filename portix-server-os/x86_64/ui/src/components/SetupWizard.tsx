@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Check, Copy, Keyboard, Lock, RefreshCw, Wifi } from 'lucide-react';
-import { api } from '../api';
+import { api, copyText } from '../api';
 import { Modal } from './Modal';
 import { QRCode } from './QRCode';
 import type { AccessURL, WifiOverview } from '../types';
@@ -13,6 +13,7 @@ export function SetupWizard({
   hostname,
   onClose,
   onOpenOSK,
+  onWifiConnected,
   onSetupComplete,
 }: {
   open: boolean;
@@ -22,6 +23,7 @@ export function SetupWizard({
   hostname: string;
   onClose: () => void;
   onOpenOSK: () => void;
+  onWifiConnected: () => void;
   onSetupComplete: () => void;
 }) {
   const [step, setStep] = useState(0);
@@ -52,8 +54,13 @@ export function SetupWizard({
     if (!open) return;
     setStep(0);
     setPwDone(!needsSetup);
+    setWifiMsg('');
+    setWifiErr('');
+    setPwErr('');
     void loadWifi();
-  }, [open, needsSetup]);
+    // Only reset wizard state when modal transitions open — never reset mid-wizard when needsSetup updates!
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open]);
 
   const connectWifi = async () => {
     if (!ssid.trim()) return;
@@ -71,7 +78,7 @@ export function SetupWizard({
       setWifiMsg(`Connected to ${ssid.trim()}!`);
       setPsk('');
       await loadWifi();
-      onSetupComplete();
+      onWifiConnected();
     } catch (e) {
       setWifiErr(String(e).replace(/^Error:\s*/i, ''));
     } finally {
@@ -99,15 +106,17 @@ export function SetupWizard({
     }
   };
 
-  const copyURL = (url: string) => {
-    void navigator.clipboard?.writeText(url);
-    setCopied(url);
-    setTimeout(() => setCopied(''), 1800);
+  const copyURL = async (url: string) => {
+    if (await copyText(url)) {
+      setCopied(url);
+      setTimeout(() => setCopied(''), 1800);
+    }
   };
 
+  const validIP = primaryIP && /^\d{1,3}(\.\d{1,3}){3}$/.test(primaryIP) ? primaryIP : '';
   const primaryURL =
     accessURLs.find((u) => u.primary)?.url ||
-    (primaryIP && primaryIP !== '—' ? `http://${primaryIP}:8443` : `http://${hostname || 'portix-server'}.local:8443`);
+    (validIP ? `http://${validIP}:8443` : `http://${hostname || 'portix-server'}.local:8443`);
 
   return (
     <Modal open={open} title="PortixOS Setup Wizard" onClose={onClose} width="max-w-xl">

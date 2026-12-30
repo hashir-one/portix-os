@@ -1,6 +1,7 @@
 package netos
 
 import (
+	"encoding/json"
 	"net"
 	"os"
 	"os/exec"
@@ -57,9 +58,10 @@ type HostMetrics struct {
 	ACOnline      bool    `json:"ac_online"`
 	BatteryPct    int     `json:"battery_pct"`
 	BatteryHealth int     `json:"battery_health"`
-	LidPolicy     string  `json:"lid_policy"`
-	PowerMode     string  `json:"power_mode"`
-	PrimaryIP     string  `json:"primary_ip"`
+	LidPolicy        string  `json:"lid_policy"`
+	PowerMode        string  `json:"power_mode"`
+	ScreenBrightness int     `json:"screen_brightness"`
+	PrimaryIP        string  `json:"primary_ip"`
 	PrimaryIFace  string  `json:"primary_iface"`
 	DownMbps      float64 `json:"down_mbps"`
 	UpMbps        float64 `json:"up_mbps"`
@@ -70,15 +72,27 @@ type HostMetrics struct {
 
 // Monitor samples host & network metrics cleanly with zero stutter.
 type Monitor struct {
-	mu       sync.Mutex
-	demo     bool
-	version  string
-	lastIdle uint64
-	lastTot  uint64
-	lastRx   uint64
-	lastTx   uint64
-	lastAt   time.Time
-	series   []SeriesPoint
+	mu           sync.Mutex
+	demo         bool
+	version      string
+	lastIdle     uint64
+	lastTot      uint64
+	lastIFace    string
+	lastRx       uint64
+	lastTx       uint64
+	lastDown     float64
+	lastUp       float64
+	lastAt       time.Time
+	lastLatMs    float64
+	lastDrops    int64
+	lastDropsAt  time.Time
+	series       []SeriesPoint
+}
+
+func (m *Monitor) SetLatency(ms float64) {
+	m.mu.Lock()
+	m.lastLatMs = ms
+	m.mu.Unlock()
 }
 
 func NewMonitor(demo bool, version string) *Monitor {
@@ -117,11 +131,15 @@ func (m *Monitor) SampleHost(wanIFace string) HostMetrics {
 		return DemoHostMetrics(m.version)
 	}
 	hm := HostMetrics{
-		BaseOS:     "Debian 12 (bookworm)",
-		Version:    m.version,
-		LidPolicy:  readTrimFile("/etc/portix/lid-policy", "server"),
-		PowerMode:  readTrimFile("/etc/portix/power-mode", "balanced"),
-		BatteryPct: -1,
+		BaseOS:           "Debian 12 (bookworm)",
+		Version:          m.version,
+		LidPolicy:        readTrimFile("/etc/portix/lid-policy", "server"),
+		PowerMode:        readTrimFile("/etc/portix/power-mode", "balanced"),
+		ScreenBrightness: 75,
+		BatteryPct:       -1,
+	}
+	if bl, err := strconv.Atoi(readTrimFile("/etc/portix/screen-brightness", "75")); err == nil && bl >= 10 && bl <= 100 {
+		hm.ScreenBrightness = bl
 	}
 	hm.Hostname, _ = os.Hostname()
 	hm.Kernel = readTrimFile("/proc/sys/kernel/osrelease", "")
@@ -139,6 +157,10 @@ func (m *Monitor) SampleHost(wanIFace string) HostMetrics {
 	hm.PrimaryIFace, hm.PrimaryIP = readPrimaryIP()
 	hm.ACOnline, hm.BatteryPct, hm.BatteryHealth = readBatteryStats()
 	hm.DownMbps, hm.UpMbps = m.readIFaceRate(wanIFace)
+	hm.FirewallDrops = m.readFirewallDrops()
+	m.mu.Lock()
+	hm.LatencyMs = m.lastLatMs
+	m.mu.Unlock()
 
 	m.mu.Lock()
 	m.series = append(m.series, SeriesPoint{
@@ -232,7 +254,7 @@ func (m *Monitor) readCPUPct() float64 {
 		}
 		f := strings.Fields(ln)
 		var tot, idle uint64
-		for i := 1; i < len(f); i++ {
+		for i := 1; i < len(f) && i <= 8; i++ { // Stop at steal (col 8) so guest/guest_nice aren't double-counted!
 			v, _ := strconv.ParseUint(f[i], 10, 64)
 			tot += v
 			if i == 4 || i == 5 {
@@ -240,10 +262,14 @@ func (m *Monitor) readCPUPct() float64 {
 			}
 		}
 		m.mu.Lock()
-		dt, di := tot-m.lastTot, idle-m.lastIdle
+		prevTot, prevIdle := m.lastTot, m.lastIdle
 		m.lastTot, m.lastIdle = tot, idle
 		m.mu.Unlock()
-		if dt == 0 {
+		if prevTot == 0 || tot <= prevTot || idle < prevIdle {
+			return 0
+		}
+		dt, di := tot-prevTot, idle-prevIdle
+		if di > dt {
 			return 0
 		}
 		return float64(dt-di) * 100.0 / float64(dt)
@@ -251,27 +277,83 @@ func (m *Monitor) readCPUPct() float64 {
 	return 0
 }
 
+func (m *Monitor) readFirewallDrops() int64 {
+	m.mu.Lock()
+	if !m.lastDropsAt.IsZero() && time.Since(m.lastDropsAt) < 10*time.Second {
+		v := m.lastDrops
+		m.mu.Unlock()
+		return v
+	}
+	m.lastDropsAt = time.Now()
+	m.mu.Unlock()
+	out, err := exec.Command("nft", "-j", "list", "chain", "inet", "portix_netos", "input").Output()
+	if err != nil {
+		return 0
+	}
+	var doc struct {
+		NFTables []struct {
+			Rule *struct {
+				Comment string `json:"comment"`
+				Expr    []struct {
+					Counter *struct {
+						Packets int64 `json:"packets"`
+					} `json:"counter"`
+				} `json:"expr"`
+			} `json:"rule"`
+		} `json:"nftables"`
+	}
+	if json.Unmarshal(out, &doc) != nil {
+		return 0
+	}
+	var drops int64
+	for _, entry := range doc.NFTables {
+		if entry.Rule == nil || entry.Rule.Comment != "default_drop_input" {
+			continue
+		}
+		for _, ex := range entry.Rule.Expr {
+			if ex.Counter != nil {
+				drops += ex.Counter.Packets
+			}
+		}
+	}
+	m.mu.Lock()
+	m.lastDrops = drops
+	m.mu.Unlock()
+	return drops
+}
+
 func (m *Monitor) readIFaceRate(iface string) (downMbps, upMbps float64) {
-	if iface == "" {
+	if iface == "" || iface == "—" {
 		iface, _ = readPrimaryIP()
 	}
-	if iface == "" {
+	if iface == "" || iface == "—" {
 		return 0, 0
 	}
 	rx := readUintFile("/sys/class/net/" + iface + "/statistics/rx_bytes")
 	tx := readUintFile("/sys/class/net/" + iface + "/statistics/tx_bytes")
 	now := time.Now()
 	m.mu.Lock()
+	if m.lastAt.IsZero() || m.lastIFace != iface {
+		m.lastIFace = iface
+		m.lastRx, m.lastTx, m.lastAt = rx, tx, now
+		m.lastDown, m.lastUp = 0, 0
+		m.mu.Unlock()
+		return 0, 0
+	}
 	dt := now.Sub(m.lastAt).Seconds()
-	if !m.lastAt.IsZero() && dt > 0.2 {
-		if rx >= m.lastRx {
-			downMbps = float64(rx-m.lastRx) * 8 / 1e6 / dt
-		}
-		if tx >= m.lastTx {
-			upMbps = float64(tx-m.lastTx) * 8 / 1e6 / dt
-		}
+	if dt <= 0.25 {
+		d, u := m.lastDown, m.lastUp
+		m.mu.Unlock()
+		return d, u
+	}
+	if rx >= m.lastRx {
+		downMbps = float64(rx-m.lastRx) * 8 / 1e6 / dt
+	}
+	if tx >= m.lastTx {
+		upMbps = float64(tx-m.lastTx) * 8 / 1e6 / dt
 	}
 	m.lastRx, m.lastTx, m.lastAt = rx, tx, now
+	m.lastDown, m.lastUp = downMbps, upMbps
 	m.mu.Unlock()
 	return downMbps, upMbps
 }
@@ -355,7 +437,7 @@ func readMemStats() (tot, used, zram uint64) {
 	if err != nil {
 		return 0, 0, 0
 	}
-	var avail uint64
+	var avail, swapTot uint64
 	for _, ln := range strings.Split(string(b), "\n") {
 		f := strings.Fields(ln)
 		if len(f) < 2 {
@@ -368,8 +450,13 @@ func readMemStats() (tot, used, zram uint64) {
 		case "MemAvailable:":
 			avail = kb / 1024
 		case "SwapTotal:":
-			zram = kb / 1024
+			swapTot = kb / 1024
 		}
+	}
+	if zb := readUintFile("/sys/block/zram0/disksize"); zb > 0 {
+		zram = zb / (1024 * 1024)
+	} else {
+		zram = swapTot
 	}
 	if tot >= avail {
 		used = tot - avail
@@ -393,6 +480,17 @@ func readUptimeStr() string {
 }
 
 func readPrimaryIP() (string, string) {
+	if defIF, _ := defaultRouteInfo(); defIF != "" && !isVirtualNIC(defIF) {
+		if ifc, err := net.InterfaceByName(defIF); err == nil {
+			if addrs, aerr := ifc.Addrs(); aerr == nil {
+				for _, a := range addrs {
+					if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && !ipn.IP.IsLinkLocalUnicast() {
+						return defIF, ipn.IP.String()
+					}
+				}
+			}
+		}
+	}
 	ifs, err := net.Interfaces()
 	if err != nil {
 		return "—", "Offline"
@@ -401,12 +499,12 @@ func readPrimaryIP() (string, string) {
 		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		if strings.HasPrefix(i.Name, "docker") || strings.HasPrefix(i.Name, "br-") || strings.HasPrefix(i.Name, "veth") {
+		if isVirtualNIC(i.Name) || strings.Contains(i.Name, ".") {
 			continue
 		}
 		addrs, _ := i.Addrs()
 		for _, a := range addrs {
-			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && !ipn.IP.IsLinkLocalUnicast() {
 				return i.Name, ipn.IP.String()
 			}
 		}

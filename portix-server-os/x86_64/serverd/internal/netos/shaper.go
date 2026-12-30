@@ -76,14 +76,20 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 		// Download shaping on LAN egress (traffic going to clients)
 		{"qdisc", "add", "dev", lan, "root", "handle", "1:", "htb", "default", defaultClass},
 		{"class", "add", "dev", lan, "parent", "1:", "classid", "1:1", "htb", "rate", fmt.Sprintf("%dmbit", gDL), "ceil", fmt.Sprintf("%dmbit", gDL)},
-		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:10", "htb", "rate", fmt.Sprintf("%dmbit", max(2, gDL/4)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "0"},
-		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:11", "htb", "rate", fmt.Sprintf("%dmbit", max(1, gDL/10)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "2"},
+		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:10", "htb", "rate", fmt.Sprintf("%dkbit", max(128, (gDL*1000)/5)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "0"},
+		{"class", "add", "dev", lan, "parent", "1:1", "classid", "1:11", "htb", "rate", fmt.Sprintf("%dkbit", max(128, (gDL*1000)/10)), "ceil", fmt.Sprintf("%dmbit", gDL), "prio", "2"},
 	}
 	if isSingle {
 		cmds = append(cmds,
 			TCCommand{"class", "add", "dev", lan, "parent", "1:", "classid", "1:2", "htb", "rate", "1000mbit", "ceil", "1000mbit", "prio", "0"},
 		)
 		if lanNet != "" {
+			if srvIP := net.ParseIP(cfg.LANIP).To4(); srvIP != nil {
+				// Exclude server->LAN local traffic from global internet download cap
+				cmds = append(cmds,
+					TCCommand{"filter", "add", "dev", lan, "protocol", "ip", "parent", "1:", "prio", "5", "u32", "match", "ip", "src", srvIP.String() + "/32", "match", "ip", "dst", lanNet, "flowid", "1:2"},
+				)
+			}
 			cmds = append(cmds,
 				TCCommand{"filter", "add", "dev", lan, "protocol", "ip", "parent", "1:", "prio", "10", "u32", "match", "ip", "dst", lanNet, "flowid", "1:11"},
 			)
@@ -94,21 +100,23 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 	cmds = append(cmds,
 		TCCommand{"qdisc", "add", "dev", lan, "handle", "ffff:", "ingress"},
 	)
-	if isSingle && lanNet != "" {
-		// CRITICAL: In single-nic-gw, skip downloads returning from modem (external src) + skip modem & server IP!
-		if gwIP := net.ParseIP(cfg.UpstreamGW).To4(); gwIP != nil {
+	if isSingle {
+		if lanNet != "" {
+			// CRITICAL: In single-nic-gw, skip downloads returning from modem (external src) + skip modem & server IP!
+			if gwIP := net.ParseIP(cfg.UpstreamGW).To4(); gwIP != nil {
+				cmds = append(cmds,
+					TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "1", "u32", "match", "ip", "src", gwIP.String() + "/32", "action", "ok"},
+				)
+			}
+			if srvIP := net.ParseIP(cfg.LANIP).To4(); srvIP != nil {
+				cmds = append(cmds,
+					TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "2", "u32", "match", "ip", "src", srvIP.String() + "/32", "action", "ok"},
+				)
+			}
 			cmds = append(cmds,
-				TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "1", "u32", "match", "ip", "src", gwIP.String() + "/32", "action", "ok"},
+				TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "5", "u32", "match", "ip", "src", lanNet, "action", "mirred", "egress", "redirect", "dev", "ifb0"},
 			)
 		}
-		if srvIP := net.ParseIP(cfg.LANIP).To4(); srvIP != nil {
-			cmds = append(cmds,
-				TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "2", "u32", "match", "ip", "src", srvIP.String() + "/32", "action", "ok"},
-			)
-		}
-		cmds = append(cmds,
-			TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "prio", "5", "u32", "match", "ip", "src", lanNet, "action", "mirred", "egress", "redirect", "dev", "ifb0"},
-		)
 	} else {
 		cmds = append(cmds,
 			TCCommand{"filter", "add", "dev", lan, "parent", "ffff:", "protocol", "ip", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", "ifb0"},
@@ -118,7 +126,7 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 	cmds = append(cmds,
 		TCCommand{"qdisc", "add", "dev", "ifb0", "root", "handle", "2:", "htb", "default", "11"},
 		TCCommand{"class", "add", "dev", "ifb0", "parent", "2:", "classid", "2:1", "htb", "rate", fmt.Sprintf("%dmbit", gUL), "ceil", fmt.Sprintf("%dmbit", gUL)},
-		TCCommand{"class", "add", "dev", "ifb0", "parent", "2:1", "classid", "2:11", "htb", "rate", fmt.Sprintf("%dmbit", max(1, gUL/10)), "ceil", fmt.Sprintf("%dmbit", gUL), "prio", "2"},
+		TCCommand{"class", "add", "dev", "ifb0", "parent", "2:1", "classid", "2:11", "htb", "rate", fmt.Sprintf("%dkbit", max(128, (gUL*1000)/10)), "ceil", fmt.Sprintf("%dmbit", gUL), "prio", "2"},
 	)
 
 	if cfg.SQMEnabled {
@@ -129,26 +137,32 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 		)
 	}
 
-	slot := 20
+	activeDevs := make([]store.Device, 0, len(devices))
 	for _, d := range devices {
-		if slot > 250 {
-			break
+		if ip := net.ParseIP(d.IP); ip != nil && ip.To4() != nil {
+			activeDevs = append(activeDevs, d)
 		}
+	}
+	if len(activeDevs) > 231 {
+		activeDevs = activeDevs[:231]
+	}
+	// Keep sum(child guaranteed rates) <= parent HTB rate even with many devices!
+	dlBudgetK := max(128, (gDL*600)/max(1, len(activeDevs)))
+	ulBudgetK := max(128, (gUL*600)/max(1, len(activeDevs)))
+	slot := 20
+	for _, d := range activeDevs {
 		ip := net.ParseIP(d.IP)
-		if ip == nil || ip.To4() == nil {
-			continue
-		}
 		dl, ul, prio := EffectiveRate(d, gDL, gUL, now)
-		dlFloor := max(1, dl/5)
-		ulFloor := max(1, ul/5)
+		dlFloorK := min(dlBudgetK, max(64, dl*200))
+		ulFloorK := min(ulBudgetK, max(64, ul*200))
 		burst := ""
 		if d.BurstMbps > 0 {
 			burst = fmt.Sprintf("%dk", d.BurstMbps*128)
 		}
 		cDL := TCCommand{"class", "add", "dev", lan, "parent", "1:1", "classid", fmt.Sprintf("1:%d", slot),
-			"htb", "rate", fmt.Sprintf("%dmbit", dlFloor), "ceil", fmt.Sprintf("%dmbit", dl), "prio", fmt.Sprintf("%d", prio)}
+			"htb", "rate", fmt.Sprintf("%dkbit", dlFloorK), "ceil", fmt.Sprintf("%dmbit", dl), "prio", fmt.Sprintf("%d", prio)}
 		cUL := TCCommand{"class", "add", "dev", "ifb0", "parent", "2:1", "classid", fmt.Sprintf("2:%d", slot),
-			"htb", "rate", fmt.Sprintf("%dmbit", ulFloor), "ceil", fmt.Sprintf("%dmbit", ul), "prio", fmt.Sprintf("%d", prio)}
+			"htb", "rate", fmt.Sprintf("%dkbit", ulFloorK), "ceil", fmt.Sprintf("%dmbit", ul), "prio", fmt.Sprintf("%d", prio)}
 		if burst != "" {
 			cDL = append(cDL, "burst", burst)
 			cUL = append(cUL, "burst", burst)
@@ -156,8 +170,8 @@ func PlanTrafficShaping(cfg store.Config, devices []store.Device, now time.Time)
 		cmds = append(cmds, cDL, cUL,
 			TCCommand{"qdisc", "add", "dev", lan, "parent", fmt.Sprintf("1:%d", slot), "fq_codel"},
 			TCCommand{"qdisc", "add", "dev", "ifb0", "parent", fmt.Sprintf("2:%d", slot), "fq_codel"},
-			TCCommand{"filter", "add", "dev", lan, "protocol", "ip", "parent", "1:", "prio", "1", "u32", "match", "ip", "dst", ip.String() + "/32", "flowid", fmt.Sprintf("1:%d", slot)},
-			TCCommand{"filter", "add", "dev", "ifb0", "protocol", "ip", "parent", "2:", "prio", "1", "u32", "match", "ip", "src", ip.String() + "/32", "flowid", fmt.Sprintf("2:%d", slot)},
+			TCCommand{"filter", "add", "dev", lan, "protocol", "ip", "parent", "1:", "prio", "1", "u32", "match", "ip", "dst", ip.To4().String() + "/32", "flowid", fmt.Sprintf("1:%d", slot)},
+			TCCommand{"filter", "add", "dev", "ifb0", "protocol", "ip", "parent", "2:", "prio", "1", "u32", "match", "ip", "src", ip.To4().String() + "/32", "flowid", fmt.Sprintf("2:%d", slot)},
 		)
 		slot++
 	}

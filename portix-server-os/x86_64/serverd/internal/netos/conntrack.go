@@ -27,8 +27,11 @@ func ParseConntrackLines(raw, clientIP string) []ConntrackFlow {
 		}
 		var fl ConntrackFlow
 		fl.Proto = f[2]
-		if len(f) > 3 && !strings.Contains(f[3], "=") {
-			fl.State = f[3]
+		// /proc/net/nf_conntrack: f[0]=ipv4 f[1]=2 f[2]=tcp f[3]=6 f[4]=ttl f[5]=ESTABLISHED (or src=... for UDP)
+		if len(f) > 5 && !strings.Contains(f[5], "=") && !strings.HasPrefix(f[5], "[") {
+			fl.State = f[5]
+		} else if len(f) > 4 && !strings.Contains(f[4], "=") && !strings.HasPrefix(f[4], "[") && fl.Proto != "tcp" {
+			fl.State = f[4]
 		}
 		seenSrc := false
 		for _, tok := range f {
@@ -79,5 +82,10 @@ func KillFlow(srcIP, dstIP string, demo bool) error {
 	if net.ParseIP(srcIP) == nil || net.ParseIP(dstIP) == nil {
 		return nil
 	}
-	return exec.Command("conntrack", "-D", "-s", srcIP, "-d", dstIP).Run()
+	err1 := exec.Command("conntrack", "-D", "-s", srcIP, "-d", dstIP).Run()
+	err2 := exec.Command("conntrack", "-D", "-s", dstIP, "-d", srcIP).Run()
+	if err1 != nil && err2 != nil {
+		return err1
+	}
+	return nil
 }

@@ -6,11 +6,15 @@ on:
       version:
         description: "Release version (without server-x86_64-v prefix)"
         required: true
-        default: "1.0.0-alpha.6-beta"
+        default: "2.0.0"
       publish_release:
-        description: "Publish pre-release server-x86_64-v<version>"
+        description: "Publish release server-x86_64-v<version>"
         type: boolean
         default: true
+      prerelease:
+        description: "Mark release as pre-release"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -20,10 +24,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - name: Checkout main (monorepo)
+      - name: Checkout dispatch ref (monorepo)
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
           path: repo
 
       - name: Setup Go 1.24
@@ -128,43 +132,51 @@ jobs:
           name: portix-os-server-x86_64-${{ inputs.version }}
           path: repo/portix-server-os/x86_64/out/release/*
 
-      - name: Publish GitHub Pre-Release server-x86_64-v${{ inputs.version }}
+      - name: Publish GitHub Release server-x86_64-v${{ inputs.version }}
         if: ${{ inputs.publish_release }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           TAG="server-x86_64-v${{ inputs.version }}"
           REL_DIR="repo/portix-server-os/x86_64/out/release"
-          gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
-          cat > /tmp/srv-notes.md <<'NOTES'
-          # PortixOS Server 1.0 "Kestrel" (x86_64) — v${{ inputs.version }}
+          TITLE="PortixOS Server 2.0 \"Harrier\" (v${{ inputs.version }})"
+          PRE_FLAG="--prerelease=false"
+          if [ "${{ inputs.prerelease }}" = "true" ]; then
+            PRE_FLAG="--prerelease=true"
+          fi
+          cat > /tmp/srv-notes.md <<NOTES
+          # PortixOS Server 2.0 "Harrier" (x86_64) — v${{ inputs.version }}
 
-          All-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
-          Major series codename: **`1.0 "Kestrel"`** *(birds theme: Kestrel → Harrier → Peregrine → Osprey → Albatross)*.
+          Stable all-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
+          Major series codename: **\`2.0 "Harrier"\`** *(birds theme: Kestrel → Harrier → Peregrine → Osprey → Albatross)*.
 
-          - **Base OS:** Debian 12 (`bookworm`, `systemd`, `glibc`, `apt`, zero Snap bloat) targeting `x86-64-v1` (Legacy BIOS/MBR + UEFI).
-          - **New Concept G + F Plymouth Boot & Shutdown (`97 KiB`, 28× smaller):** Matte `#0C0D0F` precision **6-side kinetic hexagon + 6-stage checklist** driven by real `systemd` milestones (`portix-boot-step` drop-ins — zero fake timers), blinking `_` terminal cursor, and minimal negative-space solid white hexagon draining pill bar on shutdown/reboot.
-          - **6 Real-World `Single-NIC Gateway` Fixes:** Hairpin NAT (`portix_hairpin_nat`), clean upload/download `tc` HTB + `ifb0` split (no upload cannibalizing download cap), automatic `dnsmasq.leases` client sync, reset-safe `nftables` counter accounting, SHA-256 `PolicyApplier` (`SIGHUP` DNS reloads without dropped connections), pure-Go RFC 2131 UDP `DHCPDISCOVER` conflict probe, and `NetworkManager` static IP persistence across reboots.
-          - **First-Run Setup Wizard + Web Access Link & QR:** Auto-opens once on first boot (`127.0.0.1` loopback Wi-Fi gate before admin password exists) to configure Wi-Fi (OSK + backup hotspot), admin password, and display/copy/scan the **offline SVG QR Web Access Link** (`http://portix.local:8443`, LAN IP, or Cloudflare Tunnel).
-          - **Isolated Guest Captive Portal AP (`:8088`):** Broadcasts `Portix-Guest` with `hostapd` (`ap_isolate=1`), OS captive-portal probe redirects, Name + Reason registration form, **host approval queue** (`Approve` / `Deny` / `Kick`), per-guest speed/GB/minute caps, and an isolated HTTP server with **zero admin routes** (includes `iw list` hardware capability detection).
-          - **Network Super-Features & Public-IP-Less Remote Access:** **WAN Watchdog** (modem vs `1.1.1.1`/`8.8.8.8` ping + backup dongle detection), **Adblock** (list count, `Pause 10m`, HTTPS updater, **One-Tap App Blocking** for YouTube/Social/Gaming/Adult + SafeSearch), **Wake-on-LAN**, **Live Conntrack Flows** (`Kill Flow`), **Discord/Telegram Webhooks** (masked secrets + UPS battery alert), and **No-Public-IP Private Remote Access** status (Cloudflare WARP CIDR + Tailscale Mesh WireGuard over CGNAT).
-          - **Simpler 2-Tier UI & Password Gate:** Password-free **Server Status** (`GET /api/status/public`), bcrypt cookie unlock (`Lock` + 15-min idle auto-relock + OSK), 8-item rail (`4 SERVER` + `4 NETWORK`), top-bar mode switch alert modal, and smooth GPU-composited animations.
-          - **Bulletproof Installer & Hosting Stack:** Debian-style installer with live phase pills & copyable sanitized log, Docker (`overlay2`), Nginx, PHP-FPM (+ Composer), MariaDB, Fail2ban, Avahi, Chrony NTP, ZRAM, and laptop lid-close protection.
+          ## Highlights in 2.0.0 Stable ("Harrier")
+          - **Base OS:** Debian 12 (\`bookworm\`, \`systemd\`, \`glibc\`, \`apt\`, zero Snap bloat) targeting \`x86-64-v1\` (Legacy BIOS/MBR + UEFI).
+          - **Security & Auth Hardening:** Loopback setup protection (no remote takeover / proxy-header bypass), CSRF/CSWSH origin guards, server-side logout cookie revocation (\`jti\`), strict \`wrapLiveISO\` installer gating, \`0600\` SQLite & session key, Discord webhook save-time validation, DNS domain regex validation, and zero Wi-Fi PSK leakage in \`/proc/*/cmdline\` (0600 NetworkManager keyfiles).
+          - **Complete Network & Gateway Engine:** Atomic \`table inet portix_netos\` firewall (isolated from Docker), SYN/ICMP/Bogon DoS guards, Single-NIC hairpin NAT + Dual-NIC router mode with automatic NM static-IP/DHCP handoff & rollback on errors, \`SO_REUSEADDR\`/\`SO_BINDTODEVICE\` DHCP conflict probe (explicitly warns if UDP \`:68\` is busy), and live unexpired lease \`Online\` status tracking.
+          - **Real WAN Failover, Guest Quotas & Power Profiles:** Automatic metric-50 backup WAN route failover (supports \`enx*\`, \`usb*\`, \`rndis*\`, \`wwan*\`, \`wl*\` with primary-IF recovery probing), enforced Guest Captive Portal \`used_bytes\` accounting & quota expiry via \`nft\` counters, automatic \`nmcli managed yes\` release when disabling Guest AP, bidirectional \`conntrack\` flow kill, CPU \`scaling_governor\` wiring (\`eco\`/\`balanced\`/\`turbo\`) persisted at boot, and real \`cloudflared\` clock-skew/DNS wrapper (\`portix-tunnel-run\`) with live protocol detection.
+          - **Accurate Telemetry & Complete UI Controls:** Real ZRAM size, default-route primary IP, per-interface rate baseline, cached \`nft\` firewall-drop & latency telemetry, real Nginx \`root\`/PHP-FPM parsing, \`/etc/hosts\` sync on hostname change, dynamic VLAN filter/picker, Create VLAN + Add NAT Port Forward modals, editable \`+ Lease\` & Delete Device, Wi-Fi Rescan button, full systemd journal unit picker, and real screen brightness initialization.
+          - **Plymouth Boot & Installer:** Concept G + F kinetic hexagon splash with real \`systemd\` milestones, hybrid BIOS/MBR + UEFI ISO, and auto-expanding Portable Persistent USB image.
 
           ## Downloads
-          - **`portix-os-server-x86_64-${{ inputs.version }}.iso`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
-          - **`portix-os-server-x86_64-portable-${{ inputs.version }}.img.xz`** — Portable Persistent USB (auto-expanding `PORTIX_DATA`)
-          - **`SHA256SUMS.txt`** — Verification digests
+          - **\`portix-os-server-x86_64-${{ inputs.version }}.iso\`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
+          - **\`portix-os-server-x86_64-portable-${{ inputs.version }}.img.xz\`** — Portable Persistent USB (auto-expanding \`PORTIX_DATA\`)
+          - **\`SHA256SUMS.txt\`** — Verification digests
 
           ## Defaults
-          - Console: `http://portix.local:8443` (local laptop kiosk auto-logs in via loopback token)
-          - Guest Captive Portal: `http://192.168.77.1:8088` (isolated, zero admin APIs)
-          - SSH: `root / portixos` (**change during install or in Settings!**)
+          - Console: \`http://portix.local:8443\` (boots to password-free Server Status; unlock Network & Admin with the password you set in the Setup Wizard)
+          - Guest Captive Portal: \`http://192.168.77.1:8088\` (isolated, zero admin APIs)
+          - SSH: \`root / portixos\` (**change during install or in Settings!**)
           NOTES
-          gh release create "$TAG" "$REL_DIR"/* \
-            --repo "${{ github.repository }}" \
-            --target main \
-            --title "PortixOS Server 1.0 \"Kestrel\" (v${{ inputs.version }})" \
-            --notes-file /tmp/srv-notes.md \
-            --prerelease \
-            --latest=false
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$REL_DIR"/* --repo "${{ github.repository }}" --clobber
+            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file /tmp/srv-notes.md --title "$TITLE" "$PRE_FLAG" --latest=false
+          else
+            gh release create "$TAG" "$REL_DIR"/* \
+              --repo "${{ github.repository }}" \
+              --target main \
+              --title "$TITLE" \
+              --notes-file /tmp/srv-notes.md \
+              "$PRE_FLAG" \
+              --latest=false
+          fi

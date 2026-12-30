@@ -101,13 +101,16 @@ export function OSK({ visible, layout, label, isPassword, onLayoutChange, onKey,
               </div>
             ))}
             <div className="flex gap-1.5">
-              <button type="button" className={keyCls} onClick={() => tap(':')}>
-                :
+              <button type="button" className={keyCls} onClick={() => tap('-')}>
+                -
+              </button>
+              <button type="button" className={keyCls} onClick={() => tap(',')}>
+                ,
               </button>
               <button type="button" className={keyCls} onClick={() => tap('Backspace')} aria-label="Backspace">
                 <Delete className="size-4" />
               </button>
-              <button type="button" className="btn-cobalt h-8 flex-[1.5] flex items-center justify-center gap-1 text-xs" onClick={() => { tap('Enter'); onClose(); }}>
+              <button type="button" className="btn-cobalt h-8 flex-[1.5] flex items-center justify-center gap-1 text-xs" onClick={onClose}>
                 <CornerDownLeft className="size-3.5" /> Done
               </button>
             </div>
@@ -164,7 +167,7 @@ export function OSK({ visible, layout, label, isPassword, onLayoutChange, onKey,
               <button type="button" className={`${keyCls} !max-w-[60px]`} onClick={() => tap('Backspace')} aria-label="Delete">
                 <Delete className="size-4" />
               </button>
-              <button type="button" className="btn-cobalt h-8 w-24 flex items-center justify-center gap-1 text-xs" onClick={() => { tap('Enter'); onClose(); }}>
+              <button type="button" className="btn-cobalt h-8 w-24 flex items-center justify-center gap-1 text-xs" onClick={onClose}>
                 <CornerDownLeft className="size-3.5" /> Done
               </button>
             </div>

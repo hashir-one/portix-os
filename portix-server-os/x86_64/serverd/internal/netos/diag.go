@@ -1,6 +1,7 @@
 package netos
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os/exec"
@@ -9,9 +10,9 @@ import (
 	"time"
 )
 
-var safeTargetRe = regexp.MustCompile(`^[a-zA-Z0-9.:_-]{1,128}$`)
+var safeTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,127}$`)
 
-// RunDiag executes an allowlisted network diagnostic command safely (zero shell injection).
+// RunDiag executes an allowlisted network diagnostic command safely (zero shell/arg injection, bounded timeout).
 func RunDiag(tool, target string, demo bool) (string, error) {
 	target = strings.TrimSpace(target)
 	if !safeTargetRe.MatchString(target) {
@@ -20,17 +21,22 @@ func RunDiag(tool, target string, demo bool) (string, error) {
 	if demo {
 		return fmt.Sprintf("[demo] %s %s\nReply from %s: time=14.2 ms TTL=58 (0%% loss)\nAvg RTT: 14.2 ms • Path healthy.", tool, target, target), nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	switch tool {
 	case "ping":
-		out, err := exec.Command("ping", "-c", "4", "-W", "2", target).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "ping", "-c", "4", "-W", "2", "--", target).CombinedOutput()
 		return string(out), err
 	case "mtr":
-		out, err := exec.Command("mtr", "--report", "--report-cycles", "4", target).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "mtr", "--report", "--report-cycles", "4", "--", target).CombinedOutput()
 		return string(out), err
 	case "dns":
-		out, err := exec.Command("dig", "+short", target).CombinedOutput()
+		out, err := exec.CommandContext(ctx, "dig", "+short", "+time=3", "+tries=1", "--", target).CombinedOutput()
 		return string(out), err
 	case "port":
+		if !strings.Contains(target, ":") {
+			target = target + ":443"
+		}
 		conn, err := net.DialTimeout("tcp", target, 3*time.Second)
 		if err != nil {
 			return fmt.Sprintf("TCP %s: CLOSED / FILTERED (%v)", target, err), nil

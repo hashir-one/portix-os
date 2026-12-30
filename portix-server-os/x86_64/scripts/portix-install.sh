@@ -100,11 +100,11 @@ if [ ! -f "$SQUASH" ]; then
 fi
 [ -f "$SQUASH" ] || die "Live rootfs squashfs not found: $SQUASH"
 
-# Hard guard: never overwrite active live/boot media
+# Hard guard: never overwrite active live/boot media (exact disk or partition match only — never /dev/sda matching /dev/sdaa!)
 for mp in /run/live/medium /lib/live/mount/medium /usr/lib/live/mount/medium / /boot; do
     SRC="$(findmnt -n -o SOURCE "$mp" 2>/dev/null || true)"
     case "$SRC" in
-        "${DISK}"*) die "REFUSED: $DISK is the active boot media ($mp)!" ;;
+        "$DISK"|"${DISK}"[0-9]*|"${DISK}p"[0-9]*) die "REFUSED: $DISK is the active boot media ($mp)!" ;;
     esac
 done
 
@@ -269,8 +269,8 @@ if [ -n "$PW_FILE" ] && [ -f "$PW_FILE" ]; then
     emit 82 "configure" "Root / SSH password updated" "chpasswd applied for root"
 fi
 if [ "$PROFILE" = "minimal" ]; then
-    for s in docker nginx mariadb; do
-        rm -f "$TGT/etc/systemd/system/multi-user.target.wants/${s}.service"
+    for s in docker.service docker.socket nginx.service mariadb.service; do
+        rm -f "$TGT/etc/systemd/system/multi-user.target.wants/${s}" "$TGT/etc/systemd/system/sockets.target.wants/${s}"
     done
     emit 83 "configure" "Minimal Gateway profile selected (disabled docker/nginx/mariadb)" "Disabled hosting units for minimal footprint"
 fi
@@ -301,7 +301,12 @@ rm -f /tmp/portix-grub.log
 if [ -d "$TGT/usr/lib/grub/x86_64-efi" ]; then
     emit 90 "bootloader" "Installing GRUB2 UEFI removable bootloader..." "grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram"
     # shellcheck disable=SC2086
-    $LOW_PRIO chroot "$TGT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram >>"$TGT/var/log/portix/install.log" 2>&1 || true
+    if ! $LOW_PRIO chroot "$TGT" grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram >>"$TGT/var/log/portix/install.log" 2>&1; then
+        if [ "$SCHEME" = "gpt" ]; then
+            die "GRUB2 UEFI bootloader install failed (see /var/log/portix/install.log)"
+        fi
+        emit 91 "bootloader" "Note: UEFI bootloader skipped/warned (BIOS MBR installed OK)" "UEFI grub-install non-zero on MBR disk; see /var/log/portix/install.log"
+    fi
 fi
 
 cat > "$TGT/boot/grub/grub.cfg" <<EOF
@@ -326,9 +331,9 @@ EOF
 emit 93 "bootloader" "Wrote GRUB2 config (Plymouth splash enabled)" "/boot/grub/grub.cfg written (BIOS + UEFI + Recovery)"
 
 emit 96 "finalize" "Flushing disk buffers (sync)..." "sync"
-# shellcheck disable=SC2086
-$LOW_PRIO sync
 cleanup_mounts
 trap - EXIT
+# shellcheck disable=SC2086
+$LOW_PRIO sync
 
 emit 100 "done" "Installation complete! Remove installer media and restart." "[DONE] PortixOS Server installed cleanly to $DISK ($SCHEME)."

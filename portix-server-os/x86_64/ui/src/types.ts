@@ -101,6 +101,7 @@ export interface HostMetrics {
   battery_health: number;
   lid_policy: string;
   power_mode: string;
+  screen_brightness?: number;
   primary_ip: string;
   primary_iface: string;
   down_mbps: number;
@@ -403,8 +404,10 @@ export interface AlertsConfig {
   enabled: boolean;
   discord_webhook?: string;
   has_discord: boolean;
+  clear_discord?: boolean;
   telegram_token?: string;
   has_telegram: boolean;
+  clear_telegram?: boolean;
   telegram_chat_id: string;
   on_isp: boolean;
   on_new_device: boolean;

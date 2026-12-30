@@ -11,7 +11,7 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
   const [hidden, setHidden] = useState(false);
   const [msg, setMsg] = useState('');
 
-  const load = async () => setOv(await api.get<WifiOverview>('/api/wifi'));
+  const load = async (rescan = false) => setOv(await api.get<WifiOverview>(rescan ? '/api/wifi?rescan=1' : '/api/wifi'));
   useEffect(() => { void load(); }, []);
 
   const connect = async () => {
@@ -33,17 +33,22 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
         <div>
           <h2 className="text-sm font-semibold text-ink">Multi-Wi-Fi Priority & Auto-Failover (NetworkManager)</h2>
           <p className="text-xs text-muted">
-            Adapter: <span className="font-mono text-ink">{ov?.iface || '—'}</span> ({ov?.driver || 'rtl8192se'}) · Active:{' '}
+            Adapter: <span className="font-mono text-ink">{ov?.iface || '—'}</span> ({ov?.driver || 'unknown'}) · Active:{' '}
             <span className="font-mono text-ok">{ov?.connected || 'Disconnected'}</span>
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => onConfigToggle({ wifi_inet_failover: !config.wifi_inet_failover })}
-          className={`rounded-[4px] border px-3 py-1.5 font-mono text-xs ${config.wifi_inet_failover ? 'border-ok/40 bg-ok/10 text-ok' : 'border-line text-muted'}`}
-        >
-          Internet-Dead Failover: {config.wifi_inet_failover ? 'ON' : 'OFF'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => void load(true).catch((e) => setMsg(String(e)))} className="btn-ghost h-8 px-2.5 text-xs">
+            Scan Wi-Fi
+          </button>
+          <button
+            type="button"
+            onClick={() => onConfigToggle({ wifi_inet_failover: !config.wifi_inet_failover })}
+            className={`rounded-[4px] border px-3 py-1.5 font-mono text-xs ${config.wifi_inet_failover ? 'border-ok/40 bg-ok/10 text-ok' : 'border-line text-muted'}`}
+          >
+            Internet-Dead Failover: {config.wifi_inet_failover ? 'ON' : 'OFF'}
+          </button>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
@@ -66,7 +71,7 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={async () => { await api.post('/api/wifi/priority', { name: w.name, priority: w.priority + 10, auto_connect: w.auto_connect }); await load(); }}
+                    onClick={async () => { try { await api.post('/api/wifi/priority', { name: w.name, priority: w.priority + 10, auto_connect: w.auto_connect }); await load(); } catch (e) { setMsg(String(e)); } }}
                     className="btn-ghost p-1"
                     aria-label="Increase priority"
                   >
@@ -74,7 +79,7 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
                   </button>
                   <button
                     type="button"
-                    onClick={async () => { await api.post('/api/wifi/priority', { name: w.name, priority: Math.max(1, w.priority - 10), auto_connect: w.auto_connect }); await load(); }}
+                    onClick={async () => { try { await api.post('/api/wifi/priority', { name: w.name, priority: Math.max(1, w.priority - 10), auto_connect: w.auto_connect }); await load(); } catch (e) { setMsg(String(e)); } }}
                     className="btn-ghost p-1"
                     aria-label="Decrease priority"
                   >
@@ -82,7 +87,13 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
                   </button>
                   <button
                     type="button"
-                    onClick={async () => { await api.del(`/api/wifi/${encodeURIComponent(w.name)}`); await load(); }}
+                    onClick={async () => {
+                      if (w.active && !window.confirm(`Forget active Wi-Fi "${w.ssid}"? You may lose connectivity.`)) return;
+                      try {
+                        await api.del(`/api/wifi/${encodeURIComponent(w.name)}`);
+                        await load();
+                      } catch (e) { setMsg(String(e)); }
+                    }}
                     className="btn-ghost p-1 hover:text-bad"
                     aria-label={`Forget ${w.ssid}`}
                   >
@@ -120,7 +131,7 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
                 <button
                   key={n.ssid}
                   type="button"
-                  onClick={() => setSSID(n.ssid)}
+                  onClick={() => { setSSID(n.ssid); setPSK(''); }}
                   className="flex w-full items-center justify-between py-2 text-left hover:bg-elevated px-1 rounded"
                 >
                   <span className="flex items-center gap-2 text-ink">
@@ -141,15 +152,18 @@ export function MultiWifiView({ config, onConfigToggle }: { config: Config; onCo
 export function AuditBackupsView({ onRefresh }: { onRefresh: () => void }) {
   const [audit, setAudit] = useState<AuditEntry[]>([]);
   const [revs, setRevs] = useState<Revision[]>([]);
+  const [err, setErr] = useState('');
   const load = async () => {
     const [a, r] = await Promise.all([api.get<AuditEntry[]>('/api/audit'), api.get<Revision[]>('/api/revisions')]);
     setAudit(a || []);
     setRevs(r || []);
   };
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load().catch((e) => setErr(String(e))); }, []);
 
   return (
-    <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+    <div className="space-y-3">
+      {err && <div className="rounded border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{err}</div>}
+      <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
       <div className="card-flat p-4">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-semibold text-ink">Configuration Revisions & Rollback</h2>
@@ -166,7 +180,7 @@ export function AuditBackupsView({ onRefresh }: { onRefresh: () => void }) {
               </div>
               <button
                 type="button"
-                onClick={async () => { await api.post(`/api/revisions/${r.id}/rollback`); await load(); onRefresh(); }}
+                onClick={async () => { setErr(''); try { await api.post(`/api/revisions/${r.id}/rollback`); await load(); onRefresh(); } catch (e) { setErr(String(e)); } }}
                 className="btn-ghost flex h-7 items-center gap-1 px-2 text-[11px]"
               >
                 <RotateCcw className="size-3" /> Restore
@@ -187,6 +201,7 @@ export function AuditBackupsView({ onRefresh }: { onRefresh: () => void }) {
             </div>
           ))}
         </div>
+      </div>
       </div>
     </div>
   );
@@ -223,7 +238,7 @@ export function DiagnosticsView() {
             <option value="dns">DNS Lookup</option>
             <option value="port">TCP Port Test</option>
           </select>
-          <input value={target} onChange={(e) => setTarget(e.target.value)} placeholder="1.1.1.1 or cloudflare.com" className="field-input h-8 flex-1 min-w-[200px] px-2.5 font-mono text-xs" />
+          <input value={target} onChange={(e) => setTarget(e.target.value)} placeholder={tool === 'port' ? '1.1.1.1:443 or host:port' : '1.1.1.1 or cloudflare.com'} className="field-input h-8 flex-1 min-w-[200px] px-2.5 font-mono text-xs" />
           <button type="button" onClick={run} className="btn-cobalt flex h-8 items-center gap-1 px-3 text-xs">
             <Terminal className="size-3.5" /> Run
           </button>
@@ -237,9 +252,16 @@ export function DiagnosticsView() {
           <select value={unit} onChange={(e) => setUnit(e.target.value)} className="field-input h-7 px-2 text-xs">
             <option value="system">All System</option>
             <option value="portixosd">portixosd</option>
+            <option value="portix-panel-tunnel">portix-panel-tunnel</option>
+            <option value="portix-apps-tunnel">portix-apps-tunnel</option>
             <option value="NetworkManager">NetworkManager</option>
             <option value="docker">docker</option>
             <option value="nginx">nginx</option>
+            <option value="php8.2-fpm">php8.2-fpm</option>
+            <option value="mariadb">mariadb</option>
+            <option value="ssh">ssh</option>
+            <option value="fail2ban">fail2ban</option>
+            <option value="chrony">chrony</option>
           </select>
         </div>
         <pre className="max-h-[340px] overflow-auto rounded border border-line bg-canvas p-3 font-mono text-[11px] leading-relaxed text-muted">
@@ -255,6 +277,7 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
   const [msg, setMsg] = useState('');
   const [alerts, setAlerts] = useState<AlertsConfig | null>(null);
   const [alertMsg, setAlertMsg] = useState('');
+  const [alertErr, setAlertErr] = useState('');
 
   useEffect(() => {
     void api.get<AlertsConfig>('/api/alerts').then(setAlerts).catch(() => {});
@@ -263,9 +286,14 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
   const saveAlerts = async () => {
     if (!alerts) return;
     setAlertMsg('');
-    const saved = await api.put<AlertsConfig>('/api/alerts', alerts);
-    setAlerts(saved);
-    setAlertMsg('Alert webhooks saved (secrets masked).');
+    setAlertErr('');
+    try {
+      const saved = await api.put<AlertsConfig>('/api/alerts', alerts);
+      setAlerts(saved);
+      setAlertMsg('Alert webhooks saved (secrets masked).');
+    } catch (e) {
+      setAlertErr(String(e));
+    }
   };
 
   return (
@@ -274,7 +302,7 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div>
             <h2 className="text-sm font-semibold text-ink">Server Identity & System Settings</h2>
-            <p className="text-xs text-muted">PortixOS 1.0 "Kestrel" · {host.base_os} · Kernel {host.kernel} · hashir.one</p>
+            <p className="text-xs text-muted">PortixOS 2.0 "Harrier" · {host.base_os} · Kernel {host.kernel} · hashir.one</p>
           </div>
           {onOpenWizard && (
             <button type="button" onClick={onOpenWizard} className="btn-ghost h-8 px-3 text-xs text-cobalt">
@@ -290,9 +318,14 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
           <button
             type="button"
             onClick={async () => {
-              await api.post('/api/server/power', { key: 'hostname', value: hn });
-              setMsg('Hostname updated.');
-              onRefresh();
+              setMsg('');
+              try {
+                await api.post('/api/server/power', { key: 'hostname', value: hn });
+                setMsg('Hostname updated.');
+                onRefresh();
+              } catch (e) {
+                setMsg(String(e));
+              }
             }}
             className="btn-cobalt h-9 px-4 text-xs"
           >
@@ -318,11 +351,41 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
 
           <div className="grid grid-cols-1 gap-2.5 text-xs sm:grid-cols-2">
             <label className="space-y-1 sm:col-span-2">
-              <span className="text-muted">Discord Webhook URL {alerts.has_discord && <span className="text-ok">(saved)</span>}</span>
+              <div className="flex items-center justify-between">
+                <span className="text-muted">Discord Webhook URL {alerts.has_discord && <span className="text-ok">(saved)</span>}</span>
+                {alerts.has_discord && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const saved = await api.put<AlertsConfig>('/api/alerts', { ...alerts, discord_webhook: '', clear_discord: true });
+                      setAlerts(saved);
+                      setAlertMsg('Discord webhook cleared.');
+                    }}
+                    className="text-[10px] text-bad hover:underline"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
               <input type="password" value={alerts.discord_webhook || ''} onChange={(e) => setAlerts({ ...alerts, discord_webhook: e.target.value })} placeholder="https://discord.com/api/webhooks/..." className="field-input h-8 w-full px-2.5 font-mono text-xs" />
             </label>
             <label className="space-y-1">
-              <span className="text-muted">Telegram Bot Token {alerts.has_telegram && <span className="text-ok">(saved)</span>}</span>
+              <div className="flex items-center justify-between">
+                <span className="text-muted">Telegram Bot Token {alerts.has_telegram && <span className="text-ok">(saved)</span>}</span>
+                {alerts.has_telegram && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const saved = await api.put<AlertsConfig>('/api/alerts', { ...alerts, telegram_token: '', clear_telegram: true });
+                      setAlerts(saved);
+                      setAlertMsg('Telegram token cleared.');
+                    }}
+                    className="text-[10px] text-bad hover:underline"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
               <input type="password" value={alerts.telegram_token || ''} onChange={(e) => setAlerts({ ...alerts, telegram_token: e.target.value })} placeholder="123456:ABC-..." className="field-input h-8 w-full px-2.5 font-mono text-xs" />
             </label>
             <label className="space-y-1">
@@ -347,16 +410,19 @@ export function SettingsView({ host, onRefresh, onOpenWizard }: { host: HostMetr
             ))}
           </div>
 
+          {alertErr && <div className="text-xs text-bad">{alertErr}</div>}
           {alertMsg && <div className="text-xs text-ok">{alertMsg}</div>}
           <div className="flex justify-end gap-2 border-t border-linesub pt-3">
             <button
               type="button"
               onClick={async () => {
+                setAlertMsg('');
+                setAlertErr('');
                 try {
                   await api.post('/api/alerts/test');
                   setAlertMsg('Test alert dispatched!');
                 } catch (e) {
-                  setAlertMsg(String(e));
+                  setAlertErr(String(e));
                 }
               }}
               className="btn-ghost h-8 px-3 text-xs"

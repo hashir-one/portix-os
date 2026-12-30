@@ -3,7 +3,7 @@
 # Uses official Debian live-boot + single cdboot.img MBR 0x80 active + UEFI BOOTX64.EFI.
 set -euo pipefail
 
-VERSION="${VERSION:-1.0.0-alpha.1}"
+VERSION="${VERSION:-2.0.0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT="$SRV_ROOT/out"

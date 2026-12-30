@@ -12,10 +12,11 @@ import (
 
 // DHCPProbeResult reports whether another DHCP server is active on a segment.
 type DHCPProbeResult struct {
-	IFace       string `json:"iface"`
-	Conflict    bool   `json:"conflict"`
-	ServerIP    string `json:"server_ip"`
-	Detail      string `json:"detail"`
+	IFace            string `json:"iface"`
+	Conflict         bool   `json:"conflict"`
+	ProbeUnavailable bool   `json:"probe_unavailable,omitempty"`
+	ServerIP         string `json:"server_ip"`
+	Detail           string `json:"detail"`
 }
 
 // RevertGuard holds an active 60s auto-revert rollback timer after risky gateway/ACL commits.
@@ -123,7 +124,7 @@ func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
 			}
 		} else if safeIFaceRe.MatchString(cfg.LANIFace) {
-			_ = RestoreDHCPviaNM(cfg.LANIFace, false)
+			// Leave static host-mode IPs intact unless explicitly transitioning out of gateway mode
 		}
 	}
 	if err := ApplyTrafficShaping(cfg, b.Devices, demo); err != nil {
@@ -165,12 +166,10 @@ func applyVLANs(vlans []store.VLAN) {
 		_ = exec.Command("modprobe", "8021q").Run()
 		_ = exec.Command("ip", "link", "add", "link", v.Parent, "name", name, "type", "vlan", "id", fmt.Sprintf("%d", v.ID)).Run()
 		if v.CIDR != "" {
-			if ip, ipn, err := net.ParseCIDR(v.CIDR); err == nil {
-				gw := ip.To4()
-				if gw != nil && gw[3] == 0 {
-					gw[3] = 1
+			if gw := vlanGatewayIP(v.CIDR); gw != "" {
+				if _, ipn, err := net.ParseCIDR(v.CIDR); err == nil {
 					ones, _ := ipn.Mask.Size()
-					_ = exec.Command("ip", "addr", "replace", fmt.Sprintf("%s/%d", gw.String(), ones), "dev", name).Run()
+					_ = exec.Command("ip", "addr", "replace", fmt.Sprintf("%s/%d", gw, ones), "dev", name).Run()
 				}
 			}
 		}
@@ -193,19 +192,39 @@ func ComputeConfigDiff(oldB, newB store.ConfigBundle) []string {
 	if oldB.Config.DNSAdblock != newB.Config.DNSAdblock {
 		diff = append(diff, fmt.Sprintf("~ dns_adblock: %v -> %v", oldB.Config.DNSAdblock, newB.Config.DNSAdblock))
 	}
-	if oldB.Config.SYNFloodGuard != newB.Config.SYNFloodGuard || oldB.Config.BogonFilter != newB.Config.BogonFilter {
+	if oldB.Config.SYNFloodGuard != newB.Config.SYNFloodGuard ||
+		oldB.Config.ICMPRateLimit != newB.Config.ICMPRateLimit ||
+		oldB.Config.BogonFilter != newB.Config.BogonFilter {
 		diff = append(diff, fmt.Sprintf("~ dos guards: syn=%v icmp=%v bogon=%v -> syn=%v icmp=%v bogon=%v",
 			oldB.Config.SYNFloodGuard, oldB.Config.ICMPRateLimit, oldB.Config.BogonFilter,
 			newB.Config.SYNFloodGuard, newB.Config.ICMPRateLimit, newB.Config.BogonFilter))
 	}
+	if oldB.Config.SafeSearch != newB.Config.SafeSearch {
+		diff = append(diff, fmt.Sprintf("~ safe_search: %v -> %v", oldB.Config.SafeSearch, newB.Config.SafeSearch))
+	}
+	if fmt.Sprint(oldB.Config.AppBlocks) != fmt.Sprint(newB.Config.AppBlocks) {
+		diff = append(diff, fmt.Sprintf("~ app_blocks: %v -> %v", oldB.Config.AppBlocks, newB.Config.AppBlocks))
+	}
+	if len(oldB.Devices) != len(newB.Devices) {
+		diff = append(diff, fmt.Sprintf("~ devices count: %d -> %d", len(oldB.Devices), len(newB.Devices)))
+	}
+	if len(oldB.VLANs) != len(newB.VLANs) {
+		diff = append(diff, fmt.Sprintf("~ vlans count: %d -> %d", len(oldB.VLANs), len(newB.VLANs)))
+	}
 	if len(oldB.ACLRules) != len(newB.ACLRules) {
 		diff = append(diff, fmt.Sprintf("~ acl_rules count: %d -> %d", len(oldB.ACLRules), len(newB.ACLRules)))
+	} else if fmt.Sprint(oldB.ACLRules) != fmt.Sprint(newB.ACLRules) {
+		diff = append(diff, "~ acl_rules modified")
 	}
 	if len(oldB.PortForwards) != len(newB.PortForwards) {
 		diff = append(diff, fmt.Sprintf("~ port_forwards count: %d -> %d", len(oldB.PortForwards), len(newB.PortForwards)))
+	} else if fmt.Sprint(oldB.PortForwards) != fmt.Sprint(newB.PortForwards) {
+		diff = append(diff, "~ port_forwards modified")
 	}
 	if len(oldB.DNSRules) != len(newB.DNSRules) {
 		diff = append(diff, fmt.Sprintf("~ dns_rules count: %d -> %d", len(oldB.DNSRules), len(newB.DNSRules)))
+	} else if fmt.Sprint(oldB.DNSRules) != fmt.Sprint(newB.DNSRules) {
+		diff = append(diff, "~ dns_rules modified")
 	}
 	if len(diff) == 0 {
 		diff = append(diff, "= Policy matches last committed revision.")

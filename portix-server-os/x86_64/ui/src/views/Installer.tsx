@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, HardDrive, Shield, Server, Keyboard as KbdIcon, Copy } from 'lucide-react';
-import { api } from '../api';
+import { api, copyText } from '../api';
 import { PortixLogo } from '../components/PortixLogo';
 import type { DiskInfo, GatewayMode } from '../types';
 
@@ -35,6 +35,19 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
       const first = ds.find((d) => !d.is_boot);
       if (first) setSelectedDisk(first.path);
     });
+    // Recover an in-progress installation cleanly if /installer is reloaded mid-wipe!
+    void api.get<{ running: boolean; pct: number; phase?: string; stage: string; error: string; logs: string[]; done: boolean }>('/api/installer/status').then((st) => {
+      if (st.running || (st.pct > 0 && !st.done)) {
+        setPct(st.pct);
+        if (st.phase) setPhase(st.phase);
+        setStage(st.stage || 'Installing...');
+        setLogs(st.logs || []);
+        setErr(st.error || '');
+        setDone(false);
+        startRef.current = Date.now();
+        setStep(5);
+      }
+    }).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -68,13 +81,20 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
     setElapsed(0);
     startRef.current = Date.now();
     setStage('Starting installer...');
-    setStep(5);
     try {
       await api.post('/api/installer/start', { disk: selectedDisk, scheme, hostname, password, timezone, profile, lid, gw_mode: gwMode });
+      setStep(5);
     } catch (e) {
-      setErr(String(e));
+      const msg = String(e);
+      if (msg.toLowerCase().includes('already running')) {
+        // Attach to running install instead of faking a failure!
+        setStep(5);
+        return;
+      }
+      setErr(msg);
       setStage('Failed to start');
       setDone(true);
+      setStep(5);
     }
   };
 
@@ -304,10 +324,11 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
                     <span>INSTALLATION LOG ({logs.length} lines · idle I/O priority keeps mouse smooth)</span>
                     <button
                       type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(logs.join('\n'));
-                        setCopied(true);
-                        setTimeout(() => setCopied(false), 1500);
+                      onClick={async () => {
+                        if (await copyText(logs.join('\n'))) {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1500);
+                        }
                       }}
                       className="inline-flex items-center gap-1 hover:text-ink"
                     >

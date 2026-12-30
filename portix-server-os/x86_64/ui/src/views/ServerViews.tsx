@@ -11,6 +11,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
   const [tokenModal, setTokenModal] = useState<TunnelInfo | null>(null);
   const [tokenVal, setTokenVal] = useState('');
   const [domainVal, setDomainVal] = useState('');
+  const [tokenErr, setTokenErr] = useState('');
   const [logUnit, setLogUnit] = useState<string | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [msg, setMsg] = useState('');
@@ -41,6 +42,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
   const saveToken = async () => {
     if (!tokenModal || !tokenVal.trim()) return;
     setMsg('');
+    setTokenErr('');
     try {
       await api.put(`/api/tunnels/${tokenModal.id}/token`, { token: tokenVal, domain: domainVal });
       setTokenModal(null);
@@ -49,7 +51,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
       await load();
       onRefresh();
     } catch (e) {
-      setMsg(String(e));
+      setTokenErr(String(e));
     }
   };
 
@@ -66,7 +68,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-ink">PortixOS Server</h2>
-                <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-cobalt">v{host.version} · Kestrel</span>
+                <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-cobalt">v{host.version} · Harrier</span>
                 {health && (
                   <span className={`rounded border px-1.5 py-0.5 font-mono text-[10px] ${health.healthy === health.total ? 'border-ok/40 bg-ok/10 text-ok' : 'border-warn/40 bg-warn/10 text-warn'}`}>
                     {health.label}
@@ -137,7 +139,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick={() => { setTokenModal(t); setDomainVal(t.domain || ''); setTokenVal(''); }}
+                  onClick={() => { setTokenModal(t); setDomainVal(t.domain || ''); setTokenVal(''); setTokenErr(''); }}
                   className="btn-cobalt flex h-8 items-center gap-1.5 px-3 text-xs"
                 >
                   <KeyRound className="size-3.5" /> {t.configured ? 'Update Token' : 'Configure Token'}
@@ -205,6 +207,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
             Cloudflare Tunnel Token
             <input type="password" value={tokenVal} onChange={(e) => setTokenVal(e.target.value)} placeholder="eyJhIjoi..." className="field-input mt-1 h-8 w-full px-2.5 font-mono" />
           </label>
+          {tokenErr && <div className="rounded border border-bad/40 bg-bad/10 px-2.5 py-1.5 text-xs text-bad">{tokenErr}</div>}
         </div>
         <div className="mt-4 flex justify-end gap-2">
           <button type="button" onClick={() => setTokenModal(null)} className="btn-ghost h-8 px-3 text-xs">Cancel</button>
@@ -223,12 +226,21 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
 
 export function ServicesView() {
   const [list, setList] = useState<ServiceStatus[]>([]);
+  const [err, setErr] = useState('');
   const load = async () => setList((await api.get<ServiceStatus[]>('/api/server/services')) || []);
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load().catch((e) => setErr(String(e))); }, []);
 
   const act = async (name: string, a: string) => {
-    await api.post(`/api/server/services/${encodeURIComponent(name)}/${a}`);
-    await load();
+    if ((a === 'stop' || a === 'restart') && ['portixosd', 'ssh', 'NetworkManager'].includes(name)) {
+      if (!window.confirm(`${a.toUpperCase()} ${name}? This may interrupt your current session.`)) return;
+    }
+    setErr('');
+    try {
+      await api.post(`/api/server/services/${encodeURIComponent(name)}/${a}`);
+      await load();
+    } catch (e) {
+      setErr(String(e));
+    }
   };
 
   return (
@@ -239,6 +251,7 @@ export function ServicesView() {
           <RefreshCw className="size-3" /> Refresh
         </button>
       </div>
+      {err && <div className="mx-4 mt-3 rounded border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{err}</div>}
       <div className="divide-y divide-linesub text-xs">
         {list.map((s) => (
           <div key={s.name} className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
@@ -268,8 +281,9 @@ export function ServicesView() {
 
 export function DockerView() {
   const [list, setList] = useState<ContainerItem[]>([]);
+  const [err, setErr] = useState('');
   const load = async () => setList((await api.get<ContainerItem[]>('/api/server/docker')) || []);
-  useEffect(() => { void load(); }, []);
+  useEffect(() => { void load().catch((e) => setErr(String(e))); }, []);
 
   return (
     <div className="card-flat overflow-x-auto">
@@ -282,6 +296,7 @@ export function DockerView() {
           <RefreshCw className="size-3" /> Refresh
         </button>
       </div>
+      {err && <div className="mx-4 mt-3 rounded border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{err}</div>}
       <table className="w-full text-left text-xs">
         <thead>
           <tr className="border-b border-line font-mono text-[10px] uppercase text-dim">
@@ -304,8 +319,8 @@ export function DockerView() {
               <td className="py-2.5 pr-3 text-dim">{c.ports || '—'}</td>
               <td className="py-2.5 pr-4 text-right">
                 <div className="inline-flex gap-1.5 font-sans">
-                  <button type="button" onClick={async () => { await api.post(`/api/server/docker/${c.id}/restart`); await load(); }} className="btn-ghost h-7 px-2 text-[11px]">Restart</button>
-                  <button type="button" onClick={async () => { await api.post(`/api/server/docker/${c.id}/${c.state === 'running' ? 'stop' : 'start'}`); await load(); }} className="btn-ghost h-7 px-2 text-[11px]">
+                  <button type="button" onClick={async () => { setErr(''); try { await api.post(`/api/server/docker/${c.id}/restart`); await load(); } catch (e) { setErr(String(e)); } }} className="btn-ghost h-7 px-2 text-[11px]">Restart</button>
+                  <button type="button" onClick={async () => { setErr(''); try { await api.post(`/api/server/docker/${c.id}/${c.state === 'running' ? 'stop' : 'start'}`); await load(); } catch (e) { setErr(String(e)); } }} className="btn-ghost h-7 px-2 text-[11px]">
                     {c.state === 'running' ? 'Stop' : 'Start'}
                   </button>
                 </div>
@@ -365,16 +380,28 @@ export function SitesDBView() {
 export function StoragePowerView({ host, onRefresh }: { host: HostMetrics; onRefresh: () => void }) {
   const [disks, setDisks] = useState<DiskInfo[]>([]);
   const [confirmPower, setConfirmPower] = useState<'reboot' | 'poweroff' | null>(null);
-  const [bright, setBright] = useState(75);
-  useEffect(() => { void api.get<DiskInfo[]>('/api/server/disks').then((r) => setDisks(r || [])); }, []);
+  const [bright, setBright] = useState(host.screen_brightness || 75);
+  const [err, setErr] = useState('');
+  useEffect(() => { void api.get<DiskInfo[]>('/api/server/disks').then((r) => setDisks(r || [])).catch((e) => setErr(String(e))); }, []);
+  useEffect(() => {
+    if (typeof host.screen_brightness === 'number' && host.screen_brightness >= 10) {
+      setBright(host.screen_brightness);
+    }
+  }, [host.screen_brightness]);
 
   const setPower = async (key: string, value: string) => {
-    await api.post('/api/server/power', { key, value });
-    onRefresh();
+    setErr('');
+    try {
+      await api.post('/api/server/power', { key, value });
+      onRefresh();
+    } catch (e) {
+      setErr(String(e));
+    }
   };
 
   return (
     <div className="space-y-3">
+      {err && <div className="rounded border border-bad/40 bg-bad/10 px-3 py-2 text-xs text-bad">{err}</div>}
       <div className="card-flat p-4">
         <h2 className="mb-3 text-sm font-semibold text-ink">Physical Drives & SMART Status</h2>
         <div className="divide-y divide-linesub text-xs font-mono">

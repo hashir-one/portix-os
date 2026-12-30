@@ -1,24 +1,56 @@
 package api
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"html"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/netos"
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
 )
 
+type guestRateLimiter struct {
+	mu   sync.Mutex
+	hits map[string][]time.Time
+}
+
+func (rl *guestRateLimiter) allow(ip string) bool {
+	now := time.Now()
+	cutoff := now.Add(-60 * time.Second)
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	if rl.hits == nil {
+		rl.hits = map[string][]time.Time{}
+	}
+	prev := rl.hits[ip]
+	kept := prev[:0]
+	for _, ts := range prev {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= 5 {
+		rl.hits[ip] = kept
+		return false
+	}
+	rl.hits[ip] = append(kept, now)
+	return true
+}
+
 // GuestPortalHandler serves the completely ISOLATED captive portal on :8088.
 // It exposes ZERO admin, config, firewall, tunnel, or server control APIs!
 func (s *Server) GuestPortalHandler() http.Handler {
 	mux := http.NewServeMux()
+	rl := &guestRateLimiter{}
 
 	renderPage := func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
@@ -28,6 +60,13 @@ func (s *Server) GuestPortalHandler() http.Handler {
 		gc, _ := s.st.GetGuestConfig()
 		if gc.SSID == "" {
 			gc = store.DefaultGuestConfig()
+		}
+		if !gc.Enabled && !s.demo {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `<!doctype html><html><body style="background:#0C0D0F;color:#F4F5F7;font-family:system-ui;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0"><div style="background:#16191E;border:1px solid #23272F;padding:24px;border-radius:10px;text-align:center"><h2>Guest Wi-Fi Disabled</h2><p style="color:#9CA3AF">The host has turned off Portix-Guest access.</p></div></body></html>`)
+			return
 		}
 		quotaGB := float64(gc.DefaultQuotaMB) / 1024.0
 		modeText := "Instant access after registering."
@@ -44,23 +83,30 @@ func (s *Server) GuestPortalHandler() http.Handler {
 	}
 
 	mux.HandleFunc("GET /", renderPage)
-	mux.HandleFunc("GET /hotspot-detect.html", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusFound)
-	})
-	mux.HandleFunc("GET /generate_204", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusFound)
-	})
-	mux.HandleFunc("GET /connecttest.txt", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusFound)
-	})
-	mux.HandleFunc("GET /ncsi.txt", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusFound)
-	})
-	mux.HandleFunc("GET /canonical.html", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "/", http.StatusFound)
-	})
+	for _, probe := range []string{"/hotspot-detect.html", "/generate_204", "/connecttest.txt", "/ncsi.txt", "/canonical.html", "/success.txt"} {
+		mux.HandleFunc("GET "+probe, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/", http.StatusFound)
+		})
+	}
 
 	mux.HandleFunc("POST /api/guest/request", func(w http.ResponseWriter, r *http.Request) {
+		gc, _ := s.st.GetGuestConfig()
+		if !gc.Enabled && !s.demo {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "guest portal is disabled"})
+			return
+		}
+		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+		if !rl.allow(ip) {
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many requests — wait a minute and retry"})
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "" && !strings.Contains(strings.ToLower(ct), "application/json") {
+			writeJSON(w, http.StatusUnsupportedMediaType, map[string]string{"error": "expected application/json"})
+			return
+		}
 		var req struct {
 			Name   string `json:"name"`
 			Reason string `json:"reason"`
@@ -81,19 +127,22 @@ func (s *Server) GuestPortalHandler() http.Handler {
 		if len(reason) > 160 {
 			reason = reason[:160]
 		}
-		ip, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if ip == "" {
-			ip = r.RemoteAddr
-		}
 		mac := lookupMACByIP(ip, s.demo)
-		gc, _ := s.st.GetGuestConfig()
+		if mac == "" || mac == "00:00:00:00:00:00" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not verify device MAC address — reconnect to Guest Wi-Fi and retry"})
+			return
+		}
+		mins := gc.DefaultMins
+		if mins <= 0 || mins > 10080 {
+			mins = 120
+		}
 		status := "active"
-		exp := time.Now().Add(time.Duration(gc.DefaultMins) * time.Minute).Unix()
+		exp := time.Now().Add(time.Duration(mins) * time.Minute).Unix()
 		if gc.ApprovalMode == "manual" {
 			status = "pending"
 			exp = 0
 		}
-		id, err := s.st.CreateGuestSession(store.GuestSession{
+		sess := store.GuestSession{
 			Name:      name,
 			Reason:    reason,
 			MAC:       mac,
@@ -103,11 +152,13 @@ func (s *Server) GuestPortalHandler() http.Handler {
 			ULMbps:    gc.DefaultULMbps,
 			QuotaMB:   gc.DefaultQuotaMB,
 			ExpiresAt: exp,
-		})
+		}
+		id, err := s.st.CreateGuestSession(sess)
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		created, _ := s.st.GetGuestByID(id)
 		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Guest %s (%s) requested Wi-Fi — %s [%s]", name, ip, reason, status))
 		if ac, err := s.st.GetAlertsConfig(); err == nil {
 			go func() {
@@ -117,13 +168,19 @@ func (s *Server) GuestPortalHandler() http.Handler {
 		if status == "active" {
 			s.reapplyPolicyAsync()
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"id": id, "status": status, "expires_at": exp})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":           id,
+			"status":       status,
+			"status_token": created.StatusToken,
+			"expires_at":   exp,
+		})
 	})
 
 	mux.HandleFunc("GET /api/guest/status", func(w http.ResponseWriter, r *http.Request) {
 		id, _ := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		tok := strings.TrimSpace(r.URL.Query().Get("token"))
 		g, err := s.st.GetGuestByID(id)
-		if err != nil {
+		if err != nil || g.StatusToken == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(g.StatusToken)) != 1 {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 			return
 		}
@@ -143,6 +200,22 @@ func lookupMACByIP(ip string, demo bool) string {
 		for i := 0; i < len(f)-1; i++ {
 			if f[i] == "lladdr" {
 				return strings.ToLower(f[i+1])
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/proc/net/arp"); err == nil {
+		for _, ln := range strings.Split(string(raw), "\n") {
+			f := strings.Fields(ln)
+			if len(f) >= 4 && f[0] == ip && f[3] != "00:00:00:00:00:00" {
+				return strings.ToLower(f[3])
+			}
+		}
+	}
+	if raw, err := os.ReadFile("/var/lib/misc/dnsmasq-guest.leases"); err == nil {
+		for _, ln := range strings.Split(string(raw), "\n") {
+			f := strings.Fields(ln)
+			if len(f) >= 3 && f[2] == ip {
+				return strings.ToLower(f[1])
 			}
 		}
 	}
@@ -194,14 +267,14 @@ const guestPortalHTML = `<!doctype html>
     <button id="btn" type="submit">Request Internet Access</button>
   </form>
   <div id="msg" class="msg"></div>
-  <div class="foot">Isolated Guest Network &middot; Kestrel 1.0</div>
+  <div class="foot">Isolated Guest Network &middot; PortixOS Server</div>
 </div>
 <script>
 const f=document.getElementById('f'),btn=document.getElementById('btn'),msg=document.getElementById('msg');
 let poll=null;
 function show(cls,txt){msg.className='msg '+cls;msg.textContent=txt;}
-async function check(id){
-  const r=await fetch('/api/guest/status?id='+id);const d=await r.json();
+async function check(id,tok){
+  const r=await fetch('/api/guest/status?id='+encodeURIComponent(id)+'&token='+encodeURIComponent(tok||''));const d=await r.json();
   if(d.status==='active'){clearInterval(poll);show('ok','Connected! You can browse the internet now.');btn.disabled=true;}
   else if(d.status==='denied'||d.status==='kicked'){clearInterval(poll);show('err','Access was '+d.status+'.');btn.disabled=false;}
 }
@@ -212,7 +285,7 @@ f.onsubmit=async(e)=>{
     const d=await r.json();
     if(!r.ok){show('err',d.error||'Failed');btn.disabled=false;return;}
     if(d.status==='active'){show('ok','Connected! Welcome, '+f.name.value+'. You now have internet access.');}
-    else{show('wait','Waiting for host approval... keep this page open.');poll=setInterval(()=>check(d.id),2500);}
+    else{show('wait','Waiting for host approval... keep this page open.');poll=setInterval(()=>check(d.id,d.status_token),2500);}
   }catch(err){show('err','Connection error.');btn.disabled=false;}
 };
 </script>

@@ -1,9 +1,12 @@
 package netos
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -32,6 +35,9 @@ func PauseAdblock(minutes int) int64 {
 	if minutes <= 0 {
 		adblockPauseUntil = 0
 		return 0
+	}
+	if minutes > 10080 {
+		minutes = 10080
 	}
 	adblockPauseUntil = time.Now().Add(time.Duration(minutes) * time.Minute).Unix()
 	return adblockPauseUntil
@@ -117,11 +123,41 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 	if strings.TrimSpace(sourceURL) == "" {
 		sourceURL = adblockDefaultURL
 	}
-	if !strings.HasPrefix(sourceURL, "https://") {
+	u, err := url.Parse(strings.TrimSpace(sourceURL))
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return 0, fmt.Errorf("adblock list URL must use https://")
 	}
-	client := &http.Client{Timeout: 20 * time.Second}
-	resp, err := client.Get(sourceURL)
+	// Block private/loopback/link-local targets (SSRF guard)
+	tr := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, serr := net.SplitHostPort(addr)
+			if serr != nil {
+				return nil, serr
+			}
+			ips, lerr := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if lerr != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("failed resolving host")
+			}
+			for _, ip := range ips {
+				if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified() {
+					return nil, fmt.Errorf("blocked private adblock source address")
+				}
+			}
+			d := &net.Dialer{Timeout: 8 * time.Second}
+			return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+		},
+	}
+	client := &http.Client{
+		Timeout:   20 * time.Second,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 || req.URL.Scheme != "https" {
+				return http.ErrUseLastResponse
+			}
+			return nil
+		},
+	}
+	resp, err := client.Get(u.String())
 	if err != nil {
 		return 0, err
 	}

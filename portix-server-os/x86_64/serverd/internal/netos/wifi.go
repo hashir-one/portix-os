@@ -1,8 +1,12 @@
 package netos
 
 import (
+	"crypto/rand"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,8 +135,13 @@ func splitEscapedColon(s string) []string {
 	return out
 }
 
-// WifiStatus collects live NetworkManager + rfkill state.
+// WifiStatus collects live NetworkManager + rfkill state (cached scan).
 func WifiStatus(failoverOn bool, demo bool) WifiOverview {
+	return WifiStatusWithRescan(failoverOn, false, demo)
+}
+
+// WifiStatusWithRescan collects live NetworkManager + rfkill state, optionally forcing a fresh Wi-Fi scan.
+func WifiStatusWithRescan(failoverOn, rescan bool, demo bool) WifiOverview {
 	if demo {
 		return DemoWifiOverview(failoverOn)
 	}
@@ -154,6 +163,11 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 			}
 		}
 	}
+	if ov.Iface != "" && IsSafeIFace(ov.Iface) {
+		if drv, err := os.Readlink(filepath.Join("/sys/class/net", ov.Iface, "device/driver")); err == nil {
+			ov.Driver = filepath.Base(drv)
+		}
+	}
 	if out, err := exec.Command("nmcli", "-t", "-f", "NAME,TYPE,AUTOCONNECT,AUTOCONNECT-PRIORITY,ACTIVE", "connection", "show").Output(); err == nil {
 		ov.Saved = ParseNMCliSaved(string(out))
 		if ov.Saved == nil {
@@ -164,7 +178,11 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 	for _, s := range ov.Saved {
 		savedMap[s.SSID] = true
 	}
-	if out, err := exec.Command("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", "no").Output(); err == nil {
+	rescanMode := "no"
+	if rescan {
+		rescanMode = "yes"
+	}
+	if out, err := exec.Command("nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "device", "wifi", "list", "--rescan", rescanMode).Output(); err == nil {
 		ov.Nearby = ParseNMCliScan(string(out), savedMap)
 		if ov.Nearby == nil {
 			ov.Nearby = []WifiScanNet{}
@@ -186,63 +204,165 @@ func WifiStatus(failoverOn bool, demo bool) WifiOverview {
 	return ov
 }
 
-// WifiSaveAndConnect adds/updates a NetworkManager profile with priority & connects cleanly without erasing other profiles.
+func isWifiProfile(name string) bool {
+	out, err := exec.Command("nmcli", "-t", "-f", "NAME,TYPE", "connection", "show").Output()
+	if err != nil {
+		return false
+	}
+	for _, ln := range strings.Split(string(out), "\n") {
+		p := splitEscapedColon(strings.TrimSpace(ln))
+		if len(p) >= 2 && p[0] == name && p[1] == "802-11-wireless" {
+			return true
+		}
+	}
+	return false
+}
+
+var nonSlugRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+func randomUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func findWifiProfileBySSID(ssid string) (uuid, name string) {
+	out, err := exec.Command("nmcli", "-t", "-f", "UUID,NAME,TYPE", "connection", "show").Output()
+	if err != nil {
+		return "", ""
+	}
+	for _, ln := range strings.Split(string(out), "\n") {
+		p := splitEscapedColon(strings.TrimSpace(ln))
+		if len(p) < 3 || p[2] != "802-11-wireless" {
+			continue
+		}
+		if p[1] == ssid {
+			return p[0], p[1]
+		}
+		if sOut, sErr := exec.Command("nmcli", "-g", "802-11-wireless.ssid", "connection", "show", "uuid", p[0]).Output(); sErr == nil {
+			if strings.TrimSpace(string(sOut)) == ssid {
+				return p[0], p[1]
+			}
+		}
+	}
+	return "", ""
+}
+
+func renderNMKeyfile(id, uuid, ssid, psk string, priority int, hidden, autoConnect bool) string {
+	ac := "true"
+	if !autoConnect {
+		ac = "false"
+	}
+	hid := "false"
+	if hidden {
+		hid = "true"
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "[connection]\nid=%s\nuuid=%s\ntype=wifi\nautoconnect=%s\nautoconnect-priority=%d\n\n", id, uuid, ac, priority)
+	fmt.Fprintf(&sb, "[wifi]\nmode=infrastructure\nssid=%s\nhidden=%s\n\n", ssid, hid)
+	if psk != "" {
+		fmt.Fprintf(&sb, "[wifi-security]\nkey-mgmt=wpa-psk\npsk=%s\n\n", psk)
+	}
+	sb.WriteString("[ipv4]\nmethod=auto\n\n[ipv6]\naddr-gen-mode=default\nmethod=auto\n")
+	return sb.String()
+}
+
+// WifiSaveAndConnect persists a NetworkManager 0600 keyfile (zero PSK in argv / /proc/*/cmdline!)
+// matching existing profiles by SSID, then reloads NM and activates the connection.
 func WifiSaveAndConnect(ssid, psk string, priority int, hidden, autoConnect bool, demo bool) error {
-	ssid = strings.TrimSpace(ssid)
+	ssid = SanitizeSSID(ssid)
 	if ssid == "" {
-		return fmt.Errorf("empty SSID")
+		return fmt.Errorf("empty or invalid SSID")
+	}
+	if strings.ContainsAny(psk, "\r\n") {
+		return fmt.Errorf("invalid Wi-Fi password")
 	}
 	if demo {
 		return nil
 	}
 	_ = exec.Command("rfkill", "unblock", "wifi").Run()
 	_ = exec.Command("nmcli", "radio", "wifi", "on").Run()
-	ac := "yes"
-	if !autoConnect {
-		ac = "no"
+
+	uuid, profName := findWifiProfileBySSID(ssid)
+	isNew := uuid == ""
+	if isNew {
+		uuid = randomUUIDv4()
+		profName = ssid
 	}
-	hid := "no"
-	if hidden {
-		hid = "yes"
-	}
-	// Try updating existing profile first so saved priority networks never duplicate
-	if err := exec.Command("nmcli", "connection", "show", ssid).Run(); err == nil {
-		args := []string{"connection", "modify", ssid, "connection.autoconnect", ac, "connection.autoconnect-priority", strconv.Itoa(priority), "802-11-wireless.hidden", hid}
-		if psk != "" {
-			args = append(args, "802-11-wireless-security.key-mgmt", "wpa-psk", "802-11-wireless-security.psk", psk)
+
+	// Preserve existing keyfile filename if updating an existing profile so NM never creates duplicates.
+	const nmDir = "/etc/NetworkManager/system-connections"
+	_ = os.MkdirAll(nmDir, 0755)
+	if !isNew && psk == "" {
+		// Updating priority/hidden/autoconnect without re-entering PSK: use nmcli modify (zero secret in argv!).
+		ac := "yes"
+		if !autoConnect {
+			ac = "no"
 		}
-		if out, merr := exec.Command("nmcli", args...).CombinedOutput(); merr != nil {
+		hid := "no"
+		if hidden {
+			hid = "yes"
+		}
+		if out, err := exec.Command("nmcli", "connection", "modify", "uuid", uuid,
+			"connection.autoconnect", ac,
+			"connection.autoconnect-priority", strconv.Itoa(priority),
+			"802-11-wireless.hidden", hid).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 		}
-		out, cerr := exec.Command("nmcli", "connection", "up", ssid).CombinedOutput()
-		if cerr != nil {
+		if out, err := exec.Command("nmcli", "connection", "up", "uuid", uuid).CombinedOutput(); err != nil {
 			return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 		}
 		return nil
 	}
-	args := []string{"device", "wifi", "connect", ssid}
-	if psk != "" {
-		args = append(args, "password", psk)
+
+	slug := strings.Trim(nonSlugRe.ReplaceAllString(profName, "-"), "-.")
+	if slug == "" {
+		slug = "portix-wifi"
 	}
-	if hidden {
-		args = append(args, "hidden", "yes")
+	kfPath := filepath.Join(nmDir, fmt.Sprintf("portix-%s-%s.nmconnection", slug, uuid[:8]))
+	if !isNew {
+		// Remove any prior matching file created by NM so uuid stays unique.
+		if fOut, fErr := exec.Command("nmcli", "-g", "connection.filename", "connection", "show", "uuid", uuid).Output(); fErr == nil {
+			if existing := strings.TrimSpace(string(fOut)); existing != "" && strings.HasPrefix(existing, nmDir) {
+				kfPath = existing
+			}
+		}
 	}
-	if out, err := exec.Command("nmcli", args...).CombinedOutput(); err != nil {
+	tmpPath := kfPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(renderNMKeyfile(profName, uuid, ssid, psk, priority, hidden, autoConnect)), 0600); err != nil {
+		return fmt.Errorf("write wifi keyfile: %w", err)
+	}
+	if err := os.Rename(tmpPath, kfPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("install wifi keyfile: %w", err)
+	}
+	if out, err := exec.Command("nmcli", "connection", "reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("nmcli reload: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command("nmcli", "connection", "up", "uuid", uuid).CombinedOutput(); err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command("nmcli", "connection", "modify", ssid, "connection.autoconnect", ac, "connection.autoconnect-priority", strconv.Itoa(priority)).Run()
 	return nil
 }
 
 func WifiSetPriority(name string, prio int, autoConnect bool, demo bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("invalid profile name")
+	}
 	if demo {
 		return nil
+	}
+	if !isWifiProfile(name) {
+		return fmt.Errorf("profile %q is not a Wi-Fi connection", name)
 	}
 	ac := "yes"
 	if !autoConnect {
 		ac = "no"
 	}
-	out, err := exec.Command("nmcli", "connection", "modify", name, "connection.autoconnect-priority", strconv.Itoa(prio), "connection.autoconnect", ac).CombinedOutput()
+	out, err := exec.Command("nmcli", "connection", "modify", "--", name, "connection.autoconnect-priority", strconv.Itoa(prio), "connection.autoconnect", ac).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
@@ -250,10 +370,17 @@ func WifiSetPriority(name string, prio int, autoConnect bool, demo bool) error {
 }
 
 func WifiForget(name string, demo bool) error {
+	name = strings.TrimSpace(name)
+	if name == "" || strings.HasPrefix(name, "-") {
+		return fmt.Errorf("invalid profile name")
+	}
 	if demo {
 		return nil
 	}
-	out, err := exec.Command("nmcli", "connection", "delete", name).CombinedOutput()
+	if !isWifiProfile(name) {
+		return fmt.Errorf("refusing to delete non-Wi-Fi profile %q", name)
+	}
+	out, err := exec.Command("nmcli", "connection", "delete", "--", name).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}

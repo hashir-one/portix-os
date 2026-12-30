@@ -1,29 +1,35 @@
 import { useCallback, useEffect, useState } from 'react';
 import { Check, Radio, RefreshCw, Shield, X } from 'lucide-react';
 import { api } from '../api';
-import type { APCapability, GuestConfig, GuestSession } from '../types';
+import type { APCapability, GuestConfig, GuestSession, NICCandidate } from '../types';
 
 export function GuestAPView() {
   const [cfg, setCfg] = useState<GuestConfig | null>(null);
   const [cap, setCap] = useState<APCapability | null>(null);
+  const [nics, setNics] = useState<NICCandidate[]>([]);
   const [sessions, setSessions] = useState<GuestSession[]>([]);
   const [msg, setMsg] = useState('');
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (syncConfig = true) => {
     try {
       const r = await api.get<{ config: GuestConfig; capability: APCapability; sessions: GuestSession[] }>('/api/guest');
-      setCfg(r.config);
+      if (syncConfig) setCfg(r.config);
       setCap(r.capability);
       setSessions(r.sessions || []);
+      if (syncConfig) {
+        api.get<NICCandidate[]>('/api/netctl/nics').then((n) => setNics(n || [])).catch(() => {});
+      }
     } catch (e) {
       setErr(String(e));
     }
   }, []);
 
   useEffect(() => {
-    void load();
+    void load(true);
+    const id = setInterval(() => void load(false), 5000);
+    return () => clearInterval(id);
   }, [load]);
 
   const save = async () => {
@@ -43,8 +49,16 @@ export function GuestAPView() {
   };
 
   const act = async (id: number, action: 'approve' | 'deny' | 'kick') => {
-    await api.post(`/api/guest/${id}/${action}`);
-    await load();
+    setBusy(true);
+    setErr('');
+    try {
+      await api.post(`/api/guest/${id}/${action}`);
+      await load(false);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   if (!cfg) return <div className="py-6 font-mono text-xs text-muted">Loading Guest AP settings...</div>;
@@ -66,7 +80,7 @@ export function GuestAPView() {
             </div>
             <div className="mt-0.5 text-muted">{cap.message}</div>
           </div>
-          <button type="button" onClick={load} className="btn-ghost flex h-7 items-center gap-1 px-2 text-[11px]">
+          <button type="button" onClick={() => void load(true)} className="btn-ghost flex h-7 items-center gap-1 px-2 text-[11px]">
             <RefreshCw className="size-3" /> Refresh
           </button>
         </div>
@@ -117,7 +131,16 @@ export function GuestAPView() {
           </label>
           <label className="space-y-1 text-xs">
             <span className="text-muted">Wi-Fi Interface</span>
-            <input value={cfg.iface} onChange={(e) => setCfg({ ...cfg, iface: e.target.value })} className="field-input h-8 w-full px-2 font-mono text-xs" />
+            {nics.some((n) => n.wireless) ? (
+              <select value={cfg.iface} onChange={(e) => setCfg({ ...cfg, iface: e.target.value })} className="field-input h-8 w-full px-2 font-mono text-xs">
+                {!nics.some((n) => n.name === cfg.iface) && cfg.iface && <option value={cfg.iface}>{cfg.iface}</option>}
+                {nics.filter((n) => n.wireless).map((n) => (
+                  <option key={n.name} value={n.name}>{n.name}{n.driver ? ` (${n.driver})` : ''}</option>
+                ))}
+              </select>
+            ) : (
+              <input value={cfg.iface} onChange={(e) => setCfg({ ...cfg, iface: e.target.value })} className="field-input h-8 w-full px-2 font-mono text-xs" />
+            )}
           </label>
           <label className="space-y-1 text-xs">
             <span className="text-muted">Approval Mode</span>
@@ -152,7 +175,7 @@ export function GuestAPView() {
         {msg && <div className="rounded border border-ok/40 bg-ok/10 px-3 py-2 text-xs text-ok">{msg}</div>}
 
         <div className="flex items-center justify-between border-t border-linesub pt-3">
-          <span className="font-mono text-[10px] text-dim">Portal preview (local): http://127.0.0.1:8088</span>
+          <span className="font-mono text-[10px] text-dim">Portal address: http://{cfg.gateway_ip || '192.168.77.1'}:8088</span>
           <button type="button" disabled={busy} onClick={save} className="btn-cobalt h-8 px-4 text-xs">
             {busy ? 'Applying...' : 'Save Guest AP Policy'}
           </button>

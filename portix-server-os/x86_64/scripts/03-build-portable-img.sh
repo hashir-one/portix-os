@@ -6,7 +6,7 @@
 #   P2: PORTIX_DATA (ext4, ~4.8 GiB initial)      -> Complete Debian 12 rootfs + .needs-resize (auto-expands!)
 set -euo pipefail
 
-VERSION="${VERSION:-1.0.0-alpha.1}"
+VERSION="${VERSION:-2.0.0}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT="$SRV_ROOT/out"
@@ -87,7 +87,7 @@ echo "[4/5] Installing dual GRUB2 (Legacy BIOS i386-pc MBR + UEFI BOOTX64.EFI)..
 mkdir -p "$MNT/boot/grub" "$MNT/boot/EFI/BOOT"
 grub-install --target=i386-pc --boot-directory="$MNT/boot" --force --no-floppy "$LOOP" 2>&1 | tail -n 5
 if [ -d /usr/lib/grub/x86_64-efi ]; then
-    grub-install --target=x86_64-efi --efi-directory="$MNT/boot" --boot-directory="$MNT/boot" --removable --no-nvram --force 2>&1 | tail -n 5 || true
+    grub-install --target=x86_64-efi --efi-directory="$MNT/boot" --boot-directory="$MNT/boot" --removable --no-nvram --force 2>&1 | tail -n 5
 fi
 
 cat > "$MNT/boot/grub/grub.cfg" <<EOF

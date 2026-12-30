@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT="$SRV_ROOT/out"
-VERSION="${VERSION:-1.0.0-alpha.1}"
+VERSION="${VERSION:-2.0.0}"
 WORK="/tmp/portix-server-build"
 RF="$WORK/rootfs"
 CLOUDFLARED_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
@@ -138,6 +138,7 @@ install -m 0755 "$SCRIPT_DIR/portix-kiosk.sh" "$RF/usr/local/bin/portix-kiosk"
 install -m 0755 "$SCRIPT_DIR/portix-lid.sh" "$RF/usr/local/bin/portix-lid"
 install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-install"
 install -m 0755 "$SCRIPT_DIR/portix-boot-step.sh" "$RF/usr/local/bin/portix-boot-step"
+install -m 0755 "$SCRIPT_DIR/portix-tunnel-run.sh" "$RF/usr/local/bin/portix-tunnel-run"
 
 mkdir -p "$RF/etc/acpi/events" "$RF/etc/modprobe.d" "$RF/etc/portix" "$RF/var/lib/portix-server" \
          "$RF/var/log/portix" "$RF/var/www" "$RF/etc/nginx/sites-enabled" "$RF/etc/docker" \
@@ -344,7 +345,7 @@ EOF
 
 # Seed starter offline DNS adblock hosts file (one-click update in UI pulls full StevenBlack list)
 cat > "$RF/etc/portix/dns-blocklist.hosts" <<'EOF'
-# PortixOS Server 1.0 "Kestrel" starter ad/tracker blocklist
+# PortixOS Server 2.0 "Harrier" starter ad/tracker blocklist
 0.0.0.0 doubleclick.net
 0.0.0.0 pagead2.googlesyndication.com
 0.0.0.0 adservice.google.com
@@ -365,8 +366,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=-/usr/local/bin/portix-boot-step firewall
 ExecStart=/usr/local/bin/portixosd --listen :8443 --guest-listen :8088 --db /var/lib/portix-server/portix.db --kiosk-token-file /run/portixos-kiosk.token
+ExecStartPost=-/usr/local/bin/portix-boot-step firewall
 ExecStop=-/usr/local/bin/portix-boot-step --shutdown Stopping firewall, tunnels and portal...
 Restart=always
 RestartSec=2
@@ -378,16 +379,34 @@ Environment=PORTIX_VERSION=${VERSION}
 WantedBy=multi-user.target
 EOF
 
-# Real systemd milestone drop-ins for Concept G boot progress (zero fake timer!)
-for u_pair in "NetworkManager.service:network" "nginx.service:stack" "docker.service:stack" "mariadb.service:stack"; do
-    unit="${u_pair%%:*}"
-    step="${u_pair##*:}"
-    mkdir -p "$RF/etc/systemd/system/${unit}.d"
-    cat > "$RF/etc/systemd/system/${unit}.d/99-portix-bootstep.conf" <<EOF
-[Service]
-ExecStartPost=-/usr/local/bin/portix-boot-step ${step}
+# tmpfiles.d rule guarantees /run/portix-boot-steps is writable by portix-ui for step 6 (console -> 100%)
+mkdir -p "$RF/usr/lib/tmpfiles.d"
+cat > "$RF/usr/lib/tmpfiles.d/portix-boot-steps.conf" <<'EOF'
+d /run/portix-boot-steps 0775 root portix-ui -
 EOF
-done
+
+# Keep FAT32 /boot/vmlinuz and /boot/initrd.img synced after apt kernel/initramfs upgrades!
+mkdir -p "$RF/etc/kernel/postinst.d" "$RF/etc/initramfs/post-update.d"
+cat > "$RF/etc/kernel/postinst.d/zz-portix-boot-sync" <<'EOF'
+#!/bin/sh
+ver="${1:-}"
+[ -n "$ver" ] && [ -f "/boot/vmlinuz-${ver}" ] && cp -f "/boot/vmlinuz-${ver}" /boot/vmlinuz 2>/dev/null || true
+[ -n "$ver" ] && [ -f "/boot/initrd.img-${ver}" ] && cp -f "/boot/initrd.img-${ver}" /boot/initrd.img 2>/dev/null || true
+exit 0
+EOF
+chmod 0755 "$RF/etc/kernel/postinst.d/zz-portix-boot-sync"
+cp -f "$RF/etc/kernel/postinst.d/zz-portix-boot-sync" "$RF/etc/initramfs/post-update.d/zz-portix-boot-sync"
+
+# Real systemd milestone drop-ins for Concept G boot progress (zero fake timer!)
+mkdir -p "$RF/etc/systemd/system/NetworkManager.service.d" "$RF/etc/systemd/system/nginx.service.d"
+cat > "$RF/etc/systemd/system/NetworkManager.service.d/99-portix-bootstep.conf" <<'EOF'
+[Service]
+ExecStartPost=-/usr/local/bin/portix-boot-step network
+EOF
+cat > "$RF/etc/systemd/system/nginx.service.d/99-portix-bootstep.conf" <<'EOF'
+[Service]
+ExecStartPost=-/usr/local/bin/portix-boot-step stack
+EOF
 
 chroot "$RF" systemctl enable \
     portix-early.service portixosd.service greetd.service \
@@ -424,11 +443,11 @@ cat > "$RF/etc/motd" <<'EOF'
 
 EOF
 cat > "$RF/etc/os-release" <<EOF
-PRETTY_NAME="PortixOS Server 1.0 (Kestrel)"
+PRETTY_NAME="PortixOS Server 2.0 (Harrier)"
 NAME="PortixOS Server"
-VERSION_ID="1.0"
-VERSION="1.0 (Kestrel)"
-VERSION_CODENAME=kestrel
+VERSION_ID="2.0"
+VERSION="2.0 (Harrier)"
+VERSION_CODENAME=harrier
 ID=portixos
 ID_LIKE=debian
 HOME_URL="https://hashir.one"
@@ -439,7 +458,7 @@ cat > "$RF/etc/portixos-release" <<EOF
 NAME="PortixOS Server"
 VARIANT="server-x86_64"
 BASE="Debian 12 (bookworm)"
-CODENAME="Kestrel"
+CODENAME="Harrier"
 VERSION="${VERSION}"
 AUTHOR="Muhammed Hashir M (Hashir)"
 WEBSITE="https://hashir.one"

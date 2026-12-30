@@ -6,12 +6,31 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
 )
 
+const serverDnsmasqPID = "/run/dnsmasq-portix-server.pid"
+
 var safeDomainRe = regexp.MustCompile(`^[a-z0-9.-]{1,128}$`)
+
+func killPIDFile(pidFile string) {
+	b, err := os.ReadFile(pidFile)
+	if err != nil {
+		return
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || pid <= 1 {
+		return
+	}
+	if p, err := os.FindProcess(pid); err == nil {
+		_ = p.Signal(syscall.SIGTERM)
+	}
+	_ = os.Remove(pidFile)
+}
 
 // RenderDnsmasqConfig creates a safe, interface-bound dnsmasq config for Single/Dual-NIC GW modes.
 func RenderDnsmasqConfig(b store.ConfigBundle) string {
@@ -21,7 +40,9 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 	sb.WriteString("no-resolv\n")
 	sb.WriteString("bind-dynamic\n")
 	sb.WriteString("except-interface=lo\n")
-	fmt.Fprintf(&sb, "interface=%s\n", cfg.LANIFace)
+	if IsSafeIFace(cfg.LANIFace) {
+		fmt.Fprintf(&sb, "interface=%s\n", cfg.LANIFace)
+	}
 	sb.WriteString("dhcp-authoritative\n")
 	sb.WriteString("domain=lan\n")
 	sb.WriteString("local=/lan/\n")
@@ -34,13 +55,20 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 	if len(cfg.DNSUpstream) == 0 {
 		sb.WriteString("server=1.1.1.1\nserver=8.8.8.8\n")
 	}
-	lease := cfg.DHCPLease
-	if lease == "" {
+	lease := strings.TrimSpace(cfg.DHCPLease)
+	if !IsSafeLease(lease) {
 		lease = "12h"
 	}
-	fmt.Fprintf(&sb, "dhcp-range=%s,%s,%s\n", cfg.DHCPStart, cfg.DHCPEnd, lease)
-	fmt.Fprintf(&sb, "dhcp-option=option:router,%s\n", cfg.LANIP)
-	fmt.Fprintf(&sb, "dhcp-option=option:dns-server,%s\n", cfg.LANIP)
+	dStart := net.ParseIP(strings.TrimSpace(cfg.DHCPStart)).To4()
+	dEnd := net.ParseIP(strings.TrimSpace(cfg.DHCPEnd)).To4()
+	lanIP := net.ParseIP(strings.TrimSpace(cfg.LANIP)).To4()
+	if dStart != nil && dEnd != nil {
+		fmt.Fprintf(&sb, "dhcp-range=%s,%s,%s\n", dStart.String(), dEnd.String(), lease)
+	}
+	if lanIP != nil {
+		fmt.Fprintf(&sb, "dhcp-option=option:router,%s\n", lanIP.String())
+		fmt.Fprintf(&sb, "dhcp-option=option:dns-server,%s\n", lanIP.String())
+	}
 
 	// Static DHCP reservations pin MAC -> IP so rules cannot be bypassed by lease rotation!
 	for _, d := range b.Devices {
@@ -60,12 +88,22 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 		}
 	}
 
-	// Enabled secondary VLAN DHCP pools
+	// Enabled secondary VLAN DHCP pools (validated + per-VLAN router & DNS!)
 	for _, v := range b.VLANs {
-		if v.Enabled && v.ID > 1 && v.DHCPStart != "" && v.DHCPEnd != "" {
-			vIf := fmt.Sprintf("%s.%d", v.Parent, v.ID)
-			fmt.Fprintf(&sb, "interface=%s\n", vIf)
-			fmt.Fprintf(&sb, "dhcp-range=interface:%s,%s,%s,12h\n", vIf, v.DHCPStart, v.DHCPEnd)
+		if !v.Enabled || v.ID <= 1 || v.ID > 4094 || !IsSafeIFace(v.Parent) {
+			continue
+		}
+		vs := net.ParseIP(strings.TrimSpace(v.DHCPStart)).To4()
+		ve := net.ParseIP(strings.TrimSpace(v.DHCPEnd)).To4()
+		if vs == nil || ve == nil {
+			continue
+		}
+		vIf := fmt.Sprintf("%s.%d", v.Parent, v.ID)
+		fmt.Fprintf(&sb, "interface=%s\n", vIf)
+		fmt.Fprintf(&sb, "dhcp-range=interface:%s,%s,%s,12h\n", vIf, vs.String(), ve.String())
+		if vGW := vlanGatewayIP(v.CIDR); vGW != "" {
+			fmt.Fprintf(&sb, "dhcp-option=interface:%s,option:router,%s\n", vIf, vGW)
+			fmt.Fprintf(&sb, "dhcp-option=interface:%s,option:dns-server,%s\n", vIf, vGW)
 		}
 	}
 
@@ -75,14 +113,16 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 			sb.WriteString("addn-hosts=/etc/portix/dns-blocklist.hosts\n")
 		}
 	}
-	// One-tap App / Category Blocking & SafeSearch
+	// One-tap App / Category Blocking & SafeSearch (direct ForceSafeSearch IPs require zero local cname targets!)
 	for _, dom := range ExpandAppBlockDomains(b.Config.AppBlocks) {
 		fmt.Fprintf(&sb, "address=/%s/0.0.0.0\n", dom)
 	}
 	if b.Config.SafeSearch {
-		sb.WriteString("cname=www.google.com,forcesafesearch.google.com\n")
-		sb.WriteString("cname=www.youtube.com,restrict.youtube.com\n")
-		sb.WriteString("cname=www.bing.com,strict.bing.com\n")
+		sb.WriteString("address=/www.google.com/216.239.38.120\n")
+		sb.WriteString("address=/google.com/216.239.38.120\n")
+		sb.WriteString("address=/www.youtube.com/216.239.38.120\n")
+		sb.WriteString("address=/m.youtube.com/216.239.38.120\n")
+		sb.WriteString("address=/www.bing.com/204.79.197.220\n")
 	}
 	for _, r := range b.DNSRules {
 		if !r.Enabled || !safeDomainRe.MatchString(strings.ToLower(r.Domain)) {
@@ -107,14 +147,14 @@ func sanitizeHost(s string) string {
 	return strings.Trim(out.String(), "-")
 }
 
-// ApplyDnsmasq validates, starts/reloads dnsmasq in gateway mode, or stops it cleanly in Host Only mode.
+// ApplyDnsmasq validates, starts/reloads ONLY portix-server dnsmasq (never kills Guest AP dnsmasq!).
 func ApplyDnsmasq(b store.ConfigBundle, demo bool) error {
 	if demo {
 		return nil
 	}
 	if b.Config.Mode == "host" {
 		_ = exec.Command("systemctl", "stop", "dnsmasq").Run()
-		_ = exec.Command("pkill", "-x", "dnsmasq").Run()
+		killPIDFile(serverDnsmasqPID)
 		return nil
 	}
 	_ = os.MkdirAll("/etc/dnsmasq.d", 0755)
@@ -132,12 +172,31 @@ func ApplyDnsmasq(b store.ConfigBundle, demo bool) error {
 		return err
 	}
 	_ = exec.Command("systemctl", "stop", "dnsmasq").Run()
-	_ = exec.Command("pkill", "-x", "dnsmasq").Run()
-	out, err := exec.Command("dnsmasq", "--conf-file="+confPath).CombinedOutput()
+	killPIDFile(serverDnsmasqPID)
+	out, err := exec.Command("dnsmasq", "--pid-file="+serverDnsmasqPID, "--conf-file="+confPath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("dnsmasq failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+func vlanGatewayIP(cidr string) string {
+	ip, ipn, err := net.ParseCIDR(strings.TrimSpace(cidr))
+	if err != nil || ip.To4() == nil {
+		return ""
+	}
+	ip4 := ip.To4()
+	netIP := ipn.IP.To4()
+	if ip4.Equal(netIP) {
+		gw := make(net.IP, 4)
+		copy(gw, netIP)
+		gw[3]++
+		if ipn.Contains(gw) {
+			return gw.String()
+		}
+		return ""
+	}
+	return ip4.String()
 }
 
 // ParseDnsmasqLeases reads active DHCP leases safely.
@@ -148,8 +207,12 @@ func ParseDnsmasqLeases(raw string) []store.Device {
 		if len(f) < 4 {
 			continue
 		}
-		mac := strings.ToLower(f[1])
-		ip := f[2]
+		hw, ok := isValidNonZeroMAC(f[1])
+		ip := net.ParseIP(f[2]).To4()
+		if !ok || ip == nil {
+			continue
+		}
+		mac := strings.ToLower(hw.String())
 		host := f[3]
 		if host == "*" {
 			host = ""
@@ -159,7 +222,7 @@ func ParseDnsmasqLeases(raw string) []store.Device {
 			Hostname: host,
 			Name:     host,
 			Vendor:   LookupVendor(mac),
-			IP:       ip,
+			IP:       ip.String(),
 			VLANID:   1,
 			Online:   true,
 		})

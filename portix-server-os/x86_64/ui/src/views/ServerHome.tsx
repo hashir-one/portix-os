@@ -3,6 +3,7 @@ import {
   Activity, ArrowDownUp, ArrowRight, BatteryCharging, Check, Cloud, Copy, Cpu, HardDrive,
   Keyboard, Lock, MemoryStick, Moon, QrCode, RefreshCw, ShieldCheck, Sun, Wand2, Wifi,
 } from 'lucide-react';
+import { copyText } from '../api';
 import { PortixLogo } from '../components/PortixLogo';
 import { Modal } from '../components/Modal';
 import { QRCode } from '../components/QRCode';
@@ -77,13 +78,15 @@ export function ServerHome({
   const tunnels = status?.tunnels || [];
   const connectedCount = tunnels.filter((t) => t.ready).length;
   const services = status?.services || [];
+  const validIP = status?.primary_ip && /^\d{1,3}(\.\d{1,3}){3}$/.test(status.primary_ip) ? status.primary_ip : '';
   const primaryURL =
     status?.access_urls?.find((u) => u.primary)?.url ||
-    (status?.primary_ip && status.primary_ip !== '—' ? `http://${status.primary_ip}:8443` : `http://${status?.hostname || 'portix-server'}.local:8443`);
-  const copyAccess = () => {
-    void navigator.clipboard?.writeText(primaryURL);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1600);
+    (validIP ? `http://${validIP}:8443` : `http://${status?.hostname || 'portix-server'}.local:8443`);
+  const copyAccess = async () => {
+    if (await copyText(primaryURL)) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    }
   };
 
   const body = (
@@ -98,7 +101,7 @@ export function ServerHome({
                 {status?.hostname || 'PortixOS Server'}
               </h1>
               <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[10px] text-dim">
-                v{status?.version || '1.0.0'} · {status?.codename || 'Kestrel'}
+                v{status?.version || '2.0.0'} · {status?.codename || 'Harrier'}
               </span>
               <span
                 className={`inline-flex items-center gap-1.5 rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
@@ -153,7 +156,7 @@ export function ServerHome({
               <QrCode className="size-3" /> QR
             </button>
             {onOpenWizard && (
-              <button type="button" onClick={onOpenWizard} className="flex h-6 items-center gap-1 rounded-[4px] border border-cobalt/40 bg-cobalt/10 px-2 text-[10px] text-cobalt hover:bg-cobalt/20">
+              <button type="button" onClick={onOpenWizard} className="flex h-7 items-center gap-1 rounded-[4px] border border-cobalt/40 bg-cobalt/10 px-2.5 text-[11px] text-cobalt hover:bg-cobalt/20">
                 <Wand2 className="size-3" /> Setup Wizard
               </button>
             )}
@@ -197,7 +200,7 @@ export function ServerHome({
               <BatteryCharging className="size-3" /> Power & Lid
             </div>
             <div className="mt-0.5 font-mono text-sm font-medium text-ink tabular-nums">
-              {status.ac_online ? 'AC' : 'BAT'} {status.battery_pct}% · <span className="uppercase text-muted">{status.lid_policy}</span>
+              {status.ac_online ? 'AC' : 'BAT'}{status.battery_pct >= 0 ? ` ${status.battery_pct}%` : ''} · <span className="uppercase text-muted">{status.lid_policy}</span>
             </div>
           </div>
           <div className="card-flat px-3.5 py-2.5">
@@ -278,8 +281,8 @@ export function ServerHome({
         <MetricBar
           icon={<HardDrive className="size-3.5 text-muted" />}
           label="Storage"
-          value={status && status.disk_total_gb > 0 ? `${(status.disk_total_gb - status.disk_used_gb).toFixed(1)}G` : '—'}
-          sub={status && status.disk_total_gb > 0 ? `free of ${status.disk_total_gb.toFixed(1)}G root` : '—'}
+          value={status && status.disk_total_gb > 0 ? `${status.disk_used_gb.toFixed(1)}G` : '—'}
+          sub={status && status.disk_total_gb > 0 ? `${(status.disk_total_gb - status.disk_used_gb).toFixed(1)}G free of ${status.disk_total_gb.toFixed(1)}G` : '—'}
           pct={diskPct}
           barColor={diskPct > 88 ? 'bg-bad' : 'bg-cobalt'}
         />

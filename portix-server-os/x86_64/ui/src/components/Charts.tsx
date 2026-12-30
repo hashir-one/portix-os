@@ -14,15 +14,23 @@ export function ThroughputChart({ points, dark }: { points: SeriesPoint[]; dark:
   const ih = h - padT - padB;
 
   const { maxY, ticks, dlPath, dlArea, ulPath, xTicks } = useMemo(() => {
-    const rawMax = points.reduce((m, p) => Math.max(m, p.down_mbps, p.up_mbps), 10);
-    const step = rawMax <= 20 ? 5 : rawMax <= 60 ? 20 : 25;
-    const cap = Math.max(step * 3, Math.ceil((rawMax * 1.15) / step) * step);
+    const rawMax = points.reduce((m, p) => {
+      const dl = Number.isFinite(p.down_mbps) ? Math.max(0, p.down_mbps) : 0;
+      const ul = Number.isFinite(p.up_mbps) ? Math.max(0, p.up_mbps) : 0;
+      return Math.max(m, dl, ul);
+    }, 10);
+    const target = rawMax * 1.15;
+    const rawStep = target / 4;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(1, rawStep))));
+    const norm = rawStep / mag;
+    const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10) * mag;
+    const cap = Math.max(step * 4, Math.ceil(target / step) * step);
     const yTicks: number[] = [];
-    for (let v = 0; v <= cap; v += step) yTicks.push(v);
+    for (let v = 0; v <= cap + 1e-6; v += step) yTicks.push(Math.round(v));
 
     const n = Math.max(1, points.length - 1);
-    const px = (i: number) => padL + (i / n) * iw;
-    const py = (v: number) => padT + ih - Math.max(0, Math.min(1, v / cap)) * ih;
+    const px = (i: number) => (points.length === 1 ? padL + iw / 2 : padL + (i / n) * iw);
+    const py = (v: number) => padT + ih - Math.max(0, Math.min(1, (Number.isFinite(v) ? v : 0) / cap)) * ih;
 
     let dPath = '';
     let uPath = '';
@@ -38,8 +46,8 @@ export function ThroughputChart({ points, dark }: { points: SeriesPoint[]; dark:
 
     const xt: { i: number; label: string }[] = [];
     if (points.length > 1) {
-      const idxs = [0, Math.floor(n * 0.25), Math.floor(n * 0.5), Math.floor(n * 0.75), n];
-      idxs.forEach((i) => {
+      const uniq = Array.from(new Set([0, Math.floor(n * 0.25), Math.floor(n * 0.5), Math.floor(n * 0.75), n]));
+      uniq.forEach((i) => {
         const label = new Date(points[i].ts * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
         xt.push({ i, label });
       });
@@ -100,8 +108,8 @@ export function ThroughputChart({ points, dark }: { points: SeriesPoint[]; dark:
         {hp && (
           <g>
             <line x1={hx} y1={padT} x2={hx} y2={padT + ih} stroke="#3B82F6" strokeWidth="1" strokeDasharray="3 3" opacity="0.6" />
-            <circle cx={hx} cy={padT + ih - (hp.down_mbps / maxY) * ih} r="3.5" fill="#3B82F6" />
-            <circle cx={hx} cy={padT + ih - (hp.up_mbps / maxY) * ih} r="3" fill={upCol} />
+            <circle cx={hx} cy={padT + ih - Math.max(0, Math.min(1, hp.down_mbps / maxY)) * ih} r="3.5" fill="#3B82F6" />
+            <circle cx={hx} cy={padT + ih - Math.max(0, Math.min(1, hp.up_mbps / maxY)) * ih} r="3" fill={upCol} />
           </g>
         )}
       </svg>

@@ -1,13 +1,16 @@
 package netos
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 var (
@@ -142,7 +145,7 @@ func ListContainers(demo bool) []ContainerItem {
 }
 
 func DockerAction(id, action string, demo bool) error {
-	if !safeNameRe.MatchString(id) {
+	if !safeNameRe.MatchString(id) || strings.HasPrefix(id, "-") {
 		return fmt.Errorf("invalid container id")
 	}
 	switch action {
@@ -153,11 +156,32 @@ func DockerAction(id, action string, demo bool) error {
 	if demo {
 		return nil
 	}
-	out, err := exec.Command("docker", action, id).CombinedOutput()
+	out, err := exec.Command("docker", action, "--", id).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+var (
+	nginxRootRe = regexp.MustCompile(`(?m)^\s*root\s+([^;\s]+)\s*;`)
+	nginxPHPRe  = regexp.MustCompile(`php([0-9]+\.[0-9]+)-fpm\.sock`)
+)
+
+func parseNginxSite(path, fallbackDomain string) SiteItem {
+	item := SiteItem{Domain: fallbackDomain, Root: "/var/www/" + fallbackDomain, PHPVersion: "Static", Enabled: true}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return item
+	}
+	s := string(raw)
+	if m := nginxRootRe.FindStringSubmatch(s); len(m) == 2 {
+		item.Root = m[1]
+	}
+	if m := nginxPHPRe.FindStringSubmatch(s); len(m) == 2 {
+		item.PHPVersion = m[1]
+	}
+	return item
 }
 
 func ListSites(demo bool) []SiteItem {
@@ -167,7 +191,8 @@ func ListSites(demo bool) []SiteItem {
 			{Domain: "docs.hashir.one", Root: "/var/www/docs.hashir.one", PHPVersion: "Static", Enabled: true},
 		}
 	}
-	ents, err := os.ReadDir("/etc/nginx/sites-enabled")
+	const dir = "/etc/nginx/sites-enabled"
+	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
@@ -177,7 +202,8 @@ func ListSites(demo bool) []SiteItem {
 		if name == "default" {
 			continue
 		}
-		out = append(out, SiteItem{Domain: strings.TrimSuffix(name, ".conf"), Root: "/var/www/" + strings.TrimSuffix(name, ".conf"), PHPVersion: "8.2", Enabled: true})
+		dom := strings.TrimSuffix(name, ".conf")
+		out = append(out, parseNginxSite(filepath.Join(dir, name), dom))
 	}
 	return out
 }
@@ -191,7 +217,9 @@ func ListDatabases(demo bool) []DBItem {
 		}
 	}
 	out := []DBItem{{Name: "portix.db", Engine: "SQLite WAL"}}
-	b, err := exec.Command("mysql", "-N", "-e", "SHOW DATABASES;").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	b, err := exec.CommandContext(ctx, "mysql", "--batch", "--skip-column-names", "-e", "SHOW DATABASES;").Output()
 	if err == nil {
 		for _, ln := range strings.Split(string(b), "\n") {
 			db := strings.TrimSpace(ln)
@@ -241,7 +269,16 @@ func ListDisks(demo bool) []DiskInfo {
 		if p == "" {
 			p = "/dev/" + d.Name
 		}
-		isBoot := bs != "" && strings.HasPrefix(bs, p)
+		isBoot := false
+		if bs != "" && bs == p {
+			isBoot = true
+		} else if bs != "" && strings.HasPrefix(bs, p) {
+			rest := strings.TrimPrefix(bs, p)
+			// Only match real partition suffix (/dev/sda1, /dev/nvme0n1p2), NOT /dev/sdaa!
+			if len(rest) > 0 && ((rest[0] >= '0' && rest[0] <= '9') || (rest[0] == 'p' && len(rest) > 1 && rest[1] >= '0' && rest[1] <= '9')) {
+				isBoot = true
+			}
+		}
 		sm := "N/A"
 		if isBoot {
 			sm = "BOOT"
@@ -267,6 +304,60 @@ func ListDisks(demo bool) []DiskInfo {
 	return res
 }
 
+func applyCPUGovernor(mode string) {
+	want := []string{"schedutil", "ondemand", "powersave"}
+	switch mode {
+	case "eco":
+		want = []string{"powersave", "conservative", "ondemand"}
+	case "turbo":
+		want = []string{"performance", "schedutil"}
+	}
+	govDirs, _ := filepath.Glob("/sys/devices/system/cpu/cpu*/cpufreq")
+	for _, d := range govDirs {
+		availRaw, err := os.ReadFile(filepath.Join(d, "scaling_available_governors"))
+		if err != nil {
+			continue
+		}
+		avail := strings.Fields(string(availRaw))
+		for _, g := range want {
+			found := false
+			for _, a := range avail {
+				if a == g {
+					found = true
+					break
+				}
+			}
+			if found {
+				_ = os.WriteFile(filepath.Join(d, "scaling_governor"), []byte(g), 0644)
+				break
+			}
+		}
+	}
+}
+
+func updateEtcHosts(newHost string) {
+	raw, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return
+	}
+	lines := strings.Split(string(raw), "\n")
+	updatedV4, updatedV6 := false, false
+	for i, ln := range lines {
+		trim := strings.TrimSpace(ln)
+		if strings.HasPrefix(trim, "127.0.0.1") && !updatedV4 {
+			lines[i] = fmt.Sprintf("127.0.0.1   localhost %s portix.local", newHost)
+			updatedV4 = true
+		} else if strings.HasPrefix(trim, "::1") && !updatedV6 {
+			lines[i] = fmt.Sprintf("::1         localhost %s", newHost)
+			updatedV6 = true
+		}
+	}
+	if !updatedV4 {
+		lines = append(lines, fmt.Sprintf("127.0.0.1   localhost %s portix.local", newHost))
+	}
+	_ = os.WriteFile("/etc/hosts", []byte(strings.Join(lines, "\n")), 0644)
+}
+
 func ApplyPowerSetting(key, val string, demo bool) error {
 	if demo {
 		return nil
@@ -277,32 +368,46 @@ func ApplyPowerSetting(key, val string, demo bool) error {
 		if val != "server" && val != "ignore" && val != "suspend" {
 			return fmt.Errorf("invalid lid policy")
 		}
-		_ = os.WriteFile("/etc/portix/lid-policy", []byte(val+"\n"), 0644)
-		_ = exec.Command("/usr/local/bin/portix-lid").Run()
+		if err := os.WriteFile("/etc/portix/lid-policy", []byte(val+"\n"), 0644); err != nil {
+			return err
+		}
+		if err := exec.Command("/usr/local/bin/portix-lid").Run(); err != nil {
+			return fmt.Errorf("apply lid policy: %w", err)
+		}
 	case "power":
 		if val != "eco" && val != "balanced" && val != "turbo" {
 			return fmt.Errorf("invalid power mode")
 		}
-		_ = os.WriteFile("/etc/portix/power-mode", []byte(val+"\n"), 0644)
+		if err := os.WriteFile("/etc/portix/power-mode", []byte(val+"\n"), 0644); err != nil {
+			return err
+		}
+		applyCPUGovernor(val)
 	case "brightness":
 		n, err := strconv.Atoi(val)
 		if err != nil {
 			return fmt.Errorf("invalid brightness")
 		}
 		n = max(10, min(100, n))
-		_ = os.WriteFile("/etc/portix/screen-brightness", []byte(fmt.Sprintf("%d\n", n)), 0644)
+		if err := os.WriteFile("/etc/portix/screen-brightness", []byte(fmt.Sprintf("%d\n", n)), 0644); err != nil {
+			return err
+		}
 		_ = exec.Command("/usr/local/bin/portix-lid").Run()
 	case "hostname":
 		clean := regexp.MustCompile(`[^A-Za-z0-9-]`).ReplaceAllString(val, "")
 		if len(clean) == 0 || len(clean) > 32 {
 			return fmt.Errorf("invalid hostname")
 		}
-		_ = os.WriteFile("/etc/hostname", []byte(clean+"\n"), 0644)
-		_ = exec.Command("hostnamectl", "set-hostname", clean).Run()
+		if err := os.WriteFile("/etc/hostname", []byte(clean+"\n"), 0644); err != nil {
+			return err
+		}
+		updateEtcHosts(clean)
+		if out, err := exec.Command("hostnamectl", "set-hostname", clean).CombinedOutput(); err != nil {
+			return fmt.Errorf("%s", strings.TrimSpace(string(out)))
+		}
 	case "reboot":
-		_ = exec.Command("systemctl", "reboot").Start()
+		return exec.Command("systemctl", "reboot").Start()
 	case "poweroff":
-		_ = exec.Command("systemctl", "poweroff").Start()
+		return exec.Command("systemctl", "poweroff").Start()
 	default:
 		return fmt.Errorf("unknown setting")
 	}
