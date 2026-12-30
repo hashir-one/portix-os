@@ -543,17 +543,23 @@ def run_gui(args: argparse.Namespace) -> int:
     import math
     import gi
 
+    os.environ.setdefault("NO_AT_BRIDGE", "1")
     gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("Pango", "1.0")
     from gi.repository import Gdk, GLib, Gtk, Pango
     import cairo
 
     provider = Gtk.CssProvider()
-    provider.load_from_data(SWISS_CSS)
-    screen = Gdk.Screen.get_default()
-    if screen is not None:
-        Gtk.StyleContext.add_provider_for_screen(
-            screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+    try:
+        provider.load_from_data(SWISS_CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+    except Exception as exc:
+        print(f"portix-console: warning: CSS theme load failed ({exc})", file=sys.stderr, flush=True)
 
     def add_cls(widget: Gtk.Widget, *names: str) -> Gtk.Widget:
         ctx = widget.get_style_context()
@@ -838,6 +844,55 @@ def run_gui(args: argparse.Namespace) -> int:
                 GLib.timeout_add(3000, self._tick_status)
 
             self.show_all()
+            self.present()
+
+        def run_selftest(self) -> bool:
+            """Exercise every installer step, OSK layout, status view, and admin tab."""
+            # Walk all installer steps + synthetic progress/error/done states
+            for st_idx in (0, 1, 2, 3, 4, 5):
+                self.inst_step = st_idx
+                if st_idx == 4:
+                    self.inst_selected_disk = "/dev/sda"
+                    self._inst_populate_review()
+                if st_idx == 5:
+                    self.inst_start_ts = time.monotonic() - 12.0
+                    self._inst_apply_status({
+                        "running": True, "done": False, "pct": 42,
+                        "stage": "Extracting Debian 12 rootfs...", "logs": ["[ 42%] Extracting..."],
+                    })
+                    self._inst_apply_status({
+                        "running": False, "done": True, "pct": 42, "error": "simulated test error",
+                        "stage": "Failed", "logs": ["[ERR] simulated test error"],
+                    })
+                    self._inst_apply_status({
+                        "running": False, "done": True, "pct": 100, "error": "",
+                        "stage": "Installation complete!", "logs": ["[100%] Done!"],
+                    })
+                self._inst_update_nav()
+                while Gtk.events_pending():
+                    Gtk.main_iteration()
+            # Exercise NativeOSK across all layouts & Shift/CAPS
+            self.osk.show()
+            self.active_entry = self.in_host
+            for m in ("qwerty", "sym", "num", "qwerty"):
+                self.osk.set_layout(m)
+            self.osk._toggle_shift(Gtk.Button())
+            self.osk._tap("a")
+            self.osk._toggle_shift(Gtk.Button())
+            self.osk._toggle_shift(Gtk.Button())
+            self.osk._tap("Backspace")
+            self.osk.hide()
+            # Exercise Status Home + Quick Admin tabs
+            self.stack.set_visible_child_name("status")
+            self._apply_status(self.client.get("/api/status/public"))
+            self.stack.set_visible_child_name("admin")
+            self._admin_refresh_all()
+            while Gtk.events_pending():
+                Gtk.main_iteration()
+            print("SELFTEST_OK", flush=True)
+            self.closing = True
+            Gtk.main_quit()
+            return False
 
         def _on_destroy(self, *_a: Any) -> None:
             self.closing = True
@@ -1056,7 +1111,6 @@ def run_gui(args: argparse.Namespace) -> int:
                 self.lid_btns[ld] = b
                 hb_ld.pack_start(b, True, True, 0)
             s2.pack_start(hb_ld, False, False, 0)
-            self._inst_sync_mode_btns()
             self.inst_stack.add_named(s2, "2")
 
             # Step 3: Target Disk
@@ -2063,6 +2117,9 @@ def run_gui(args: argparse.Namespace) -> int:
 
     app = PortixConsoleApp()
 
+    if args.selftest:
+        GLib.timeout_add(400, app.run_selftest)
+
     def handle_term(*_a: Any) -> bool:
         app.closing = True
         Gtk.main_quit()
@@ -2076,15 +2133,49 @@ def run_gui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _show_fatal_fallback(tb: str) -> None:
+    crash_path = os.path.join(os.path.expanduser("~"), "portix-console.crash.log")
+    try:
+        with open(crash_path, "w", encoding="utf-8") as fh:
+            fh.write(tb)
+    except Exception:
+        pass
+    print(tb, file=sys.stderr, flush=True)
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk
+        dlg = Gtk.MessageDialog(
+            flags=0,
+            message_type=Gtk.MessageType.ERROR,
+            buttons=Gtk.ButtonsType.CLOSE,
+            text="PortixOS Console encountered an unexpected error",
+        )
+        dlg.format_secondary_text(
+            f"Details saved to {crash_path}.\nPress Ctrl+Alt+F2 for a recovery console.\n\n{tb[-600:]}"
+        )
+        dlg.run()
+        dlg.destroy()
+    except Exception:
+        pass
+
+
 def main() -> int:
+    import traceback
+
     parser = argparse.ArgumentParser(description="PortixOS Server Native GTK3 Console")
     parser.add_argument("--api-url", default=os.environ.get("PORTIX_API_URL", "http://127.0.0.1:8443"))
     parser.add_argument("--mode", choices=["auto", "installer", "console"], default="auto")
     parser.add_argument("--windowed", action="store_true", help="Run windowed instead of fullscreen (for testing)")
+    parser.add_argument("--selftest", action="store_true", help="Walk all UI views/layouts and exit cleanly")
     args = parser.parse_args()
     if args.mode == "auto":
         args.mode = ""
-    return run_gui(args)
+    try:
+        return run_gui(args)
+    except Exception:
+        _show_fatal_fallback(traceback.format_exc())
+        return 1
 
 
 if __name__ == "__main__":

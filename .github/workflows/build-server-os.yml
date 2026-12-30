@@ -83,45 +83,79 @@ jobs:
 
               run_mode() {
                 MODE="$1"
+                RES="$2"
+                TAG="${MODE}-${RES}"
                 DISPLAY=":99"
-                Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp >/out/xvfb-${MODE}.log 2>&1 &
+                Xvfb "$DISPLAY" -screen 0 "${RES}x24" -nolisten tcp >/out/xvfb-${TAG}.log 2>&1 &
                 XPID=$!
                 sleep 0.6
                 export DISPLAY
                 xsetroot -solid "#0c0d0f" -cursor_name left_ptr || true
-                openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-${MODE}.log 2>&1 &
+                openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-${TAG}.log 2>&1 &
                 OPID=$!
                 for i in $(seq 1 30); do
                   xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && break
                   sleep 0.1
                 done
-                G_MESSAGES_DEBUG=all python3 -u /tmp/console/portix_console.py --mode "$MODE" --api-url http://127.0.0.1:8443 >/out/console-${MODE}.log 2>&1 &
+                NO_AT_BRIDGE=1 python3 -u /tmp/console/portix_console.py --mode "$MODE" --api-url http://127.0.0.1:8443 >/out/console-${TAG}.log 2>&1 &
                 CPID=$!
-                sleep 3.5
-                echo "=== MODE=$MODE console alive? ==="
-                if kill -0 "$CPID" 2>/dev/null; then echo "ALIVE"; else echo "DEAD"; fi
-                import -window root "/out/${MODE}.png" || true
-                xwininfo -root -tree >/out/xwin-${MODE}.txt 2>&1 || true
+                sleep 3.0
+                if ! kill -0 "$CPID" 2>/dev/null; then
+                  echo "ERROR: portix-console ($TAG) died before screenshot!" >&2
+                  cat "/out/console-${TAG}.log" >&2 || true
+                  exit 1
+                fi
+                import -window root "/out/${TAG}.png"
+                xwininfo -root -tree >"/out/xwin-${TAG}.txt" 2>&1
+                grep -q "PortixOS Server Console" "/out/xwin-${TAG}.txt" || {
+                  echo "ERROR: PortixOS Server Console window missing in X11 tree ($TAG)" >&2
+                  cat "/out/xwin-${TAG}.txt" >&2
+                  exit 1
+                }
+                # Ensure screenshot is NOT a blank/single-color black screen
+                COLORS="$(identify -format "%k" "/out/${TAG}.png")"
+                echo "[OK] $TAG rendered with $COLORS distinct colors"
+                if [ "$COLORS" -lt 8 ]; then
+                  echo "ERROR: $TAG screenshot looks blank ($COLORS colors)!" >&2
+                  exit 1
+                fi
+                # Verify zero Python tracebacks, PyGIWarnings, or GTK critical/CSS errors
+                if grep -Eq "Traceback|AttributeError|Gtk-CRITICAL|GLib-GObject-CRITICAL|CSS theme load failed|PyGIWarning" "/out/console-${TAG}.log"; then
+                  echo "ERROR: runtime/GTK warning or crash detected in console-${TAG}.log:" >&2
+                  cat "/out/console-${TAG}.log" >&2
+                  exit 1
+                fi
                 kill -TERM "$CPID" 2>/dev/null || true
                 sleep 0.4
-                echo "=== MODE=$MODE console exit wait ==="
-                kill -0 "$CPID" 2>/dev/null && { echo "STILL RUNNING AFTER SIGTERM"; kill -KILL "$CPID" || true; } || echo "EXITED CLEANLY"
+                if kill -0 "$CPID" 2>/dev/null; then
+                  echo "ERROR: portix-console ($TAG) did not exit cleanly on SIGTERM!" >&2
+                  kill -KILL "$CPID" || true
+                  exit 1
+                fi
+                echo "[OK] $TAG exited cleanly on SIGTERM (<400ms)"
                 kill -TERM "$OPID" "$XPID" 2>/dev/null || true
                 sleep 0.3
               }
 
-              run_mode installer
-              run_mode console
-              kill -TERM "$DAEMON_PID" 2>/dev/null || true
+              run_mode installer 1024x768
+              run_mode console 1024x768
+              run_mode installer 640x480
 
-              echo "=== CONSOLE INSTALLER LOG ==="
-              cat /out/console-installer.log
-              echo "=== CONSOLE STATUS LOG ==="
-              cat /out/console-console.log
-              echo "=== OPENBOX INSTALLER LOG ==="
-              cat /out/openbox-installer.log
-              echo "=== XWIN INSTALLER TREE ==="
-              cat /out/xwin-installer.txt
+              # Walk EVERY installer step, OSK layout, Status Home, and Quick Admin tab via --selftest
+              Xvfb :98 -screen 0 1024x768x24 -nolisten tcp >/out/xvfb-selftest.log 2>&1 &
+              XPID=$!
+              sleep 0.5
+              DISPLAY=:98 openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-selftest.log 2>&1 &
+              OPID=$!
+              sleep 0.4
+              DISPLAY=:98 NO_AT_BRIDGE=1 python3 -u /tmp/console/portix_console.py --mode installer --selftest --api-url http://127.0.0.1:8443 >/out/console-selftest.log 2>&1
+              cat /out/console-selftest.log
+              grep -q "SELFTEST_OK" /out/console-selftest.log
+              if grep -Eq "Traceback|AttributeError|Gtk-CRITICAL|GLib-GObject-CRITICAL|CSS theme load failed|PyGIWarning" /out/console-selftest.log; then
+                echo "ERROR: warning/crash in --selftest!" >&2
+                exit 1
+              fi
+              kill -TERM "$OPID" "$XPID" "$DAEMON_PID" 2>/dev/null || true
             '
 
       - name: Upload GTK3 smoke screenshots & logs

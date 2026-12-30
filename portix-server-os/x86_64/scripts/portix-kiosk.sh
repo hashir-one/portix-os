@@ -1,7 +1,8 @@
 #!/bin/sh
 # PortixOS Server Xorg native GTK3 console launcher (greetd -> Xorg SWcursor -> openbox -> portix-console)
-# Zero Chromium/WebKit browser engine (~15-25 MB RAM); instant SIGTERM exit on reboot/poweroff.
-# Guaranteed visible mouse cursor + fullscreen across VMware (no 3D), VirtualBox, GMA 4500MHD & UEFI!
+# Zero Chromium/WebKit browser engine (~15-25 MB RAM).
+# Uses `exec startx` so Xorg keeps its vt1 controlling TTY (-keeptty);
+# greetd.service.d KillMode=control-group + TimeoutStopSec=5s stops Xorg/openbox/console cleanly on shutdown.
 set -eu
 
 # Only open Disk Installer in actual installer mode (never Try Live RAM mode!)
@@ -38,27 +39,12 @@ xset s noblank 2>/dev/null || true
 xsetroot -solid "#0c0d0f" -cursor_name left_ptr 2>/dev/null || true
 export XCURSOR_THEME=DMZ-White
 export XCURSOR_SIZE=24
+export NO_AT_BRIDGE=1
 export PORTIX_API_URL="http://127.0.0.1:8443"
 openbox --sm-disable &
+sleep 0.5
 exec /usr/local/bin/portix-console --mode "${CONSOLE_MODE}" --api-url "http://127.0.0.1:8443"
 EOF
 chmod 0700 "$XINIT_RC"
 
-X_PID=""
-cleanup() {
-    if [ -n "$X_PID" ] && kill -0 "$X_PID" 2>/dev/null; then
-        kill -TERM "$X_PID" 2>/dev/null || true
-        j=0
-        while kill -0 "$X_PID" 2>/dev/null && [ "$j" -lt 20 ]; do
-            sleep 0.1
-            j=$((j + 1))
-        done
-        kill -KILL "$X_PID" 2>/dev/null || true
-    fi
-    exit 0
-}
-trap cleanup TERM INT
-
-startx "$XINIT_RC" -- :0 vt1 -nolisten tcp -keeptty > "$LOG_FILE" 2>&1 &
-X_PID=$!
-wait "$X_PID" || true
+exec startx "$XINIT_RC" -- :0 vt1 -nolisten tcp -keeptty > "$LOG_FILE" 2>&1
