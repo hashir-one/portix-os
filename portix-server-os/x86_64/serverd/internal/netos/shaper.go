@@ -126,6 +126,9 @@ func ApplyTrafficShaping(cfg store.Config, devices []store.Device, demo bool) er
 		return nil
 	}
 	_ = exec.Command("modprobe", "ifb", "numifbs=1").Run()
+	if err := exec.Command("ip", "link", "show", "dev", "ifb0").Run(); err != nil {
+		_ = exec.Command("ip", "link", "add", "name", "ifb0", "type", "ifb").Run()
+	}
 	_ = exec.Command("ip", "link", "set", "dev", "ifb0", "up").Run()
 	cmds := PlanTrafficShaping(cfg, devices, time.Now())
 	var firstErr error

@@ -16,8 +16,8 @@ export function Modal({
 }) {
   if (!open) return null;
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label={title}>
-      <div className={`card-flat w-full ${width} shadow-xl`}>
+    <div className="anim-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/60 p-4" role="dialog" aria-modal="true" aria-label={title} onClick={onClose}>
+      <div className={`anim-modal card-flat w-full ${width} shadow-xl`} onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-line px-4 py-3">
           <h3 className="text-sm font-semibold text-ink">{title}</h3>
           <button type="button" onClick={onClose} className="rounded p-1 text-muted hover:bg-elevated hover:text-ink" aria-label="Close dialog">

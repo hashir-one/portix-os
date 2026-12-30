@@ -26,7 +26,7 @@ func main() {
 
 	ver := os.Getenv("PORTIX_VERSION")
 	if ver == "" {
-		ver = "1.0.0-alpha.5"
+		ver = "1.0.0-alpha.6"
 	}
 
 	st, err := store.Open(*dbPath)
@@ -38,6 +38,8 @@ func main() {
 	if *demo {
 		netos.SeedDemoStore(st)
 	} else {
+		// Auto-replace stale default "eth0" with real detected NIC (e.g. ens33 / enp3s0)
+		netos.AutoFixConfigNICs(st, false)
 		// Import pending seed Wi-Fi profiles written by portix-early.sh on first boot
 		importSeedWifi(st)
 		// Apply committed policy cleanly on boot

@@ -109,6 +109,9 @@ func ProbeDHCPConflict(iface string, demo bool) DHCPProbeResult {
 // ApplyFullBundle applies VLANs, sysctls, atomic nftables, tc/ifb shaping, and dnsmasq atomically.
 func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 	cfg := b.Config
+	if err := ValidateModeConfig(cfg, demo); err != nil {
+		return err
+	}
 	if err := ValidateAndApplyNft(RenderNftRuleset(b, time.Now()), demo); err != nil {
 		return err
 	}
@@ -123,11 +126,16 @@ func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 			}
 			applyVLANs(b.VLANs)
 			if cfg.Mode == "single-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				if _, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil {
+				if wantIP, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil && !ifaceHasIPv4(cfg.LANIFace, wantIP.String()) {
 					_ = exec.Command("ip", "addr", "replace", cfg.LANCIDR, "dev", cfg.LANIFace).Run()
 				}
 				if ip := net.ParseIP(cfg.UpstreamGW); ip != nil && safeIFaceRe.MatchString(cfg.WANIFace) {
 					_ = exec.Command("ip", "route", "replace", "default", "via", ip.String(), "dev", cfg.WANIFace).Run()
+				}
+			}
+			if cfg.Mode == "dual-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
+				if wantIP, _, err := net.ParseCIDR(cfg.LANCIDR); err == nil && !ifaceHasIPv4(cfg.LANIFace, wantIP.String()) {
+					_ = exec.Command("ip", "addr", "replace", cfg.LANCIDR, "dev", cfg.LANIFace).Run()
 				}
 			}
 		}
@@ -139,6 +147,23 @@ func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
 		return fmt.Errorf("dnsmasq: %w", err)
 	}
 	return nil
+}
+
+func ifaceHasIPv4(iface, targetIP string) bool {
+	ifc, err := net.InterfaceByName(iface)
+	if err != nil {
+		return false
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && ipn.IP.To4().String() == targetIP {
+			return true
+		}
+	}
+	return false
 }
 
 func applyVLANs(vlans []store.VLAN) {

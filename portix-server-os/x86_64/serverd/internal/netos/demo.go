@@ -29,7 +29,7 @@ func DemoHostMetrics(version string) HostMetrics {
 		LidPolicy:     "server",
 		PowerMode:     "balanced",
 		PrimaryIP:     "192.168.1.2",
-		PrimaryIFace:  "eth0",
+		PrimaryIFace:  "ens33",
 		DownMbps:      42.8,
 		UpMbps:        11.4,
 		LatencyMs:     14.2,

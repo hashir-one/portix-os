@@ -1,64 +1,76 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  LayoutDashboard, Users, Cable, GitFork, Shield, Gauge, Layers, ArrowRightLeft,
-  Globe, Server, AppWindow, Box, HardDrive, Wifi, History, Terminal, Settings,
-  Keyboard, Sun, Moon, RotateCcw, Cloud,
+  Activity, AlertTriangle, Cloud, Gauge, Keyboard, Lock, Moon, Network,
+  Settings, Shield, Sun, Users, Wifi,
 } from 'lucide-react';
 import { api } from './api';
 import { OSK } from './components/OSK';
 import { Modal } from './components/Modal';
 import { PortixLogo } from './components/PortixLogo';
-import { OverviewView } from './views/Overview';
+import { TabbedShell } from './components/TabbedShell';
+import { ServerHome } from './views/ServerHome';
+import { NetworkModeView } from './views/NetworkModeView';
 import { ClientsView } from './views/Clients';
 import { FirewallView } from './views/Firewall';
 import { DNSView, InterfacesView, QoSView, TopologyView } from './views/NetworkViews';
 import { DockerView, ServicesView, SitesDBView, StoragePowerView, TunnelsView } from './views/ServerViews';
 import { AuditBackupsView, DiagnosticsView, MultiWifiView, SettingsView } from './views/SystemViews';
 import { InstallerView } from './views/Installer';
-import type { Config, GatewayMode, OSKLayout, OverviewPayload } from './types';
+import type { Config, GatewayMode, NICCandidate, OSKLayout, OverviewPayload, PublicStatusPayload } from './types';
 
+// Simplified 8-item navigation split cleanly into SERVER (4) and NETWORK (4)
 const NAV = [
-  { group: 'MONITOR', items: [
-    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-    { id: 'clients', label: 'Clients & Quotas', icon: Users },
-    { id: 'interfaces', label: 'Interfaces', icon: Cable },
-    { id: 'topology', label: 'Topology', icon: GitFork },
-  ]},
-  { group: 'FIREWALL', items: [
-    { id: 'firewall', label: 'Firewall ACLs', icon: Shield },
-    { id: 'qos', label: 'QoS & Shaping', icon: Gauge },
-    { id: 'vlans', label: 'VLANs (802.1Q)', icon: Layers },
-    { id: 'nat', label: 'NAT & Ports', icon: ArrowRightLeft },
-    { id: 'dns', label: 'DNS Filtering', icon: Globe },
-  ]},
   { group: 'SERVER', items: [
-    { id: 'tunnels', label: 'Tunnels & Portix', icon: Cloud },
-    { id: 'services', label: 'Services & Stack', icon: Server },
-    { id: 'sites', label: 'Websites & DBs', icon: AppWindow },
-    { id: 'docker', label: 'Docker', icon: Box },
-    { id: 'storage', label: 'Storage & Power', icon: HardDrive },
+    { id: 'status', label: 'Status', icon: Activity },
+    { id: 'apps', label: 'Tunnels & Apps', icon: Cloud },
+    { id: 'wifi', label: 'Wi-Fi', icon: Wifi },
+    { id: 'system', label: 'System', icon: Settings },
   ]},
-  { group: 'SYSTEM', items: [
-    { id: 'wifi', label: 'Multi-Wi-Fi', icon: Wifi },
-    { id: 'audit', label: 'Audit & Backups', icon: History },
-    { id: 'diag', label: 'Diagnostics', icon: Terminal },
-    { id: 'settings', label: 'Settings', icon: Settings },
+  { group: 'NETWORK', items: [
+    { id: 'clients', label: 'Clients', icon: Users },
+    { id: 'mode', label: 'Network Mode', icon: Network },
+    { id: 'firewall', label: 'Firewall', icon: Shield },
+    { id: 'qos', label: 'Speed & QoS', icon: Gauge },
   ]},
 ];
+
+const AUTO_RELOCK_MS = 15 * 60 * 1000;
 
 export default function App() {
   const isInstallerRoute = window.location.pathname.startsWith('/installer');
   const [dark, setDark] = useState(() => localStorage.getItem('portix_theme') !== 'light');
-  const [tab, setTab] = useState('overview');
   const [showInstaller, setShowInstaller] = useState(isInstallerRoute);
-  const [data, setData] = useState<OverviewPayload | null>(null);
-  const [modeModal, setModeModal] = useState<GatewayMode | null>(null);
-  const [resetOpen, setResetOpen] = useState(false);
-  const [probeMsg, setProbeMsg] = useState('');
-  const [authState, setAuthState] = useState<{ checked: boolean; authed: boolean; needsSetup: boolean }>({ checked: false, authed: false, needsSetup: false });
+
+  // Tier 1 (public read-only Server Status)
+  const [pubStatus, setPubStatus] = useState<PublicStatusPayload | null>(null);
+  // Tier 2 (password-gated Network & Admin Console)
+  const [unlocked, setUnlocked] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [isDemo, setIsDemo] = useState(false);
+  const [unlockOpen, setUnlockOpen] = useState(false);
   const [loginUser, setLoginUser] = useState('admin');
   const [loginPass, setLoginPass] = useState('');
   const [loginErr, setLoginErr] = useState('');
+
+  const [tab, setTab] = useState('status');
+  const [appsSub, setAppsSub] = useState<'tunnels' | 'sites' | 'docker' | 'services'>('tunnels');
+  const [fwSub, setFwSub] = useState<'FWD' | 'NAT' | 'VLAN' | 'DNS' | 'IFACE' | 'TOPO'>('FWD');
+  const [sysSub, setSysSub] = useState<'storage' | 'diag' | 'audit' | 'settings'>('storage');
+  const [data, setData] = useState<OverviewPayload | null>(null);
+  const [modeRefreshKey, setModeRefreshKey] = useState(0);
+
+  // Quick Top-Bar Network Mode Switch Alert Modal
+  const [modeModal, setModeModal] = useState<GatewayMode | null>(null);
+  const [modalNICs, setModalNICs] = useState<NICCandidate[]>([]);
+  const [modalWAN, setModalWAN] = useState('');
+  const [modalLAN, setModalLAN] = useState('');
+  const [modalCIDR, setModalCIDR] = useState('');
+  const [modalGW, setModalGW] = useState('');
+  const [modalStart, setModalStart] = useState('');
+  const [modalEnd, setModalEnd] = useState('');
+  const [modalProbe, setModalProbe] = useState('');
+  const [modalErr, setModalErr] = useState('');
+  const [modalBusy, setModalBusy] = useState(false);
 
   // Global touchpad On-Screen Keyboard state
   const [oskOpen, setOskOpen] = useState(false);
@@ -67,13 +79,14 @@ export default function App() {
   const [oskPW, setOskPW] = useState(false);
   const [oskShowPW, setOskShowPW] = useState(false);
   const activeInputRef = useRef<HTMLInputElement | null>(null);
+  const idleTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', dark);
     localStorage.setItem('portix_theme', dark ? 'dark' : 'light');
   }, [dark]);
 
-  // Auto-bind OSK layout to whichever input the user taps with the A505 touchpad
+  // Auto-bind OSK layout to whichever input the user taps
   useEffect(() => {
     const onFocus = (e: FocusEvent) => {
       const t = e.target;
@@ -96,40 +109,23 @@ export default function App() {
     const el = activeInputRef.current;
     if (!el) return;
     el.focus();
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-    if (key === 'Enter') {
-      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-      return;
-    }
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
     const start = el.selectionStart ?? el.value.length;
     const end = el.selectionEnd ?? el.value.length;
-    if (key === 'ArrowLeft') {
-      const p = Math.max(0, start - 1);
-      el.setSelectionRange?.(p, p);
-      return;
-    }
-    if (key === 'ArrowRight') {
-      const p = Math.min(el.value.length, end + 1);
-      el.setSelectionRange?.(p, p);
-      return;
-    }
+    if (key === 'ArrowLeft') { el.setSelectionRange?.(Math.max(0, start - 1), Math.max(0, start - 1)); return; }
+    if (key === 'ArrowRight') { el.setSelectionRange?.(Math.min(el.value.length, end + 1), Math.min(el.value.length, end + 1)); return; }
     let next = el.value;
     let caret = start;
     if (key === 'Backspace') {
-      if (start !== end) {
-        next = el.value.slice(0, start) + el.value.slice(end);
-        caret = start;
-      } else if (start > 0) {
-        next = el.value.slice(0, start - 1) + el.value.slice(end);
-        caret = start - 1;
-      }
+      if (start !== end) { next = el.value.slice(0, start) + el.value.slice(end); caret = start; }
+      else if (start > 0) { next = el.value.slice(0, start - 1) + el.value.slice(end); caret = start - 1; }
     } else {
       next = el.value.slice(0, start) + key + el.value.slice(end);
       caret = start + key.length;
     }
     setter?.call(el, next);
     el.dispatchEvent(new Event('input', { bubbles: true }));
-    try { el.setSelectionRange(caret, caret); } catch { /* number inputs reject selectionRange */ }
+    try { el.setSelectionRange(caret, caret); } catch { /* ignore */ }
   };
 
   const togglePWVisibility = () => {
@@ -140,29 +136,75 @@ export default function App() {
     el.type = next ? 'text' : 'password';
   };
 
+  const fetchPublicStatus = useCallback(async () => {
+    try {
+      const s = await api.get<PublicStatusPayload>('/api/status/public');
+      setPubStatus(s);
+    } catch { /* ignore transient poll errors */ }
+  }, []);
+
   const refresh = useCallback(async () => {
+    await fetchPublicStatus();
+    if (!unlocked) return;
     try {
       const d = await api.get<OverviewPayload>('/api/overview');
       setData(d);
     } catch (e) {
       if (String(e).includes('authentication required') || String(e).includes('401')) {
-        setAuthState((prev) => ({ ...prev, checked: true, authed: false }));
+        setUnlocked(false);
+        setData(null);
       }
     }
-  }, []);
+  }, [fetchPublicStatus, unlocked]);
 
-  useEffect(() => {
-    void api.get<{ needs_setup: boolean; authenticated: boolean }>('/api/auth/status').then((s) => {
-      setAuthState({ checked: true, authed: s.authenticated, needsSetup: s.needs_setup });
-      if (s.authenticated) void refresh();
-    });
-  }, [refresh]);
+  const lockConsole = useCallback(async () => {
+    try { await api.post('/api/auth/logout'); } catch { /* ignore */ }
+    setUnlocked(false);
+    setData(null);
+    setTab('status');
+    setUnlockOpen(false);
+    setLoginPass('');
+    void fetchPublicStatus();
+  }, [fetchPublicStatus]);
 
+  // Initial load: ALWAYS land cleanly on Tier 1 Server Status (no password wall!)
   useEffect(() => {
-    if (!authState.authed || showInstaller) return;
-    const id = setInterval(() => void refresh(), 5000);
+    void fetchPublicStatus();
+    void api.get<{ needs_setup: boolean; authenticated: boolean; demo: boolean }>('/api/auth/status').then((s) => {
+      setNeedsSetup(s.needs_setup);
+      setIsDemo(s.demo);
+      // In demo mode, intentionally start locked on Tier 1 so users preview both flows!
+      if (!s.demo && s.authenticated) {
+        setUnlocked(true);
+      }
+    }).catch(() => {});
+  }, [fetchPublicStatus]);
+
+  // Poll Tier 1 every 5s (and Tier 2 overview when unlocked)
+  useEffect(() => {
+    if (showInstaller) return;
+    if (unlocked) void refresh();
+    const id = setInterval(() => {
+      void (unlocked ? refresh() : fetchPublicStatus());
+    }, 5000);
     return () => clearInterval(id);
-  }, [authState.authed, showInstaller, refresh]);
+  }, [unlocked, showInstaller, refresh, fetchPublicStatus]);
+
+  // 15-minute idle auto-relock timer while unlocked
+  useEffect(() => {
+    if (!unlocked) return;
+    const resetTimer = () => {
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+      idleTimerRef.current = window.setTimeout(() => void lockConsole(), AUTO_RELOCK_MS);
+    };
+    resetTimer();
+    const events = ['pointerdown', 'keydown', 'scroll'];
+    events.forEach((ev) => window.addEventListener(ev, resetTimer, { passive: true }));
+    return () => {
+      if (idleTimerRef.current) window.clearTimeout(idleTimerRef.current);
+      events.forEach((ev) => window.removeEventListener(ev, resetTimer));
+    };
+  }, [unlocked, lockConsole]);
 
   const updateConfig = async (patch: Partial<Config>) => {
     if (!data) return;
@@ -170,20 +212,78 @@ export default function App() {
     await refresh();
   };
 
-  const openModeModal = async (m: GatewayMode) => {
-    setModeModal(m);
-    setProbeMsg('');
-    if (m === 'single-nic-gw' && data) {
-      const p = await api.post<{ detail: string; conflict: boolean }>(`/api/netctl/probe-dhcp?iface=${encodeURIComponent(data.config.lan_iface)}`);
-      setProbeMsg(p.detail);
+  const openTopModeAlert = async (target: GatewayMode) => {
+    setModeModal(target);
+    setModalErr('');
+    setModalProbe('');
+    try {
+      const list = await api.get<NICCandidate[]>('/api/netctl/nics');
+      setModalNICs(list || []);
+      const curWan = list.find((n) => n.name === data?.config.wan_iface)?.name || list[0]?.name || data?.config.wan_iface || '';
+      let curLan = list.find((n) => n.name === data?.config.lan_iface)?.name || curWan;
+      if (target === 'dual-nic-gw' && curLan === curWan) {
+        curLan = list.find((n) => n.name !== curWan)?.name || curWan;
+      } else if (target === 'single-nic-gw') {
+        curLan = curWan;
+      }
+      setModalWAN(curWan);
+      setModalLAN(curLan);
+      const lanObj = list.find((n) => n.name === curLan);
+      setModalCIDR(lanObj?.suggested_lan_cidr || data?.config.lan_cidr || '192.168.1.2/24');
+      setModalGW(lanObj?.gateway || data?.config.upstream_gw || '192.168.1.1');
+      setModalStart(lanObj?.dhcp_start || data?.config.dhcp_start || '192.168.1.100');
+      setModalEnd(lanObj?.dhcp_end || data?.config.dhcp_end || '192.168.1.220');
+      if (target === 'single-nic-gw' && curLan) {
+        const p = await api.post<{ detail: string }>(`/api/netctl/probe-dhcp?iface=${encodeURIComponent(curLan)}`);
+        setModalProbe(p.detail);
+      }
+    } catch (e) {
+      setModalErr(String(e).replace(/^Error:\s*/i, ''));
     }
   };
 
-  const applyMode = async () => {
+  const confirmTopModeSwitch = async () => {
     if (!modeModal) return;
-    await api.post('/api/netctl/mode', { mode: modeModal, auto_revert: modeModal !== 'host' });
-    setModeModal(null);
-    await refresh();
+    setModalErr('');
+    if (modeModal === 'dual-nic-gw' && modalWAN === modalLAN) {
+      setModalErr(`Dual-NIC Router requires two different ports (both set to ${modalWAN}).`);
+      return;
+    }
+    setModalBusy(true);
+    try {
+      await api.post('/api/netctl/mode', {
+        mode: modeModal,
+        wan_iface: modalWAN,
+        lan_iface: modeModal === 'single-nic-gw' ? modalWAN : modalLAN,
+        lan_cidr: modalCIDR,
+        upstream_gw: modalGW,
+        dhcp_start: modalStart,
+        dhcp_end: modalEnd,
+        auto_revert: modeModal !== 'host',
+      });
+      setModeModal(null);
+      setModeRefreshKey((k) => k + 1);
+      await refresh();
+    } catch (e) {
+      setModalErr(String(e).replace(/^Error:\s*/i, ''));
+    } finally {
+      setModalBusy(false);
+    }
+  };
+
+  const submitUnlock = async () => {
+    setLoginErr('');
+    try {
+      await api.post(needsSetup ? '/api/auth/setup' : '/api/auth/login', { username: loginUser, password: loginPass });
+      setNeedsSetup(false);
+      setUnlocked(true);
+      setUnlockOpen(false);
+      setLoginPass('');
+      setTab('mode');
+      void refresh();
+    } catch (e) {
+      setLoginErr(String(e).replace(/^Error:\s*/i, ''));
+    }
   };
 
   const oskNode = (
@@ -203,65 +303,94 @@ export default function App() {
   if (showInstaller) {
     return (
       <div className={oskOpen ? 'pb-56' : ''}>
-        <InstallerView oskOpen={oskOpen} onOpenOSK={() => setOskOpen((v) => !v)} onDone={() => { setShowInstaller(false); void refresh(); }} />
+        <InstallerView oskOpen={oskOpen} onOpenOSK={() => setOskOpen((v) => !v)} onDone={() => { setShowInstaller(false); void fetchPublicStatus(); }} />
         {oskNode}
       </div>
     );
   }
 
-  if (authState.checked && !authState.authed) {
-    const submitAuth = async () => {
-      setLoginErr('');
-      try {
-        await api.post(authState.needsSetup ? '/api/auth/setup' : '/api/auth/login', { username: loginUser, password: loginPass });
-        setAuthState({ checked: true, authed: true, needsSetup: false });
-        void refresh();
-      } catch (e) {
-        setLoginErr(String(e));
-      }
-    };
+  // Tier 1: Clean, password-free Server Status screen
+  if (!unlocked) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-canvas p-4">
-        <div className="card-flat w-full max-w-sm space-y-4 p-6">
-          <div className="flex items-center gap-2.5">
-            <PortixLogo size={34} />
-            <div>
-              <h1 className="text-base font-semibold text-ink">PortixOS Server</h1>
-              <p className="text-xs text-muted">{authState.needsSetup ? 'Create admin account' : 'Sign in to continue'}</p>
+      <>
+        <ServerHome
+          status={pubStatus}
+          dark={dark}
+          oskOpen={oskOpen}
+          unlocked={false}
+          onToggleTheme={() => setDark((d) => !d)}
+          onToggleOSK={() => setOskOpen((v) => !v)}
+          onRefresh={() => void fetchPublicStatus()}
+          onUnlock={() => { setLoginErr(''); setUnlockOpen(true); }}
+        />
+
+        <Modal
+          open={unlockOpen}
+          title={needsSetup ? 'Create Admin Password' : 'Unlock Network & Admin'}
+          onClose={() => setUnlockOpen(false)}
+        >
+          <div className="space-y-3">
+            <p className="text-xs text-muted">
+              {needsSetup
+                ? 'Set a password (min 6 chars) to protect NIC mode switching, firewall, clients, and power controls.'
+                : 'Enter your admin password to unlock Network Mode, Clients, Firewall, Wi-Fi, and Server controls.'}
+            </p>
+            <input
+              value={loginUser}
+              onChange={(e) => setLoginUser(e.target.value)}
+              placeholder="Username"
+              className="field-input h-9 w-full px-3 text-xs"
+            />
+            <input
+              type="password"
+              value={loginPass}
+              onChange={(e) => setLoginPass(e.target.value)}
+              onKeyDown={(e) => e.key === 'Enter' && void submitUnlock()}
+              placeholder="Password"
+              className="field-input h-9 w-full px-3 text-xs"
+              autoFocus
+            />
+            {isDemo && (
+              <div className="rounded border border-line bg-canvas px-2.5 py-1.5 font-mono text-[10px] text-dim">
+                Demo preview password: <span className="text-cobalt">portixos</span>
+              </div>
+            )}
+            {loginErr && <div className="text-xs text-bad">{loginErr}</div>}
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setOskOpen((v) => !v)}
+                className="btn-ghost flex h-9 items-center gap-1.5 px-3 text-xs"
+              >
+                <Keyboard className="size-4" /> OSK
+              </button>
+              <button type="button" onClick={submitUnlock} className="btn-cobalt h-9 flex-1 text-xs font-medium">
+                {needsSetup ? 'Create Password & Unlock' : 'Unlock'}
+              </button>
             </div>
           </div>
-          <input value={loginUser} onChange={(e) => setLoginUser(e.target.value)} placeholder="Username" className="field-input h-9 w-full px-3 text-xs" />
-          <input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void submitAuth()} placeholder="Password" className="field-input h-9 w-full px-3 text-xs" />
-          {loginErr && <div className="text-xs text-bad">{loginErr}</div>}
-          <div className="flex gap-2">
-            <button type="button" onClick={() => setOskOpen((v) => !v)} className="btn-ghost h-9 px-3" aria-label="On-screen keyboard">
-              <Keyboard className="size-4" />
-            </button>
-            <button type="button" onClick={submitAuth} className="btn-cobalt h-9 flex-1 text-xs">
-              {authState.needsSetup ? 'Create Admin' : 'Sign In'}
-            </button>
-          </div>
-        </div>
+        </Modal>
+
         {oskNode}
-      </div>
+      </>
     );
   }
 
+  // Tier 2: Unlocked Simplified 8-Item Console (4 SERVER + 4 NETWORK)
   return (
     <div className={`flex min-h-screen bg-canvas text-ink ${oskOpen ? 'pb-64' : ''}`}>
-      {/* Fixed 198px Swiss Graphite Left Rail */}
       <aside className="hidden w-[198px] shrink-0 flex-col justify-between border-r border-line bg-rail lg:flex">
         <div className="p-3">
           <div className="flex items-center justify-between border-b border-line px-1.5 pb-3 pt-1">
-            <div className="flex items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2">
               <PortixLogo size={28} />
-              <div>
+              <div className="min-w-0">
                 <div className="text-sm font-semibold leading-tight text-ink">PortixOS</div>
-                <div className="font-mono text-[10px] text-dim">Server</div>
+                <div className="truncate font-mono text-[10px] text-dim">{data?.host.hostname || pubStatus?.hostname || 'server'}</div>
               </div>
             </div>
-            <span className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-[9px] text-muted">
-              {data?.host.hostname || 'host'}
+            <span className="shrink-0 rounded border border-ok/30 bg-ok/10 px-1.5 py-0.5 font-mono text-[9px] text-ok">
+              ON
             </span>
           </div>
 
@@ -278,7 +407,7 @@ export default function App() {
                         key={item.id}
                         type="button"
                         onClick={() => setTab(item.id)}
-                        className={`relative flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-1.5 text-left text-xs ${
+                        className={`relative flex w-full items-center gap-2.5 rounded-[4px] px-2.5 py-2 text-left text-xs ${
                           active ? 'bg-elevated font-medium text-ink' : 'text-muted hover:bg-elevated/60 hover:text-ink'
                         }`}
                       >
@@ -293,30 +422,39 @@ export default function App() {
             ))}
           </nav>
         </div>
-        <div className="flex items-center justify-between border-t border-line px-4 py-2.5 font-mono text-[10px] text-dim">
-          <span>by hashir.one</span>
-          <span>{data?.host.version || 'v1.0'}</span>
+
+        <div className="space-y-2 border-t border-line p-3">
+          <button
+            type="button"
+            onClick={lockConsole}
+            className="btn-ghost flex h-8 w-full items-center justify-center gap-1.5 text-xs"
+          >
+            <Lock className="size-3.5" /> Lock Console
+          </button>
+          <div className="flex items-center justify-between px-1 font-mono text-[10px] text-dim">
+            <span>hashir.one</span>
+            <span>{data?.host.version || pubStatus?.version || 'v1.0'}</span>
+          </div>
         </div>
       </aside>
 
-      {/* Main Column */}
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Slim 48px Top Header Bar with Mode Selector + OSK + Safe Reset */}
-        <header className="flex h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-rail px-4">
-          <div className="flex items-center gap-1 rounded-[4px] border border-line bg-canvas p-0.5">
+        <header className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-rail px-4 py-1.5">
+          {/* Quick Mode Switcher triggers inline confirmation alert with NIC selector */}
+          <div className="flex items-center gap-1 rounded-[4px] border border-line bg-canvas p-0.5" role="group" aria-label="Network mode switcher">
             {([
               ['host', 'Host Only'],
-              ['single-nic-gw', 'Single-NIC GW'],
-              ['dual-nic-gw', 'Dual-NIC GW'],
+              ['single-nic-gw', 'Single-NIC'],
+              ['dual-nic-gw', 'Dual-NIC'],
             ] as const).map(([m, lbl]) => {
-              const active = data?.config.mode === m;
+              const active = (data?.config.mode || pubStatus?.mode) === m;
               return (
                 <button
                   key={m}
                   type="button"
-                  onClick={() => !active && void openModeModal(m)}
-                  className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium ${
-                    active ? 'bg-cobalt text-white' : 'text-muted hover:text-ink'
+                  onClick={() => (active ? setTab('mode') : void openTopModeAlert(m))}
+                  className={`rounded-[3px] px-2.5 py-1 text-[11px] font-medium transition-colors active:scale-[0.98] ${
+                    active ? 'bg-cobalt text-white shadow-sm' : 'text-muted hover:bg-elevated/60 hover:text-ink'
                   }`}
                 >
                   {lbl}
@@ -327,15 +465,10 @@ export default function App() {
 
           <div className="flex items-center gap-2">
             {data && (
-              <>
-                <span className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-muted sm:inline-flex">
-                  <span className="size-1.5 rounded-full bg-ok" />
-                  {data.host.primary_iface} {data.host.primary_ip}
-                </span>
-                <span className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-muted xl:inline-flex">
-                  Wi-Fi: {data.wifi.connected || 'Off'}
-                </span>
-              </>
+              <span className="hidden items-center gap-1.5 rounded-[4px] border border-line bg-canvas px-2 py-1 font-mono text-[11px] text-muted sm:inline-flex">
+                <span className="dot-live size-1.5 rounded-full bg-ok text-ok" />
+                {data.host.primary_iface} {data.host.primary_ip}
+              </span>
             )}
             <button
               type="button"
@@ -358,105 +491,210 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => setResetOpen(true)}
-              className="btn-ghost flex h-7 items-center gap-1 px-2 text-xs text-bad/90 hover:text-bad"
+              onClick={lockConsole}
+              className="btn-ghost flex h-7 items-center gap-1 px-2.5 text-xs"
             >
-              <RotateCcw className="size-3" /> Safe Reset
+              <Lock className="size-3" /> Lock
             </button>
           </div>
         </header>
 
-        {/* Auto-revert Safety Banner */}
         {data?.revert_active && (
-          <div className="flex items-center justify-between border-b border-warn/40 bg-warn/10 px-4 py-2 text-xs text-warn">
+          <div className="anim-banner flex items-center justify-between gap-2 border-b border-warn/40 bg-warn/10 px-4 py-2 text-xs text-warn">
             <span className="font-mono">Gateway mode changed — auto-reverting in {data.revert_seconds}s unless confirmed!</span>
-            <button type="button" onClick={async () => { await api.post('/api/netctl/confirm'); await refresh(); }} className="btn-cobalt h-7 px-3 text-xs">
+            <button type="button" onClick={async () => { await api.post('/api/netctl/confirm'); await refresh(); }} className="btn-cobalt h-7 shrink-0 px-3 text-xs">
               Keep Changes
             </button>
           </div>
         )}
 
-        {/* Active View Canvas */}
         <main className="flex-1 overflow-y-auto p-4">
+          <div key={tab} className="anim-view">
           {!data ? (
-            <div className="py-12 text-center font-mono text-xs text-muted">Loading PortixOS Server telemetry...</div>
-          ) : tab === 'overview' ? (
-            <OverviewView data={data} dark={dark} onNav={setTab} onPause={async (m, min) => { await api.post(`/api/devices/${encodeURIComponent(m)}/pause`, { minutes: min }); await refresh(); }} />
-          ) : tab === 'clients' ? (
-            <ClientsView devices={data.clients} config={data.config} onRefresh={refresh} onConfigToggle={updateConfig} />
-          ) : tab === 'interfaces' ? (
-            <InterfacesView interfaces={data.interfaces} />
-          ) : tab === 'topology' ? (
-            <TopologyView config={data.config} clients={data.clients} hostname={data.host.hostname} />
-          ) : tab === 'firewall' ? (
-            <FirewallView config={data.config} pending={data.pending} revision={data.revision} initialSub="FWD" onRefresh={refresh} onConfigToggle={updateConfig} />
-          ) : tab === 'vlans' ? (
-            <FirewallView config={data.config} pending={data.pending} revision={data.revision} initialSub="VLAN" onRefresh={refresh} onConfigToggle={updateConfig} />
-          ) : tab === 'nat' ? (
-            <FirewallView config={data.config} pending={data.pending} revision={data.revision} initialSub="NAT" onRefresh={refresh} onConfigToggle={updateConfig} />
-          ) : tab === 'qos' ? (
-            <QoSView config={data.config} devices={data.clients} onSave={async (c) => { await api.put('/api/config', c); await api.post('/api/netctl/commit'); await refresh(); }} />
-          ) : tab === 'dns' ? (
-            <DNSView config={data.config} onConfigToggle={updateConfig} />
-          ) : tab === 'tunnels' ? (
-            <TunnelsView host={data.host} health={data.health} onRefresh={refresh} />
-          ) : tab === 'services' ? (
-            <ServicesView />
-          ) : tab === 'sites' ? (
-            <SitesDBView />
-          ) : tab === 'docker' ? (
-            <DockerView />
-          ) : tab === 'storage' ? (
-            <StoragePowerView host={data.host} onRefresh={refresh} />
+            <div className="py-12 text-center font-mono text-xs text-muted">Loading admin workspace...</div>
+          ) : tab === 'status' ? (
+            <ServerHome
+              status={pubStatus}
+              dark={dark}
+              oskOpen={oskOpen}
+              unlocked={true}
+              onToggleTheme={() => setDark((d) => !d)}
+              onToggleOSK={() => setOskOpen((v) => !v)}
+              onRefresh={() => void refresh()}
+              onUnlock={() => {}}
+              onEnterAdmin={(t) => setTab(t)}
+            />
+          ) : tab === 'apps' ? (
+            <TabbedShell
+              tabs={[
+                { id: 'tunnels', label: 'Tunnels' },
+                { id: 'sites', label: 'Websites & DBs' },
+                { id: 'docker', label: 'Docker' },
+                { id: 'services', label: 'Services' },
+              ]}
+              active={appsSub}
+              onChange={setAppsSub}
+            >
+              {appsSub === 'tunnels' && <TunnelsView host={data.host} health={data.health} onRefresh={refresh} />}
+              {appsSub === 'sites' && <SitesDBView />}
+              {appsSub === 'docker' && <DockerView />}
+              {appsSub === 'services' && <ServicesView />}
+            </TabbedShell>
           ) : tab === 'wifi' ? (
             <MultiWifiView config={data.config} onConfigToggle={updateConfig} />
-          ) : tab === 'audit' ? (
-            <AuditBackupsView onRefresh={refresh} />
-          ) : tab === 'diag' ? (
-            <DiagnosticsView />
+          ) : tab === 'system' ? (
+            <TabbedShell
+              tabs={[
+                { id: 'storage', label: 'Storage & Power' },
+                { id: 'diag', label: 'Diagnostics' },
+                { id: 'audit', label: 'Backups & Audit' },
+                { id: 'settings', label: 'Settings' },
+              ]}
+              active={sysSub}
+              onChange={setSysSub}
+            >
+              {sysSub === 'storage' && <StoragePowerView host={data.host} onRefresh={refresh} />}
+              {sysSub === 'diag' && <DiagnosticsView />}
+              {sysSub === 'audit' && <AuditBackupsView onRefresh={refresh} />}
+              {sysSub === 'settings' && <SettingsView host={data.host} onRefresh={refresh} />}
+            </TabbedShell>
+          ) : tab === 'clients' ? (
+            <ClientsView devices={data.clients} config={data.config} onRefresh={refresh} onConfigToggle={updateConfig} />
+          ) : tab === 'mode' ? (
+            <NetworkModeView
+              config={data.config}
+              refreshKey={modeRefreshKey}
+              onRefresh={refresh}
+            />
+          ) : tab === 'firewall' ? (
+            <TabbedShell
+              tabs={[
+                { id: 'FWD', label: 'Rules' },
+                { id: 'NAT', label: 'Port Forwards' },
+                { id: 'VLAN', label: 'VLANs' },
+                { id: 'DNS', label: 'DNS Filter' },
+                { id: 'IFACE', label: 'Interfaces' },
+                { id: 'TOPO', label: 'Topology' },
+              ]}
+              active={fwSub}
+              onChange={setFwSub}
+            >
+              {(fwSub === 'FWD' || fwSub === 'NAT' || fwSub === 'VLAN') && (
+                <FirewallView config={data.config} pending={data.pending} revision={data.revision} initialSub={fwSub} onRefresh={refresh} onConfigToggle={updateConfig} />
+              )}
+              {fwSub === 'DNS' && <DNSView config={data.config} onConfigToggle={updateConfig} />}
+              {fwSub === 'IFACE' && <InterfacesView interfaces={data.interfaces} />}
+              {fwSub === 'TOPO' && <TopologyView config={data.config} clients={data.clients} hostname={data.host.hostname} />}
+            </TabbedShell>
           ) : (
-            <SettingsView host={data.host} onRefresh={refresh} />
+            <QoSView config={data.config} devices={data.clients} onSave={async (c) => { await api.put('/api/config', c); await api.post('/api/netctl/commit'); await refresh(); }} />
           )}
+          </div>
         </main>
       </div>
 
-      {/* Mode Switch Modal */}
-      <Modal open={modeModal !== null} title={`Switch Gateway Mode → ${modeModal}`} onClose={() => setModeModal(null)}>
-        <div className="space-y-3 text-xs text-muted">
-          {modeModal === 'single-nic-gw' && (
-            <p>
-              <strong className="text-ink">Setup 1 (Single-NIC DHCP Gateway):</strong> Turn <strong className="text-ink">OFF</strong> DHCP on your ISP router ({data?.config.upstream_gw}). PortixOS serves DHCP/DNS on {data?.config.lan_iface} and shapes every connected device.
-            </p>
-          )}
-          {modeModal === 'dual-nic-gw' && (
-            <p>
-              <strong className="text-ink">Setup 2 (Dual-NIC Inline Router):</strong> Connect WAN ({data?.config.wan_iface}) to your ISP modem and LAN ({data?.config.lan_iface}) to your switch/AP. Full NAT + SQM + VLAN isolation with zero hairpin overhead.
-            </p>
-          )}
-          {modeModal === 'host' && (
-            <p>Returns to safe server-only mode. Stops dnsmasq DHCP & clears traffic shaping qdiscs while preserving SSH, Panel, and Docker.</p>
-          )}
-          {probeMsg && <div className="rounded border border-line bg-canvas p-2.5 font-mono text-[11px] text-cobalt">{probeMsg}</div>}
-          <p className="font-mono text-[10px] text-dim">60-second auto-revert rollback timer arms automatically when enabling Gateway modes.</p>
-        </div>
-        <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={() => setModeModal(null)} className="btn-ghost h-8 px-3 text-xs">Cancel</button>
-          <button type="button" onClick={applyMode} className="btn-cobalt h-8 px-4 text-xs">Switch Mode</button>
-        </div>
-      </Modal>
+      {/* Top-Bar Quick Network Mode Switch Confirmation Alert */}
+      <Modal
+        open={modeModal !== null}
+        title={`Switch Network Mode → ${modeModal === 'host' ? 'Host Only' : modeModal === 'single-nic-gw' ? 'Single-NIC Gateway' : 'Dual-NIC Router'}`}
+        onClose={() => setModeModal(null)}
+      >
+        <div className="space-y-3 text-xs">
+          <p className="text-muted">
+            {modeModal === 'host' && 'Returns safely to hosting-only mode. Stops dnsmasq DHCP and clears traffic shaping while keeping SSH, Panel, and Docker running.'}
+            {modeModal === 'single-nic-gw' && 'One Ethernet port runs DHCP/DNS and bandwidth shaping. Turn OFF DHCP on your ISP router before switching.'}
+            {modeModal === 'dual-nic-gw' && 'Assign separate WAN (ISP modem) and LAN (switch/AP) ports for full NAT + SQM + VLAN isolation.'}
+          </p>
 
-      {/* Safe Reset Modal */}
-      <Modal open={resetOpen} title="Safe Reset to Host Only Mode?" onClose={() => setResetOpen(false)}>
-        <p className="text-xs text-muted">Immediately stops DHCP/shaping, clears gateway forwarding restrictions, and keeps SSH (:22), Panel (:8443), and Docker running.</p>
-        <div className="mt-4 flex justify-end gap-2">
-          <button type="button" onClick={() => setResetOpen(false)} className="btn-ghost h-8 px-3 text-xs">Cancel</button>
-          <button
-            type="button"
-            onClick={async () => { await api.post('/api/netctl/safe-reset'); setResetOpen(false); await refresh(); }}
-            className="rounded-[4px] bg-bad px-3 py-1.5 text-xs font-medium text-white"
-          >
-            Execute Safe Reset
-          </button>
+          {modeModal && modeModal !== 'host' && modalNICs.length > 0 && (
+            <div className="grid grid-cols-1 gap-2.5 rounded-[5px] border border-line bg-canvas p-3 sm:grid-cols-2">
+              <label className="space-y-1">
+                <span className="text-[11px] text-muted">{modeModal === 'single-nic-gw' ? 'Gateway NIC' : 'WAN Port'}</span>
+                <select
+                  value={modalWAN}
+                  onChange={(e) => {
+                    const nextW = e.target.value;
+                    setModalWAN(nextW);
+                    if (modeModal === 'single-nic-gw') {
+                      setModalLAN(nextW);
+                      const n = modalNICs.find((x) => x.name === nextW);
+                      if (n) {
+                        setModalCIDR(n.suggested_lan_cidr);
+                        if (n.gateway) setModalGW(n.gateway);
+                        setModalStart(n.dhcp_start);
+                        setModalEnd(n.dhcp_end);
+                      }
+                    }
+                  }}
+                  className="field-input h-8 w-full px-2 font-mono text-[11px]"
+                >
+                  {modalNICs.map((n) => (
+                    <option key={n.name} value={n.name}>{n.name} ({n.ip || 'no IP'})</option>
+                  ))}
+                </select>
+              </label>
+
+              {modeModal === 'dual-nic-gw' && (
+                <label className="space-y-1">
+                  <span className="text-[11px] text-muted">LAN Port</span>
+                  <select
+                    value={modalLAN}
+                    onChange={(e) => {
+                      const nextL = e.target.value;
+                      setModalLAN(nextL);
+                      const n = modalNICs.find((x) => x.name === nextL);
+                      if (n) {
+                        setModalCIDR(n.suggested_lan_cidr);
+                        setModalStart(n.dhcp_start);
+                        setModalEnd(n.dhcp_end);
+                      }
+                    }}
+                    className="field-input h-8 w-full px-2 font-mono text-[11px]"
+                  >
+                    {modalNICs.map((n) => (
+                      <option key={n.name} value={n.name} disabled={n.name === modalWAN}>
+                        {n.name} ({n.ip || 'no IP'}{n.name === modalWAN ? ' · WAN' : ''})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
+              <div className="font-mono text-[10px] text-dim sm:col-span-2">
+                LAN Subnet: <span className="text-ink">{modalCIDR}</span> · DHCP: <span className="text-ink">{modalStart}–{modalEnd}</span>
+              </div>
+            </div>
+          )}
+
+          {modalProbe && (
+            <div className="anim-banner rounded-[4px] border border-cobalt/40 bg-cobalt/10 px-3 py-2 font-mono text-[11px] text-cobalt">
+              {modalProbe}
+            </div>
+          )}
+          {modalErr && (
+            <div className="anim-banner flex items-start gap-2 rounded-[4px] border border-bad/40 bg-bad/10 px-3 py-2 text-bad">
+              <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{modalErr}</span>
+            </div>
+          )}
+
+          {modeModal !== 'host' && (
+            <p className="font-mono text-[10px] text-dim">
+              A 60-second auto-revert safety timer arms automatically after switching.
+            </p>
+          )}
+
+          <div className="flex items-center justify-between border-t border-linesub pt-3">
+            <button type="button" onClick={() => { setModeModal(null); setTab('mode'); }} className="text-xs text-cobalt hover:underline">
+              Full NIC Settings →
+            </button>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => setModeModal(null)} className="btn-ghost h-8 px-3 text-xs">Cancel</button>
+              <button type="button" disabled={modalBusy} onClick={confirmTopModeSwitch} className="btn-cobalt h-8 px-4 text-xs">
+                {modalBusy ? 'Switching...' : 'Switch Mode'}
+              </button>
+            </div>
+          </div>
         </div>
       </Modal>
 

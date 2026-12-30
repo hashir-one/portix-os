@@ -8,9 +8,9 @@ if [ -r /run/portixos-kiosk.token ]; then
     TOKEN="$(cat /run/portixos-kiosk.token)"
 fi
 
-TARGET_URL="http://127.0.0.1:8443/?kiosk=${TOKEN}"
+TARGET_URL="http://127.0.0.1:8443/"
 if [ -f /etc/portix/.live-iso ]; then
-    TARGET_URL="http://127.0.0.1:8443/installer?kiosk=${TOKEN}"
+    TARGET_URL="http://127.0.0.1:8443/installer"
 fi
 
 # Wait up to 24s for portixosd to bind :8443 so slow CPUs never show a connection error page

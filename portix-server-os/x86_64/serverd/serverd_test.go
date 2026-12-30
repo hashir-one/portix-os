@@ -143,11 +143,76 @@ func TestDemoAPIEndpoints(t *testing.T) {
 		t.Fatalf("missing host/clients in overview payload")
 	}
 
-	body, _ := json.Marshal(map[string]any{"mode": "dual-nic-gw", "auto_revert": true})
+	body, _ := json.Marshal(map[string]any{"mode": "dual-nic-gw", "wan_iface": "ens33", "lan_iface": "wlan0", "auto_revert": true})
 	req, _ := http.NewRequest("POST", ts.URL+"/api/netctl/mode", bytes.NewReader(body))
 	r2, err := http.DefaultClient.Do(req)
 	if err != nil || r2.StatusCode != 200 {
 		t.Fatalf("POST /api/netctl/mode failed: %v %v", err, r2)
+	}
+}
+
+func TestPublicStatusAndAuthGate(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	auth := api.NewAuth(st, "nonexistent", false)
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6"), netos.NewInstallerRunner(false), auth, false, "")
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Public status MUST return 200 without auth and leak zero secrets/clients/MACs
+	resp, err := http.Get(ts.URL + "/api/status/public")
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("GET /api/status/public failed: %v %v", err, resp)
+	}
+	var pub map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&pub)
+	_ = resp.Body.Close()
+	for _, forbidden := range []string{"clients", "acl_rules", "token", "password", "admin_mac"} {
+		if _, exists := pub[forbidden]; exists {
+			t.Fatalf("forbidden field %q leaked in /api/status/public", forbidden)
+		}
+	}
+	if pub["health"] == nil || pub["hostname"] == nil {
+		t.Fatalf("expected health & hostname in /api/status/public: %v", pub)
+	}
+
+	// 2. Mutating & sensitive endpoints MUST reject unauthenticated requests with 401
+	for _, ep := range []struct{ method, path string }{
+		{"GET", "/api/overview"},
+		{"GET", "/api/netctl/nics"},
+		{"POST", "/api/netctl/mode"},
+		{"GET", "/api/devices"},
+	} {
+		req, _ := http.NewRequest(ep.method, ts.URL+ep.path, bytes.NewReader([]byte(`{}`)))
+		r, err := http.DefaultClient.Do(req)
+		if err != nil || r.StatusCode != 401 {
+			t.Fatalf("expected 401 for %s %s, got %v %v", ep.method, ep.path, err, r)
+		}
+		_ = r.Body.Close()
+	}
+}
+
+func TestModeSwitcherValidationAndNICFilter(t *testing.T) {
+	if err := netos.ValidateModeConfig(store.Config{Mode: "dual-nic-gw", WANIFace: "ens33", LANIFace: "ens33"}, true); err == nil {
+		t.Fatal("expected error when dual-nic-gw uses same interface for WAN and LAN")
+	}
+	if err := netos.ValidateModeConfig(store.Config{Mode: "single-nic-gw", WANIFace: "nonexistent99", LANIFace: "nonexistent99"}, false); err == nil {
+		t.Fatal("expected error for nonexistent interface on real system")
+	}
+	if err := netos.ValidateModeConfig(store.Config{Mode: "single-nic-gw", WANIFace: "ens33", LANIFace: "ens33", LANCIDR: "192.168.1.2/24", DHCPStart: "10.0.0.5", DHCPEnd: "10.0.0.9"}, true); err == nil {
+		t.Fatal("expected error when DHCP range lies outside LAN subnet")
+	}
+	if err := netos.ValidateModeConfig(store.Config{Mode: "dual-nic-gw", WANIFace: "ens33", LANIFace: "wlan0", LANCIDR: "192.168.50.1/24", DHCPStart: "192.168.50.100", DHCPEnd: "192.168.50.220"}, true); err != nil {
+		t.Fatalf("unexpected error for valid dual-nic-gw config: %v", err)
+	}
+	nics := netos.DetectPhysicalNICs("ens33", "wlan0", false)
+	for _, n := range nics {
+		if n.Name == "lo" || strings.HasPrefix(n.Name, "docker") || strings.HasPrefix(n.Name, "ifb") {
+			t.Fatalf("virtual interface leaked into DetectPhysicalNICs: %s", n.Name)
+		}
 	}
 }
 
@@ -158,7 +223,7 @@ func TestEmptyNonDemoOverviewHasNoNullSlices(t *testing.T) {
 	}
 	defer st.Close()
 	auth := api.NewAuth(st, "", false)
-	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.5"), netos.NewInstallerRunner(false), auth, false, "")
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.6"), netos.NewInstallerRunner(false), auth, false, "")
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 

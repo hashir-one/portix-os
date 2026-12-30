@@ -19,7 +19,8 @@ func RenderDnsmasqConfig(b store.ConfigBundle) string {
 	var sb strings.Builder
 	sb.WriteString("# Managed by PortixOS Server (portixosd)\n")
 	sb.WriteString("no-resolv\n")
-	sb.WriteString("bind-interfaces\n")
+	sb.WriteString("bind-dynamic\n")
+	sb.WriteString("except-interface=lo\n")
 	fmt.Fprintf(&sb, "interface=%s\n", cfg.LANIFace)
 	sb.WriteString("dhcp-authoritative\n")
 	sb.WriteString("domain=lan\n")
@@ -97,21 +98,32 @@ func sanitizeHost(s string) string {
 	return strings.Trim(out.String(), "-")
 }
 
-// ApplyDnsmasq starts/reloads dnsmasq in gateway mode, or stops it cleanly in Host Only mode.
+// ApplyDnsmasq validates, starts/reloads dnsmasq in gateway mode, or stops it cleanly in Host Only mode.
 func ApplyDnsmasq(b store.ConfigBundle, demo bool) error {
 	if demo {
 		return nil
 	}
-	_ = exec.Command("pkill", "-x", "dnsmasq").Run()
 	if b.Config.Mode == "host" {
+		_ = exec.Command("systemctl", "stop", "dnsmasq").Run()
+		_ = exec.Command("pkill", "-x", "dnsmasq").Run()
 		return nil
 	}
 	_ = os.MkdirAll("/etc/dnsmasq.d", 0755)
 	_ = os.MkdirAll("/var/lib/misc", 0755)
 	confPath := "/etc/dnsmasq.d/portix-server.conf"
-	if err := os.WriteFile(confPath, []byte(RenderDnsmasqConfig(b)), 0644); err != nil {
+	tmpPath := confPath + ".tmp"
+	if err := os.WriteFile(tmpPath, []byte(RenderDnsmasqConfig(b)), 0644); err != nil {
 		return err
 	}
+	if testOut, err := exec.Command("dnsmasq", "--test", "--conf-file="+tmpPath).CombinedOutput(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("dnsmasq config invalid: %s", strings.TrimSpace(string(testOut)))
+	}
+	if err := os.Rename(tmpPath, confPath); err != nil {
+		return err
+	}
+	_ = exec.Command("systemctl", "stop", "dnsmasq").Run()
+	_ = exec.Command("pkill", "-x", "dnsmasq").Run()
 	out, err := exec.Command("dnsmasq", "--conf-file="+confPath).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("dnsmasq failed: %s", strings.TrimSpace(string(out)))

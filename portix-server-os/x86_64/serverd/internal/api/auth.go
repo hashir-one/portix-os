@@ -106,8 +106,19 @@ func (a *Auth) ClearSession(w http.ResponseWriter) {
 	})
 }
 
+func IsLiveISO() bool {
+	_, err := os.Stat("/etc/portix/.live-iso")
+	return err == nil
+}
+
+func (a *Auth) IsLiveISOLoopback(r *http.Request) bool {
+	return isLoopback(r) && IsLiveISO()
+}
+
 func (a *Auth) CheckKioskQuery(w http.ResponseWriter, r *http.Request) bool {
-	if !isLoopback(r) || a.kioskToken == "" {
+	// Only the Live ISO installer uses loopback token auto-auth; installed servers boot to public
+	// Tier-1 Server Status and require the admin password to unlock Network & Admin controls.
+	if !a.IsLiveISOLoopback(r) || a.kioskToken == "" {
 		return false
 	}
 	got := r.URL.Query().Get("kiosk")
@@ -115,7 +126,7 @@ func (a *Auth) CheckKioskQuery(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(a.kioskToken)) == 1 {
-		a.SetSession(w, "kiosk-local")
+		a.SetSession(w, "installer-live")
 		return true
 	}
 	return false
@@ -127,11 +138,6 @@ func (a *Auth) IsAuthenticated(r *http.Request) (string, bool) {
 	}
 	if user, ok := a.verifyCookie(r); ok {
 		return user, true
-	}
-	if isLoopback(r) && a.kioskToken != "" {
-		if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Kiosk-Token")), []byte(a.kioskToken)) == 1 {
-			return "kiosk-local", true
-		}
 	}
 	return "", false
 }
@@ -149,6 +155,9 @@ func (a *Auth) SetupAdmin(user, pass string) error {
 }
 
 func (a *Auth) VerifyLogin(user, pass string) bool {
+	if a.demo {
+		return pass == "portixos" || pass == "demo"
+	}
 	hash, err := a.st.GetAdminHash(strings.TrimSpace(user))
 	if err != nil {
 		return false

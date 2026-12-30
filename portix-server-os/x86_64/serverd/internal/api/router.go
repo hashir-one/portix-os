@@ -56,10 +56,11 @@ func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner,
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public health + auth endpoints
+	// Public health, read-only Tier-1 status summary & auth endpoints
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "product": "PortixOS Server"})
 	})
+	mux.HandleFunc("GET /api/status/public", s.handlePublicStatus)
 	mux.HandleFunc("GET /api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("POST /api/auth/setup", s.handleAuthSetup)
 	mux.HandleFunc("POST /api/auth/login", s.handleAuthLogin)
@@ -68,7 +69,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
-	// Protected API wrapper
+	// Protected API wrapper (requires valid password session cookie on installed servers)
 	wrap := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if _, ok := s.auth.IsAuthenticated(r); !ok {
@@ -78,15 +79,26 @@ func (s *Server) Handler() http.Handler {
 			h(w, r)
 		}
 	}
+	// Live ISO wrapper (allows local installer wizard before OS installation; auth-required once installed)
+	wrapLiveISO := func(h http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := s.auth.IsAuthenticated(r); ok || s.auth.IsLiveISOLoopback(r) {
+				h(w, r)
+				return
+			}
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
+		}
+	}
 
 	// Overview & Telemetry
 	mux.HandleFunc("GET /api/overview", wrap(s.handleOverview))
 	mux.HandleFunc("GET /api/interfaces", wrap(s.handleInterfaces))
 	mux.HandleFunc("GET /ws/live", wrap(s.handleWSLive))
 
-	// Gateway Mode, Diff, Commit, Rollback & Safe Reset
+	// Gateway Mode, NIC Detection, Diff, Commit, Rollback & Safe Reset
 	mux.HandleFunc("GET /api/config", wrap(s.handleGetConfig))
 	mux.HandleFunc("PUT /api/config", wrap(s.handlePutConfig))
+	mux.HandleFunc("GET /api/netctl/nics", wrap(s.handleListNICs))
 	mux.HandleFunc("POST /api/netctl/probe-dhcp", wrap(s.handleProbeDHCP))
 	mux.HandleFunc("POST /api/netctl/mode", wrap(s.handleSetMode))
 	mux.HandleFunc("POST /api/netctl/confirm", wrap(s.handleConfirm))
@@ -121,9 +133,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/dns", wrap(s.handleSaveDNS))
 	mux.HandleFunc("DELETE /api/dns/{domain}", wrap(s.handleDeleteDNS))
 
-	// Multi-Wi-Fi Failover (NetworkManager)
-	mux.HandleFunc("GET /api/wifi", wrap(s.handleWifiStatus))
-	mux.HandleFunc("POST /api/wifi/connect", wrap(s.handleWifiConnect))
+	// Multi-Wi-Fi Failover (NetworkManager; loopback allowed on Live ISO for installer Wi-Fi setup)
+	mux.HandleFunc("GET /api/wifi", wrapLiveISO(s.handleWifiStatus))
+	mux.HandleFunc("POST /api/wifi/connect", wrapLiveISO(s.handleWifiConnect))
 	mux.HandleFunc("POST /api/wifi/priority", wrap(s.handleWifiPriority))
 	mux.HandleFunc("DELETE /api/wifi/{name}", wrap(s.handleWifiForget))
 
@@ -144,9 +156,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/audit", wrap(s.handleAudit))
 	mux.HandleFunc("POST /api/diag/run", wrap(s.handleDiag))
 	mux.HandleFunc("GET /api/diag/logs", wrap(s.handleLogs))
-	mux.HandleFunc("GET /api/installer/status", wrap(s.handleInstallerStatus))
-	mux.HandleFunc("GET /api/installer/disks", wrap(s.handleDisks))
-	mux.HandleFunc("POST /api/installer/start", wrap(s.handleInstallerStart))
+	mux.HandleFunc("GET /api/installer/status", wrapLiveISO(s.handleInstallerStatus))
+	mux.HandleFunc("GET /api/installer/disks", wrapLiveISO(s.handleDisks))
+	mux.HandleFunc("POST /api/installer/start", wrapLiveISO(s.handleInstallerStart))
 
 	// Serve SPA (supports disk static dir override or embedded webdist)
 	var subFS fs.FS
@@ -193,6 +205,61 @@ func decodeJSON(r *http.Request, dst any) error {
 	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(dst)
 }
 
+func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
+	cfg, _ := s.st.GetConfig()
+	host := s.mon.SampleHost(cfg.WANIFace)
+	svcs := netos.ListServices(s.demo)
+	health := netos.ComputeHealthSummary(svcs)
+	tunOv := netos.GetTunnelOverview(s.demo)
+	wifi := netos.WifiStatus(cfg.WifiInetFailover, s.demo)
+
+	// Strictly sanitize: zero secrets, tokens, MACs, client lists, firewall rules, or logs!
+	pubSvcs := make([]map[string]any, 0, len(svcs))
+	for _, sv := range svcs {
+		pubSvcs = append(pubSvcs, map[string]any{"name": sv.Name, "active": sv.Active})
+	}
+	pubTuns := make([]map[string]any, 0, len(tunOv.Tunnels))
+	for _, t := range tunOv.Tunnels {
+		pubTuns = append(pubTuns, map[string]any{
+			"id":                t.ID,
+			"name":              t.Name,
+			"domain":            t.Domain,
+			"ready":             t.Ready,
+			"ready_connections": t.ReadyConnections,
+			"status":            t.Status,
+			"protocol":          t.Protocol,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"hostname":       host.Hostname,
+		"base_os":        host.BaseOS,
+		"kernel":         host.Kernel,
+		"version":        host.Version,
+		"mode":           cfg.Mode,
+		"uptime":         host.Uptime,
+		"cpu_cores":      host.CPUCores,
+		"cpu_pct":        host.CPUPct,
+		"cpu_mhz":        host.CPUMHz,
+		"temp_c":         host.TempC,
+		"mem_total_mb":   host.MemTotalMB,
+		"mem_used_mb":    host.MemUsedMB,
+		"zram_mb":        host.ZramMB,
+		"disk_total_gb":  host.DiskTotalGB,
+		"disk_used_gb":   host.DiskUsedGB,
+		"ac_online":      host.ACOnline,
+		"battery_pct":    host.BatteryPct,
+		"lid_policy":     host.LidPolicy,
+		"primary_ip":     host.PrimaryIP,
+		"primary_iface":  host.PrimaryIFace,
+		"wifi_connected": wifi.Connected,
+		"down_mbps":      host.DownMbps,
+		"up_mbps":        host.UpMbps,
+		"health":         health,
+		"tunnels":        pubTuns,
+		"services":       pubSvcs,
+	})
+}
+
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 	hasAdmin, _ := s.st.HasAdminUser()
 	user, ok := s.auth.IsAuthenticated(r)
@@ -200,6 +267,7 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		"needs_setup":   !hasAdmin && !s.demo,
 		"authenticated": ok,
 		"username":      user,
+		"live_iso":      IsLiveISO(),
 		"demo":          s.demo,
 	})
 }
@@ -367,6 +435,11 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, cfg)
 }
 
+func (s *Server) handleListNICs(w http.ResponseWriter, r *http.Request) {
+	cfg, _ := s.st.GetConfig()
+	writeJSON(w, http.StatusOK, netos.DetectPhysicalNICs(cfg.WANIFace, cfg.LANIFace, s.demo))
+}
+
 func (s *Server) handleProbeDHCP(w http.ResponseWriter, r *http.Request) {
 	iface := r.URL.Query().Get("iface")
 	if iface == "" {
@@ -381,6 +454,10 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		Mode       string `json:"mode"`
 		WANIFace   string `json:"wan_iface"`
 		LANIFace   string `json:"lan_iface"`
+		LANCIDR    string `json:"lan_cidr"`
+		UpstreamGW string `json:"upstream_gw"`
+		DHCPStart  string `json:"dhcp_start"`
+		DHCPEnd    string `json:"dhcp_end"`
 		AutoRevert bool   `json:"auto_revert"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
@@ -391,28 +468,53 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gateway mode"})
 		return
 	}
+	prevBundle, _ := s.st.ExportBundle()
 	prevRev, _ := s.st.SaveRevision("Pre-mode switch backup")
 	cfg, _ := s.st.GetConfig()
 	cfg.Mode = req.Mode
-	if req.WANIFace != "" {
-		cfg.WANIFace = req.WANIFace
+	if strings.TrimSpace(req.WANIFace) != "" {
+		cfg.WANIFace = strings.TrimSpace(req.WANIFace)
 	}
-	if req.LANIFace != "" {
-		cfg.LANIFace = req.LANIFace
+	if strings.TrimSpace(req.LANIFace) != "" {
+		cfg.LANIFace = strings.TrimSpace(req.LANIFace)
+	}
+	if strings.TrimSpace(req.LANCIDR) != "" {
+		cfg.LANCIDR = strings.TrimSpace(req.LANCIDR)
+		if idx := strings.IndexByte(cfg.LANCIDR, '/'); idx > 0 {
+			cfg.LANIP = cfg.LANCIDR[:idx]
+		}
+	}
+	if strings.TrimSpace(req.UpstreamGW) != "" {
+		cfg.UpstreamGW = strings.TrimSpace(req.UpstreamGW)
+	}
+	if strings.TrimSpace(req.DHCPStart) != "" {
+		cfg.DHCPStart = strings.TrimSpace(req.DHCPStart)
+	}
+	if strings.TrimSpace(req.DHCPEnd) != "" {
+		cfg.DHCPEnd = strings.TrimSpace(req.DHCPEnd)
+	}
+	if req.Mode != "host" && strings.TrimSpace(req.LANCIDR) == "" {
+		netos.ApplyInferredSubnet(&cfg, s.demo)
+	}
+	if err := netos.ValidateModeConfig(cfg, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "detail": "Check WAN/LAN interface selection and subnet settings."})
+		return
 	}
 	_ = s.st.SaveConfig(cfg)
 	b, _ := s.st.ExportBundle()
 	if err := netos.ApplyFullBundle(b, s.demo); err != nil {
 		_ = s.st.RestoreRevision(prevRev)
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		// Re-apply previous live kernel rules so DB & kernel stay strictly in sync!
+		_ = netos.ApplyFullBundle(prevBundle, s.demo)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "detail": "Previous gateway mode was restored automatically."})
 		return
 	}
 	_ = s.st.ClearPending()
-	_ = s.st.AddAudit("CONFIG", "Switched Gateway Mode -> "+req.Mode)
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Switched Gateway Mode -> %s (wan=%s, lan=%s)", req.Mode, cfg.WANIFace, cfg.LANIFace))
 	if req.AutoRevert && req.Mode != "host" {
 		s.guard.Arm(prevRev, 60)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": req.Mode, "revert_armed": req.AutoRevert && req.Mode != "host"})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": req.Mode, "wan_iface": cfg.WANIFace, "lan_iface": cfg.LANIFace, "revert_armed": req.AutoRevert && req.Mode != "host"})
 }
 
 func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {

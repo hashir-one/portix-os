@@ -277,4 +277,60 @@ export interface OverviewPayload {
   revert_seconds: number;
 }
 
+export interface PublicTunnelSummary {
+  id: string;
+  name: string;
+  domain: string;
+  ready: boolean;
+  ready_connections: number;
+  status: 'connected' | 'connecting' | 'stopped' | 'unconfigured';
+  protocol: string;
+}
+
+export interface PublicStatusPayload {
+  hostname: string;
+  base_os: string;
+  kernel: string;
+  version: string;
+  mode: GatewayMode;
+  uptime: string;
+  cpu_cores: number;
+  cpu_pct: number;
+  cpu_mhz: number;
+  temp_c: number;
+  mem_total_mb: number;
+  mem_used_mb: number;
+  zram_mb: number;
+  disk_total_gb: number;
+  disk_used_gb: number;
+  ac_online: boolean;
+  battery_pct: number;
+  lid_policy: string;
+  primary_ip: string;
+  primary_iface: string;
+  wifi_connected: string;
+  down_mbps: number;
+  up_mbps: number;
+  health: HealthSummary;
+  tunnels: PublicTunnelSummary[];
+  services: { name: string; active: boolean }[];
+}
+
+export interface NICCandidate {
+  name: string;
+  ip: string;
+  cidr: string;
+  gateway: string;
+  mac: string;
+  up: boolean;
+  wireless: boolean;
+  speed: string;
+  driver: string;
+  is_default: boolean;
+  role: string;
+  suggested_lan_cidr: string;
+  dhcp_start: string;
+  dhcp_end: string;
+}
+
 export type OSKLayout = 'qwerty' | 'sym' | 'num';
