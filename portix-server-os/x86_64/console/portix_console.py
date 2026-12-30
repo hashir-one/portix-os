@@ -330,11 +330,19 @@ window, .canvas-bg {
     background-color: #16191E;
     border: 1px solid #23272F;
     border-radius: 6px;
+    padding: 14px 16px;
+}
+.card-tight {
+    background-color: #16191E;
+    border: 1px solid #23272F;
+    border-radius: 6px;
+    padding: 10px 12px;
 }
 .card-sub {
     background-color: #0C0D0F;
     border: 1px solid #23272F;
     border-radius: 5px;
+    padding: 8px 10px;
 }
 .mono {
     font-family: "DejaVu Sans Mono", "Liberation Mono", monospace;
@@ -812,10 +820,18 @@ def run_gui(args: argparse.Namespace) -> int:
             self.poll_inflight = False
 
             self.set_decorated(False)
+            disp_w = 1024
+            disp_h = 768
             if args.windowed:
                 self.set_default_size(1200, 720)
+                disp_w, disp_h = 1200, 720
             else:
+                scr = Gdk.Screen.get_default()
+                if scr is not None:
+                    disp_w = scr.get_width() or 1024
+                    disp_h = scr.get_height() or 768
                 self.fullscreen()
+            self.compact = disp_w < 860
             add_cls(self, "canvas-bg")
             self.connect("destroy", self._on_destroy)
 
@@ -823,8 +839,7 @@ def run_gui(args: argparse.Namespace) -> int:
             self.add(self.root_vbox)
 
             self.stack = Gtk.Stack()
-            self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
-            self.stack.set_transition_duration(140)
+            self.stack.set_transition_type(Gtk.StackTransitionType.NONE)
             self.root_vbox.pack_start(self.stack, True, True, 0)
 
             self.osk = NativeOSK(lambda: self.active_entry)
@@ -833,6 +848,9 @@ def run_gui(args: argparse.Namespace) -> int:
             self._build_installer_page()
             self._build_status_page()
             self._build_admin_page()
+
+            self.show_all()
+            self._inst_update_nav()
 
             if self.mode == "installer":
                 self.stack.set_visible_child_name("installer")
@@ -843,7 +861,9 @@ def run_gui(args: argparse.Namespace) -> int:
                 self._refresh_status()
                 GLib.timeout_add(3000, self._tick_status)
 
-            self.show_all()
+            # Enable subtle fade for user navigation AFTER initial page is mapped
+            self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            self.stack.set_transition_duration(140)
             self.present()
 
         def run_selftest(self) -> bool:
@@ -980,13 +1000,13 @@ def run_gui(args: argparse.Namespace) -> int:
             self.inst_start_ts = 0.0
 
             outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-            rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            rail.set_size_request(220, -1)
-            rail.set_border_width(18)
+            rail = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10 if self.compact else 12)
+            rail.set_size_request(156 if self.compact else 220, -1)
+            rail.set_border_width(12 if self.compact else 18)
             add_cls(rail, "rail")
 
-            brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            brand.pack_start(make_logo(32), False, False, 0)
+            brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8 if self.compact else 10)
+            brand.pack_start(make_logo(26 if self.compact else 32), False, False, 0)
             bv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
             bv.pack_start(make_label("PortixOS", "heading"), False, False, 0)
             bv.pack_start(make_label("Native Installer", "label-dim", "mono"), False, False, 0)
@@ -1003,20 +1023,23 @@ def run_gui(args: argparse.Namespace) -> int:
             rail.pack_start(steps_box, False, False, 6)
 
             rail_foot = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            osk_btn = Gtk.Button(label="On-Screen Keyboard")
+            osk_btn = Gtk.Button(label="OSK" if self.compact else "On-Screen Keyboard")
             osk_btn.connect("clicked", self._toggle_osk)
             rail_foot.pack_start(osk_btn, False, False, 0)
-            rail_foot.pack_start(make_label("Debian 12 LTS · BIOS/UEFI", "label-dim", "mono"), False, False, 0)
+            rail_foot.pack_start(make_label("Debian 12 · BIOS/UEFI" if self.compact else "Debian 12 LTS · BIOS/UEFI", "label-dim", "mono"), False, False, 0)
             rail.pack_end(rail_foot, False, False, 0)
             outer.pack_start(rail, False, False, 0)
 
-            main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
-            main_col.set_border_width(26)
+            main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12 if self.compact else 14)
+            main_col.set_border_width(14 if self.compact else 26)
+            inst_scroll = Gtk.ScrolledWindow()
+            inst_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             self.inst_stack = Gtk.Stack()
-            main_col.pack_start(self.inst_stack, True, True, 0)
+            inst_scroll.add(self.inst_stack)
+            main_col.pack_start(inst_scroll, True, True, 0)
 
             # Step 0: Welcome
-            s0 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            s0 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10 if self.compact else 14)
             s0.pack_start(make_label("Install PortixOS Server", "title"), False, False, 0)
             s0.pack_start(
                 make_label(
@@ -1029,20 +1052,22 @@ def run_gui(args: argparse.Namespace) -> int:
                 False,
                 0,
             )
-            grid0 = Gtk.Grid(column_spacing=12, row_spacing=12)
+            grid0 = Gtk.Grid(column_spacing=12, row_spacing=10)
             grid0.set_column_homogeneous(True)
             for idx, (t, d) in enumerate([
                 ("All-in-One Stack", "Docker, Nginx, PHP-FPM, MariaDB & Tunnels built in."),
                 ("Firewall & Quotas", "Single-NIC or Dual-NIC GW with Mbps caps & GB quotas."),
                 ("Legacy + UEFI", "Dual GRUB2 boots Toshiba A505 BIOS/MBR & modern UEFI."),
             ]):
-                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                card.set_border_width(14)
-                add_cls(card, "card")
+                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+                add_cls(card, "card-tight" if self.compact else "card")
                 card.pack_start(make_label(t, "heading"), False, False, 0)
                 card.pack_start(make_label(d, "label-muted", wrap=True), False, False, 0)
-                grid0.attach(card, idx, 0, 1, 1)
-            s0.pack_start(grid0, False, False, 8)
+                if self.compact:
+                    grid0.attach(card, 0, idx, 1, 1)
+                else:
+                    grid0.attach(card, idx, 0, 1, 1)
+            s0.pack_start(grid0, False, False, 6)
             self.inst_stack.add_named(s0, "0")
 
             # Step 1: Identity
@@ -1143,7 +1168,6 @@ def run_gui(args: argparse.Namespace) -> int:
             s4 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             s4.pack_start(make_label("Review & Confirm", "title"), False, False, 0)
             self.inst_review_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            self.inst_review_box.set_border_width(14)
             add_cls(self.inst_review_box, "card")
             s4.pack_start(self.inst_review_box, False, False, 0)
             self.inst_warn_lbl = make_label("", "banner-warn", wrap=True)
@@ -1189,8 +1213,10 @@ def run_gui(args: argparse.Namespace) -> int:
             # Footer controls
             nav = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             self.inst_back_btn = Gtk.Button(label="Back")
+            self.inst_back_btn.set_no_show_all(True)
+            self.inst_back_btn.hide()
             self.inst_back_btn.connect("clicked", self._inst_back)
-            self.inst_console_btn = Gtk.Button(label="Open Live Status")
+            self.inst_console_btn = Gtk.Button(label="Live Status" if self.compact else "Open Live Status")
             self.inst_console_btn.connect("clicked", self._inst_open_status)
             self.inst_next_btn = Gtk.Button(label="Continue")
             add_cls(self.inst_next_btn, "btn-primary")
@@ -1562,9 +1588,8 @@ def run_gui(args: argparse.Namespace) -> int:
 
             # Hero
             hero = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-            hero.set_border_width(16)
             add_cls(hero, "card")
-            hero.pack_start(make_logo(46), False, False, 0)
+            hero.pack_start(make_logo(40 if self.compact else 46), False, False, 0)
             hv = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             hrow = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             self.st_hostname = make_label("PortixOS Server", "title")
@@ -1576,7 +1601,7 @@ def run_gui(args: argparse.Namespace) -> int:
             hrow.pack_start(self.st_health, False, False, 0)
             hrow.pack_start(self.st_mode, False, False, 0)
             hv.pack_start(hrow, False, False, 0)
-            self.st_sub = make_label("Connecting to local portixosd daemon...", "label-muted", "mono")
+            self.st_sub = make_label("Connecting to local portixosd daemon...", "label-muted", "mono", wrap=True)
             hv.pack_start(self.st_sub, False, False, 0)
             hero.pack_start(hv, True, True, 0)
             b_wiz = Gtk.Button(label="Setup Wizard")
@@ -1585,27 +1610,28 @@ def run_gui(args: argparse.Namespace) -> int:
             content.pack_start(hero, False, False, 0)
 
             # Quick Chips
-            chips = Gtk.Grid(column_spacing=12, row_spacing=12)
+            chips = Gtk.Grid(column_spacing=12, row_spacing=10)
             chips.set_column_homogeneous(True)
             self.st_chips: Dict[str, Gtk.Label] = {}
             for i, (key, lbl) in enumerate([("ip", "SERVER IP"), ("wifi", "WI-FI"), ("pwr", "POWER & LID"), ("wan", "WAN WATCHDOG")]):
                 c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-                c.set_border_width(12)
-                add_cls(c, "card")
+                add_cls(c, "card-tight")
                 c.pack_start(make_label(lbl, "label-dim", "mono"), False, False, 0)
                 val = make_label("—", "heading", "mono")
                 self.st_chips[key] = val
                 c.pack_start(val, False, False, 0)
-                chips.attach(c, i, 0, 1, 1)
+                if self.compact:
+                    chips.attach(c, i % 2, i // 2, 1, 1)
+                else:
+                    chips.attach(c, i, 0, 1, 1)
             content.pack_start(chips, False, False, 0)
 
             # Resource bars
-            bars = Gtk.Grid(column_spacing=12, row_spacing=12)
+            bars = Gtk.Grid(column_spacing=12, row_spacing=10)
             bars.set_column_homogeneous(True)
             self.st_bars: Dict[str, Tuple[Gtk.Label, Gtk.Label, Gtk.ProgressBar]] = {}
             for i, (key, lbl) in enumerate([("cpu", "CPU"), ("mem", "MEMORY"), ("disk", "STORAGE"), ("svc", "SERVICES")]):
                 c = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                c.set_border_width(14)
                 add_cls(c, "card")
                 c.pack_start(make_label(lbl, "label-muted"), False, False, 0)
                 v = make_label("—", "metric-val")
@@ -1615,13 +1641,15 @@ def run_gui(args: argparse.Namespace) -> int:
                 c.pack_start(s, False, False, 0)
                 c.pack_start(pb, False, False, 2)
                 self.st_bars[key] = (v, s, pb)
-                bars.attach(c, i, 0, 1, 1)
+                if self.compact:
+                    bars.attach(c, i % 2, i // 2, 1, 1)
+                else:
+                    bars.attach(c, i, 0, 1, 1)
             content.pack_start(bars, False, False, 0)
 
             # Bottom row: Tunnels + Phone QR Access
-            split = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            split = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if self.compact else Gtk.Orientation.HORIZONTAL, spacing=12)
             tcard = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
-            tcard.set_border_width(14)
             add_cls(tcard, "card")
             tcard.pack_start(make_label("CLOUDFLARE TUNNELS & CORE SERVICES", "label-dim", "mono"), False, False, 0)
             self.st_tunnels_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
@@ -1634,7 +1662,6 @@ def run_gui(args: argparse.Namespace) -> int:
             split.pack_start(tcard, True, True, 0)
 
             qcard = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
-            qcard.set_border_width(14)
             add_cls(qcard, "card")
             self.st_qr = QRWidget(132)
             qcard.pack_start(self.st_qr, False, False, 0)
@@ -1760,7 +1787,6 @@ def run_gui(args: argparse.Namespace) -> int:
                 self.st_tunnels_box.pack_start(make_label("No tunnels configured yet.", "label-dim", "mono"), False, False, 0)
             for t in tuns:
                 row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-                row.set_border_width(6)
                 add_cls(row, "card-sub")
                 row.pack_start(make_label(str(t.get("name", "Tunnel")), "heading"), False, False, 0)
                 badge = make_label(str(t.get("status", "stopped")).upper(), "pill", "pill-ok" if t.get("ready") else "pill-warn")

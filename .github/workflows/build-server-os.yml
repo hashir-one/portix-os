@@ -84,8 +84,9 @@ jobs:
               run_mode() {
                 MODE="$1"
                 RES="$2"
+                DISP="$3"
                 TAG="${MODE}-${RES}"
-                DISPLAY=":99"
+                DISPLAY="$DISP"
                 Xvfb "$DISPLAY" -screen 0 "${RES}x24" -nolisten tcp >/out/xvfb-${TAG}.log 2>&1 &
                 XPID=$!
                 sleep 0.6
@@ -137,18 +138,23 @@ jobs:
                 sleep 0.3
               }
 
-              run_mode installer 1024x768
-              run_mode console 1024x768
-              run_mode installer 640x480
+              run_mode installer 1024x768 :91
+              run_mode console 1024x768 :92
+              run_mode installer 640x480 :93
+              # Guarantee Status Home and Installer actually rendered DIFFERENT screens!
+              if cmp -s /out/installer-1024x768.png /out/console-1024x768.png; then
+                echo "ERROR: installer and console screenshots are identical!" >&2
+                exit 1
+              fi
 
               # Walk EVERY installer step, OSK layout, Status Home, and Quick Admin tab via --selftest
-              Xvfb :98 -screen 0 1024x768x24 -nolisten tcp >/out/xvfb-selftest.log 2>&1 &
+              Xvfb :94 -screen 0 1024x768x24 -nolisten tcp >/out/xvfb-selftest.log 2>&1 &
               XPID=$!
               sleep 0.5
-              DISPLAY=:98 openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-selftest.log 2>&1 &
+              DISPLAY=:94 openbox --config-file /tmp/rc.xml --sm-disable >/out/openbox-selftest.log 2>&1 &
               OPID=$!
               sleep 0.4
-              DISPLAY=:98 NO_AT_BRIDGE=1 python3 -u /tmp/console/portix_console.py --mode installer --selftest --api-url http://127.0.0.1:8443 >/out/console-selftest.log 2>&1
+              DISPLAY=:94 NO_AT_BRIDGE=1 python3 -u /tmp/console/portix_console.py --mode installer --selftest --api-url http://127.0.0.1:8443 >/out/console-selftest.log 2>&1
               cat /out/console-selftest.log
               grep -q "SELFTEST_OK" /out/console-selftest.log
               if grep -Eq "Traceback|AttributeError|Gtk-CRITICAL|GLib-GObject-CRITICAL|CSS theme load failed|PyGIWarning" /out/console-selftest.log; then
