@@ -72,7 +72,7 @@ log_msg() {
 }
 
 say() {
-    printf '%s\n' "$1"
+    printf '%s\n' "$1" 2>/dev/null || true
     log_msg "$1"
 }
 
@@ -147,17 +147,27 @@ EOF
     mv -f "$_tmp" "$CONF"
 }
 
-read_current_version() {
-    _ver="v1.0.3"
+read_release_field() {
+    _field="$1"
     _rf="$RELEASE_FILE"
     if [ -n "$ROOT_PREFIX" ] && [ -r "${ROOT_PREFIX}/etc/portixos-release" ]; then
         _rf="${ROOT_PREFIX}/etc/portixos-release"
     fi
-    if [ -r "$_rf" ]; then
-        _v="$(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' "$_rf" 2>/dev/null || true)"
-        [ -n "$_v" ] && _ver="$_v"
-    fi
-    printf '%s' "$_ver"
+    [ -r "$_rf" ] || return 0
+    awk -F= -v f="$_field" '$1 == f { sub(/^[^=]*=/, ""); gsub(/^[[:space:]]*"|"[[:space:]]*$/, ""); gsub(/\\"/, "\""); print; exit }' "$_rf" 2>/dev/null || true
+}
+
+read_current_version() {
+    _v="$(read_release_field VERSION)"
+    [ -n "$_v" ] && printf '%s' "$_v" || printf 'unknown'
+}
+
+read_current_codename() {
+    read_release_field CODENAME
+}
+
+read_current_pretty() {
+    read_release_field PRETTY_NAME
 }
 
 read_state_kv() {
@@ -173,7 +183,9 @@ write_state() {
     _tmp="${STATE_FILE}.tmp.$$"
     cat > "$_tmp" <<EOF
 CURRENT=${CUR_VER}
+CODENAME=${CUR_CODE:-}
 LATEST=${LAT_VER}
+LATEST_CODENAME=${LAT_CODE:-}
 AVAILABLE=${UPD_AVAIL}
 BUNDLE_URL=${BUNDLE_URL}
 SHA256=${BUNDLE_SHA}
@@ -379,7 +391,13 @@ cmd_status() {
     [ "${1:-}" = "--json" ] && _json=1
 
     CUR_VER="$(read_current_version)"
+    CUR_CODE="$(read_current_codename)"
+    CUR_PRETTY="$(read_current_pretty)"
     LAT_VER="$(read_state_kv LATEST "$CUR_VER")"
+    LAT_CODE="$(read_state_kv LATEST_CODENAME "")"
+    if [ -z "$LAT_CODE" ] && [ "$LAT_VER" = "$CUR_VER" ]; then
+        LAT_CODE="$CUR_CODE"
+    fi
     UPD_AVAIL="$(read_state_kv AVAILABLE 0)"
     BUNDLE_SIZE="$(read_state_kv SIZE_BYTES 0)"
     is_uint "$BUNDLE_SIZE" || BUNDLE_SIZE=0
@@ -394,8 +412,9 @@ cmd_status() {
     [ -r "$PUBKEY_FILE" ] && _sig_pin=1
 
     if [ "$_json" -eq 1 ]; then
-        printf '{"version":"%s","latest":"%s","available":%s,"channel":"%s","repo":"%s","notes":"%s","size_bytes":%s,"checked_at":"%s","has_rollback":%s,"rollback_version":"%s","sig_pinned":%s}\n' \
-            "$(json_escape "$CUR_VER")" "$(json_escape "$LAT_VER")" \
+        printf '{"version":"%s","codename":"%s","pretty_name":"%s","latest":"%s","latest_codename":"%s","available":%s,"channel":"%s","repo":"%s","notes":"%s","size_bytes":%s,"checked_at":"%s","has_rollback":%s,"rollback_version":"%s","sig_pinned":%s}\n' \
+            "$(json_escape "$CUR_VER")" "$(json_escape "$CUR_CODE")" "$(json_escape "$CUR_PRETTY")" \
+            "$(json_escape "$LAT_VER")" "$(json_escape "$LAT_CODE")" \
             "$([ "$UPD_AVAIL" = "1" ] && printf true || printf false)" \
             "$(json_escape "$OTA_CHANNEL")" "$(json_escape "$OTA_REPO")" \
             "$(json_escape "$UPD_NOTES")" "$BUNDLE_SIZE" "$(json_escape "$CHECKED_AT")" \
@@ -404,8 +423,18 @@ cmd_status() {
             "$([ "$_sig_pin" -eq 1 ] && printf true || printf false)"
     else
         printf '=== PortixOS OTA Status ===\n'
-        printf 'Installed   : %s\n' "$CUR_VER"
-        printf 'Latest      : %s (%s)\n' "$LAT_VER" "$([ "$UPD_AVAIL" = "1" ] && printf 'UPDATE AVAILABLE' || printf 'up to date')"
+        if [ -n "$CUR_PRETTY" ]; then
+            printf 'Installed   : %s\n' "$CUR_PRETTY"
+        elif [ -n "$CUR_CODE" ]; then
+            printf 'Installed   : %s "%s"\n' "$CUR_VER" "$CUR_CODE"
+        else
+            printf 'Installed   : %s\n' "$CUR_VER"
+        fi
+        if [ -n "$LAT_CODE" ]; then
+            printf 'Latest      : %s "%s" (%s)\n' "$LAT_VER" "$LAT_CODE" "$([ "$UPD_AVAIL" = "1" ] && printf 'UPDATE AVAILABLE' || printf 'up to date')"
+        else
+            printf 'Latest      : %s (%s)\n' "$LAT_VER" "$([ "$UPD_AVAIL" = "1" ] && printf 'UPDATE AVAILABLE' || printf 'up to date')"
+        fi
         [ "$BUNDLE_SIZE" -gt 0 ] && printf 'Package Size: %s\n' "$(fmt_mb "$BUNDLE_SIZE")"
         printf 'Channel     : %s (%s)\n' "$OTA_CHANNEL" "$OTA_REPO"
         printf 'Sig Verify  : %s\n' "$([ "$_sig_pin" -eq 1 ] && printf 'Ed25519 pinned' || printf 'no pubkey pinned')"
@@ -419,6 +448,8 @@ cmd_check() {
     [ "${1:-}" = "--json" ] && _json=1
 
     CUR_VER="$(read_current_version)"
+    CUR_CODE="$(read_current_codename)"
+    LAT_CODE=""
     mkdir -p "$CACHE_DIR"
     _mf="${CACHE_DIR}/ota-manifest.json"
     _sf="${CACHE_DIR}/ota-manifest.json.sig"
@@ -442,14 +473,17 @@ cmd_check() {
     [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch (got=$_variant want=$VARIANT_WANT)."
 
     LAT_VER="$(json_str "$_mf" version)"
+    LAT_CODE="$(json_str "$_mf" codename)"
     BUNDLE_URL="$(json_str "$_mf" url)"
     BUNDLE_SHA="$(json_str "$_mf" sha256)"
     BUNDLE_SIZE="$(json_num "$_mf" size_bytes)"
     UPD_NOTES="$(json_str "$_mf" notes | tr '\r\n' '  ' | cut -c1-240)"
     UPD_AVAIL="0"
+    _lat_lbl="$LAT_VER"
+    [ -n "$LAT_CODE" ] && _lat_lbl="${LAT_VER} \"${LAT_CODE}\""
     if [ -n "$LAT_VER" ] && ver_gt "$LAT_VER" "$CUR_VER"; then
         UPD_AVAIL="1"
-        write_progress "idle" 0 0 "$BUNDLE_SIZE" "Update ${LAT_VER} ready ($(fmt_mb "$BUNDLE_SIZE"))"
+        write_progress "idle" 0 0 "$BUNDLE_SIZE" "Update ${_lat_lbl} ready ($(fmt_mb "$BUNDLE_SIZE"))"
     else
         write_progress "idle" 0 0 "$BUNDLE_SIZE" "System is up to date (${CUR_VER})"
     fi
@@ -537,6 +571,8 @@ cmd_apply() {
     fi
 
     CUR_VER="$(read_current_version)"
+    CUR_CODE="$(read_current_codename)"
+    LAT_CODE=""
 
     LAST_PCT=5
     LAST_DL=0
@@ -554,6 +590,7 @@ cmd_apply() {
         _variant="$(json_str "$_manifest" variant)"
         [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
         LAT_VER="$(json_str "$_manifest" version)"
+        LAT_CODE="$(json_str "$_manifest" codename)"
         BUNDLE_URL="$(json_str "$_manifest" url)"
         BUNDLE_SHA="$(json_str "$_manifest" sha256)"
         BUNDLE_SIZE="$(json_num "$_manifest" size_bytes)"
@@ -613,6 +650,7 @@ cmd_apply() {
         _variant="$(json_str "$_manifest" variant)"
         [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
         LAT_VER="$(json_str "$_manifest" version)"
+        LAT_CODE="$(json_str "$_manifest" codename)"
         BUNDLE_URL="local"
         BUNDLE_SHA="$(json_str "$_manifest" sha256)"
         BUNDLE_SIZE="$(json_num "$_manifest" size_bytes)"
@@ -742,8 +780,8 @@ cmd_apply() {
         fi
     fi
 
-    # Ignore SIGHUP so restarting portixos-ui when invoked from the UI cannot abort state commit
-    trap '' HUP
+    # Ignore SIGHUP/SIGPIPE so restarting portixos-ui when invoked from the UI cannot abort state commit
+    trap '' HUP PIPE
 
     # Commit rollback snapshot and updated state BEFORE restarting portixos-ui
     rm -rf "${ROLLBACK_BASE}/latest.prev"
@@ -752,6 +790,8 @@ cmd_apply() {
     rm -rf "${ROLLBACK_BASE}/latest.prev" "$_stage" "$_list_file"
 
     CUR_VER="$(read_current_version)"
+    CUR_CODE="$(read_current_codename)"
+    [ -z "$LAT_CODE" ] && LAT_CODE="$CUR_CODE"
     UPD_AVAIL="0"
     write_state
 
@@ -784,9 +824,11 @@ cmd_rollback() {
     grep -qx 'usr/local/bin/portixos-ui' "${ROLLBACK_BASE}/latest/manifest-paths.txt" 2>/dev/null && _rb_ui=1
     grep -qx 'usr/local/bin/portix' "${ROLLBACK_BASE}/latest/manifest-paths.txt" 2>/dev/null && _rb_panel=1
     restore_from_rollback "${ROLLBACK_BASE}/latest" || die "Rollback copy failed."
-    trap '' HUP
+    trap '' HUP PIPE
     CUR_VER="$(read_current_version)"
+    CUR_CODE="$(read_current_codename)"
     LAT_VER="$(read_state_kv LATEST "$CUR_VER")"
+    LAT_CODE="$(read_state_kv LATEST_CODENAME "")"
     UPD_AVAIL="0"
     BUNDLE_URL=""
     BUNDLE_SHA=""

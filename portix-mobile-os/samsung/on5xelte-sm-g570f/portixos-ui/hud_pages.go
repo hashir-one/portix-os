@@ -221,7 +221,7 @@ func (a *App) ensureHUDStaticBg(alertMode int) {
 	if fy+88 < h-124 {
 		cw := (w - 88) / 3
 		DrawGlassCard(bg, 32, fy, cw, 88, 22, ogCardFill, ogCardBorder)
-		DrawTextCenter(bg, 32+cw/2, fy+66, "PHP 8.3", 14, true, ColDim)
+		DrawTextCenter(bg, 32+cw/2, fy+66, "PHP FPM", 14, true, ColDim)
 		DrawGlassCard(bg, 32+cw+12, fy, cw, 88, 22, ogCardFill, ogCardBorder)
 		DrawTextCenter(bg, 32+cw+12+cw/2, fy+66, "DOCKER", 14, true, ColDim)
 		slX := 32 + 2*(cw+12)
@@ -277,7 +277,7 @@ func (a *App) drawNavBar() {
 	for i, t := range tabs {
 		tx := innerX + int(float64(i)*tw)
 		r := Rect{X: tx, Y: ny + 6, W: int(tw), H: navH - 12}
-		act := a.page == t.page
+		act := pageNavIndex(a.page) == i
 		col := color.RGBA{100, 116, 139, 255}
 		if act {
 			col = bootCyan
@@ -339,7 +339,8 @@ func (a *App) drawHUD() {
 	colonA := uint8(75 + 180*(0.5+0.5*math.Sin(elapsed*3.1)))
 	DrawText(c, 36+a.clockHHW+4, 156, ":", 78, false, color.RGBA{34, 211, 238, colonA})
 
-	dateStr := strings.ToUpper(now.Format("Mon 02 Jan")) + " · IST"
+	tz := firstNonEmpty(now.Format("MST"), "LOCAL")
+	dateStr := strings.ToUpper(now.Format("Mon 02 Jan")) + " · " + tz
 	DrawText(c, 38, 198, dateStr+"  /  "+si.Uptime, 18, false, ColMuted)
 
 	tLbl, tCol, tBg, tBd := "NORMAL", bootEmerald, color.RGBA{16, 185, 129, 28}, color.RGBA{52, 211, 153, 88}
@@ -407,7 +408,7 @@ func (a *App) drawHUD() {
 	DrawRingGauge(c, hrX, hrY, 68, 10, a.dispHealth, ogTrack, ringCol)
 	DrawTextCenter(c, int(hrX), int(hrY)+4, fmt.Sprintf("%d/%d", si.ActiveCount, max(1, si.TotalSvcs)), 32, true, color.RGBA{248, 250, 252, 255})
 	DrawTextCenter(c, int(hrX), int(hrY)+30, ringTag, 13, true, ringCol)
-	a.addHit(Rect{int(hrX) - 86, int(hrY) - 86, 172, 172}, func() {
+	a.addHit(Rect{int(hrX) - 76, int(hrY) - 76, 152, 152}, func() {
 		a.mu.Lock()
 		a.page = PageServices
 		a.dirty = true
@@ -560,8 +561,10 @@ func (a *App) drawHUD() {
 		sdRight = fmt.Sprintf("%.1fG raw · Setup ›", si.SDRawGB)
 		sdFoot = "MicroSD card detected — tap to format or adopt"
 	}
-	DrawPill(c, 148, sdy+13, sdBadge, 11, sdCol, sdBg, color.RGBA{sdCol.R, sdCol.G, sdCol.B, 96})
-	DrawText(c, a.fb.Width-58-MeasureText(sdRight, 16, true), sdy+33, sdRight, 16, true, sdCol)
+	sdPillW := DrawPill(c, 148, sdy+13, sdBadge, 11, sdCol, sdBg, color.RGBA{sdCol.R, sdCol.G, sdCol.B, 96})
+	sdMaxW := a.fb.Width - 58 - (148 + sdPillW + 14)
+	sdRightDraw := truncateText(sdRight, max(40, sdMaxW), 16, true)
+	DrawText(c, a.fb.Width-58-MeasureText(sdRightDraw, 16, true), sdy+33, sdRightDraw, 16, true, sdCol)
 	DrawProgressBar(c, 58, sdy+47, a.fb.Width-116, 9, sdBarVal, sdCol)
 	DrawText(c, 58, sdy+73, truncateText(sdFoot, a.fb.Width-116, 14, false), 14, false, ColDim)
 	a.addHit(Rect{32, sdy, a.fb.Width - 64, 84}, func() {
@@ -670,10 +673,15 @@ func (a *App) openServiceModal(title, svcName, logKey string, active bool) {
 }
 
 func (a *App) execService(svcName, action, title string) {
-	a.setToast(action+"ing "+title+"...", false)
+	a.mu.Lock()
+	prev := a.info
+	a.setToastLocked(action+"ing "+title+"...", false)
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
 	go func() {
 		err := ControlService(svcName, action)
-		info := RefreshSlowSysInfo(a.info)
+		info := RefreshSlowSysInfo(prev)
 		a.mu.Lock()
 		a.info = info
 		if err != nil {
@@ -683,6 +691,7 @@ func (a *App) execService(svcName, action, title string) {
 		}
 		a.dirty = true
 		a.mu.Unlock()
+		a.kickRender()
 	}()
 }
 
@@ -703,12 +712,12 @@ func (a *App) drawServicesPage() {
 		ok                      bool
 	}{
 		{"Portix Panel", ":8443", "portix", "portix", si.SvcPortix},
-		{"Docker 27.3", fmt.Sprintf("%d live", si.ContainersCount), "docker", "", si.SvcDocker},
+		{"Docker", fmt.Sprintf("%d live", si.ContainersCount), "docker", "", si.SvcDocker},
 		{"Panel Tunnel", ":20241", "portix-panel-tunnel", "panel", si.SvcPanelTunnel},
 		{"Apps Tunnel", ":20242", "portix-apps-tunnel", "apps", si.SvcAppsTunnel},
-		{"Nginx 1.26", fmt.Sprintf("%d site", si.SitesCount), "nginx", "nginx", si.SvcNginx},
-		{"PHP 8.3 FPM", "61 ext", "php-fpm83", "", si.SvcPHP},
-		{"MariaDB 11.4", "loopback", "mariadb", "", si.SvcMariaDB},
+		{"Nginx", fmt.Sprintf("%d site", si.SitesCount), "nginx", "nginx", si.SvcNginx},
+		{firstNonEmpty(si.PHPLabel, "PHP FPM"), firstNonEmpty(si.PHPUnit, "php-fpm83"), firstNonEmpty(si.PHPUnit, "php-fpm83"), "", si.SvcPHP},
+		{"MariaDB", "loopback", "mariadb", "", si.SvcMariaDB},
 		{"SSH / f2b", fmt.Sprintf("%d banned", si.F2BBanned), "sshd", "ssh", si.SvcSSHD},
 	}
 
@@ -741,17 +750,21 @@ func (a *App) drawServicesPage() {
 	DrawTextCenter(c, stackBtn.X+stackBtn.W/2, stackBtn.Y+48, "Install / Repair Server Stack  →", 21, true, color.RGBA{5, 7, 12, 255})
 	a.addHit(stackBtn, func() {
 		a.mu.Lock()
+		prev := a.info
 		a.prevPage = PageServices
 		a.wizardMode = false
 		a.stackMsg = ""
 		a.page = PageStack
+		a.dirty = true
 		a.mu.Unlock()
+		a.kickRender()
 		go func() {
-			info := RefreshSlowSysInfo(a.info)
+			info := RefreshSlowSysInfo(prev)
 			a.mu.Lock()
 			a.info = info
 			a.dirty = true
 			a.mu.Unlock()
+			a.kickRender()
 		}()
 	})
 
@@ -914,6 +927,7 @@ func (a *App) drawSystemPage() {
 					lines += mark + rw.Label + ": " + rw.Status + "\n"
 				}
 				a.showModal("Network Diagnostics", lines, []modalAction{{label: "Close", primary: true, fn: func() {}}})
+				a.kickRender()
 			}()
 		}},
 		{"Safe Disk Clean", fmt.Sprintf("%.1fG free", math.Max(0, a.info.DiskTotGB-a.info.DiskUsedGB)), ColAmber, func() {
@@ -930,11 +944,16 @@ func (a *App) drawSystemPage() {
 			a.showConfirm("Rotate Root Password?", "Generates a random 12-char password and updates /etc/shadow immediately.", "Generate New", true, func() {
 				pw := GenerateStrongPassword(12)
 				if err := SetRootPassword(pw); err == nil {
+					a.mu.Lock()
 					a.newRootPass = pw
 					a.info.PassChanged = true
+					a.dirty = true
+					a.mu.Unlock()
 					a.showModal("New Root Password", "Write this down now:\n"+pw+"\n\nDisable password login in Panel → Tunnels → SSH.", []modalAction{{label: "I Saved It", primary: true, fn: func() {}}})
+					a.kickRender()
 				} else {
 					a.setToast("Error: "+err.Error(), true)
+					a.kickRender()
 				}
 			})
 		}},
@@ -999,11 +1018,22 @@ func (a *App) drawSystemPage() {
 	DrawGlassCard(c, animBtn.X, animBtn.Y, animBtn.W, animBtn.H, 18, ogCardFill, ogCardBorder)
 	DrawTextCenter(c, animBtn.X+animBtn.W/2, animBtn.Y+41, "Boot Anim", 17, true, ColText)
 	a.addHit(animBtn, func() {
-		RunBootAnim(a.fb, true)
 		a.mu.Lock()
-		a.dirty = true
-		a.lastAct = time.Now()
+		if a.animBusy {
+			a.mu.Unlock()
+			return
+		}
+		a.animBusy = true
 		a.mu.Unlock()
+		go func() {
+			RunBootAnim(a.fb, true)
+			a.mu.Lock()
+			a.animBusy = false
+			a.dirty = true
+			a.lastAct = time.Now()
+			a.mu.Unlock()
+			a.kickRender()
+		}()
 	})
 
 	updBtn := Rect{X: 32 + 2*(triW+12), Y: 900, W: triW, H: 66}
@@ -1080,7 +1110,11 @@ func (a *App) drawSystemPage() {
 		a.openStoragePage()
 	})
 
-	DrawTextCenter(c, a.fb.Width/2, 1106, "Kernel "+a.info.Kernel+"  •  SM-G570F  •  PortixOS "+firstNonEmpty(a.info.OSVersion, "v1.1.0"), 15, false, ColDim)
+	verLine := "PortixOS " + formatVersionWithCodename(a.info.OSVersion, a.info.OSCodename)
+	if a.info.OSPrettyName != "" {
+		verLine = a.info.OSPrettyName
+	}
+	DrawTextCenter(c, a.fb.Width/2, 1106, truncateText("Kernel "+a.info.Kernel+"  •  SM-G570F  •  "+verLine, a.fb.Width-48, 14, false), 14, false, ColDim)
 	DrawTextCenter(c, a.fb.Width/2, 1130, "by Muhammed Hashir M  •  hashir.one", 14, false, ColMuted)
 }
 
@@ -1284,10 +1318,13 @@ func (a *App) openStoragePage() {
 }
 
 func (a *App) refreshStorageAsync() {
+	a.mu.Lock()
+	prev := a.info
+	a.mu.Unlock()
 	go func() {
 		st, stErr := ReadDetailedStorageStatus()
 		devs, _ := ScanStorageDevices()
-		info := ReadFastSysInfo(a.info)
+		info := ReadFastSysInfo(prev)
 		a.mu.Lock()
 		a.info = info
 		if stErr == nil {
@@ -1308,6 +1345,7 @@ func (a *App) runStorageOp(busyMsg, okMsg string, fn func() error) {
 		a.mu.Unlock()
 		return
 	}
+	prev := a.info
 	a.stBusy = true
 	a.stMsg = busyMsg
 	a.dirty = true
@@ -1318,7 +1356,7 @@ func (a *App) runStorageOp(busyMsg, okMsg string, fn func() error) {
 		err := fn()
 		st, stErr := ReadDetailedStorageStatus()
 		devs, _ := ScanStorageDevices()
-		info := RefreshSlowSysInfo(a.info)
+		info := RefreshSlowSysInfo(prev)
 		a.mu.Lock()
 		a.stBusy = false
 		a.info = info
@@ -1445,7 +1483,11 @@ func (a *App) drawStoragePage() {
 		devGB := float64(dev.SizeBytes) / (1 << 30)
 		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogCardFill, ogAccentBd)
 		DrawText(c, stripRect.X+22, stripRect.Y+36, truncateText(fmt.Sprintf("%s · %.1fG (%s)", dev.Dev, devGB, firstNonEmpty(dev.FSType, "raw")), 310, 17, true), 17, true, ColText)
-		DrawText(c, stripRect.X+22, stripRect.Y+68, truncateText(firstNonEmpty(dev.Model, "External microSD"), 300, 14, false), 14, false, ColMuted)
+		devSub := firstNonEmpty(dev.Model, "External microSD")
+		if len(devs) > 1 {
+			devSub += fmt.Sprintf(" (+%d more)", len(devs)-1)
+		}
+		DrawText(c, stripRect.X+22, stripRect.Y+68, truncateText(devSub, 300, 14, false), 14, false, ColMuted)
 
 		fmtBtn := Rect{X: stripRect.X + stripRect.W - 166, Y: stripRect.Y + 20, W: 146, H: 62}
 		DrawGlassCard(c, fmtBtn.X, fmtBtn.Y, fmtBtn.W, fmtBtn.H, 16, color.RGBA{58, 16, 30, 230}, color.RGBA{244, 63, 94, 130})
@@ -1633,12 +1675,50 @@ func (a *App) openUpdatesPage() {
 	a.refreshOTAAsync()
 }
 
+func (a *App) ensureOTAPollerLocked() {
+	if a.otaPollActive {
+		return
+	}
+	a.otaPollActive = true
+	go func() {
+		tk := time.NewTicker(400 * time.Millisecond)
+		defer tk.Stop()
+		for range tk.C {
+			prog := ReadOTAProgress()
+			logs := ReadOTALogTail(6)
+			a.mu.Lock()
+			if prog.Phase != "" {
+				a.otaProg = prog
+				if prog.Detail != "" && (a.otaBusy || prog.Active) {
+					a.otaMsg = prog.Detail
+				}
+			}
+			if len(logs) > 0 {
+				a.otaLogs = logs
+			}
+			keep := a.otaBusy || (a.page == PageUpdates && prog.Active)
+			if !keep {
+				a.otaPollActive = false
+			}
+			a.dirty = true
+			a.mu.Unlock()
+			a.kickRender()
+			if !keep {
+				return
+			}
+		}
+	}()
+}
+
 func (a *App) refreshOTAAsync() {
+	a.mu.Lock()
+	prev := a.info
+	a.mu.Unlock()
 	go func() {
 		st, err := ReadDetailedOTAStatus()
 		prog := ReadOTAProgress()
 		logs := ReadOTALogTail(6)
-		info := ReadFastSysInfo(a.info)
+		info := ReadFastSysInfo(prev)
 		a.mu.Lock()
 		a.info = info
 		a.otaProg = prog
@@ -1647,6 +1727,9 @@ func (a *App) refreshOTAAsync() {
 			a.otaStatus = st
 		} else if !a.otaBusy {
 			a.otaMsg = truncateText(err.Error(), 540, 15, false)
+		}
+		if prog.Active && a.page == PageUpdates {
+			a.ensureOTAPollerLocked()
 		}
 		a.dirty = true
 		a.mu.Unlock()
@@ -1660,45 +1743,17 @@ func (a *App) runOTAOp(busyMsg, okMsg string, fn func() (OTAStatus, error)) {
 		a.mu.Unlock()
 		return
 	}
+	prev := a.info
 	a.otaBusy = true
 	a.otaMsg = busyMsg
 	a.otaProg = OTAProgress{Phase: "checking", Percent: 5, Detail: busyMsg, Active: true}
+	a.ensureOTAPollerLocked()
 	a.dirty = true
 	a.mu.Unlock()
 	a.kickRender()
 
-	// Live progress + log poller (400ms) drives Android-style progress bar smoothly.
-	stopPoll := make(chan struct{})
-	go func() {
-		tk := time.NewTicker(400 * time.Millisecond)
-		defer tk.Stop()
-		for {
-			select {
-			case <-stopPoll:
-				return
-			case <-tk.C:
-				prog := ReadOTAProgress()
-				logs := ReadOTALogTail(6)
-				a.mu.Lock()
-				if prog.Phase != "" {
-					a.otaProg = prog
-					if prog.Detail != "" {
-						a.otaMsg = prog.Detail
-					}
-				}
-				if len(logs) > 0 {
-					a.otaLogs = logs
-				}
-				a.dirty = true
-				a.mu.Unlock()
-				a.kickRender()
-			}
-		}
-	}()
-
 	go func() {
 		st, err := fn()
-		close(stopPoll)
 		if st.Version == "" {
 			if ref, rerr := ReadDetailedOTAStatus(); rerr == nil {
 				st = ref
@@ -1706,7 +1761,7 @@ func (a *App) runOTAOp(busyMsg, okMsg string, fn func() (OTAStatus, error)) {
 		}
 		prog := ReadOTAProgress()
 		logs := ReadOTALogTail(6)
-		info := ReadFastSysInfo(a.info)
+		info := ReadFastSysInfo(prev)
 		a.mu.Lock()
 		a.otaBusy = false
 		a.info = info
@@ -1794,8 +1849,15 @@ func (a *App) drawUpdatesPage() {
 		})
 	}
 
-	curVer := firstNonEmpty(st.Version, si.OSVersion, "v1.1.0")
+	curVer := firstNonEmpty(st.Version, si.OSVersion, defaultOSVersionFallback)
+	curCode := firstNonEmpty(st.Codename, si.OSCodename)
 	latVer := firstNonEmpty(st.Latest, si.OTALatest, curVer)
+	latCode := firstNonEmpty(st.LatestCodename, si.OTALatestCode)
+	if latCode == "" && latVer == curVer {
+		latCode = curCode
+	}
+	curHero := formatVersionWithCodename(curVer, curCode)
+	latHero := formatVersionWithCodename(latVer, latCode)
 	avail := st.Available || si.OTAAvailable
 	channel := firstNonEmpty(st.Channel, "stable")
 	pkgSize := formatOTASize(st.SizeBytes)
@@ -1809,7 +1871,6 @@ func (a *App) drawUpdatesPage() {
 	}
 	DrawGlassCard(c, 32, 138, a.fb.Width-64, 172, 24, ogAccentFill, ogAccentBd)
 	DrawText(c, 56, 172, "INSTALLED", 13, true, ColMuted)
-	DrawText(c, 56, 218, curVer, 34, true, ColText)
 	bpW := MeasureText(badgeTxt, 12, true) + 22
 	DrawPill(c, a.fb.Width-56-bpW, 156, badgeTxt, 12, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
 
@@ -1820,8 +1881,11 @@ func (a *App) drawUpdatesPage() {
 	spW := MeasureText(sigTxt, 12, true) + 20
 	DrawPill(c, a.fb.Width-56-spW, 194, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
 
+	heroMaxW := a.fb.Width - 112 - max(bpW, spW) - 16
+	DrawText(c, 56, 218, truncateText(curHero, max(160, heroMaxW), 32, true), 32, true, ColText)
+
 	FillRoundRect(c, 56, 238, a.fb.Width-112, 1, 0, ogDivider)
-	DrawText(c, 56, 268, "Latest: "+latVer+"  ·  Size: "+pkgSize+"  ·  "+strings.ToUpper(channel), 16, true, ColText)
+	DrawText(c, 56, 268, truncateText("Latest: "+latHero+"  ·  Size: "+pkgSize+"  ·  "+strings.ToUpper(channel), a.fb.Width-112, 15, true), 15, true, ColText)
 	chk := firstNonEmpty(st.CheckedAt, "Not checked yet")
 	if len(chk) > 25 {
 		chk = chk[:25]
@@ -1865,8 +1929,7 @@ func (a *App) drawUpdatesPage() {
 
 	// 4. Android-Style Update Progress Card (y=568..700, H=132)
 	DrawGlassCard(c, 32, 568, a.fb.Width-64, 132, 22, ogCardFill, ogCardBorder)
-	pTitle, pCol := otaPhaseTitle(prog, busy, avail, latVer)
-	DrawText(c, 56, 604, truncateText(pTitle, a.fb.Width-190, 18, true), 18, true, pCol)
+	pTitle, pCol := otaPhaseTitle(prog, busy, avail, latHero)
 	pct := prog.Percent
 	if !busy && prog.Phase == "done" {
 		pct = 100
@@ -1877,6 +1940,8 @@ func (a *App) drawUpdatesPage() {
 	} else if !busy && prog.Phase == "idle" && st.SizeBytes > 0 {
 		pctStr = pkgSize
 	}
+	maxTitleW := a.fb.Width - 112 - MeasureText(pctStr, 18, true) - 20
+	DrawText(c, 56, 604, truncateText(pTitle, max(120, maxTitleW), 18, true), 18, true, pCol)
 	DrawText(c, a.fb.Width-56-MeasureText(pctStr, 18, true), 604, pctStr, 18, true, pCol)
 
 	barX, barY, barW, barH := 56, 624, a.fb.Width-112, 16
@@ -1973,8 +2038,8 @@ func (a *App) drawUpdatesPage() {
 		FillRoundRect(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, bootCyan)
 		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+46, ctaLbl, 20, true, color.RGBA{5, 7, 12, 255})
 		a.addHit(insBtn, func() {
-			a.showConfirm("Install PortixOS "+latVer+"?", "Package size: "+pkgSize+"\nZero-wipe in-place OTA update.\nVerifies Ed25519 + SHA-256, keeps rollback snapshot, and never wipes /var/www, Docker, DBs, or SSH.", "Download & Install", false, func() {
-				a.runOTAOp("Downloading "+latVer+"...", "Updated to "+latVer+"!", func() (OTAStatus, error) {
+			a.showConfirm("Install PortixOS "+latHero+"?", "Package size: "+pkgSize+"\nZero-wipe in-place OTA update.\nVerifies Ed25519 + SHA-256, keeps rollback snapshot, and never wipes /var/www, Docker, DBs, or SSH.", "Download & Install", false, func() {
+				a.runOTAOp("Downloading "+latHero+"...", "Updated to "+latHero+"!", func() (OTAStatus, error) {
 					if err := ApplyOTAUpdate(); err != nil {
 						return OTAStatus{}, err
 					}

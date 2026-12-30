@@ -8,7 +8,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 OUT_WIN="$MODEL_ROOT/out"
-VERSION="${VERSION:-v1.1.2}"
+VERSION="${VERSION:-v1.1.3}"
+EDITION="${EDITION:-Mobile}"
+SERIES="${SERIES:-1.1}"
+CODENAME="${CODENAME:-Nova}"
+PRETTY_NAME="PortixOS ${EDITION} ${SERIES} \"${CODENAME}\" (${VERSION})"
 ALPINE_VER="${ALPINE_VER:-3.21}"
 ALPINE_POINT="${ALPINE_POINT:-3.21.3}"
 MINI_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/releases/aarch64/alpine-minirootfs-${ALPINE_POINT}-aarch64.tar.gz"
@@ -550,7 +554,11 @@ cat > "$WORK/rootfs/etc/motd" <<'EOF'
 EOF
 cat > "$WORK/rootfs/etc/portixos-release" <<EOF
 NAME="PortixOS"
+EDITION="${EDITION}"
+SERIES="${SERIES}"
+CODENAME="${CODENAME}"
 VERSION="${VERSION}"
+PRETTY_NAME="PortixOS ${EDITION} ${SERIES} \\"${CODENAME}\\" (${VERSION})"
 VARIANT="mobile-on5xelte"
 CHANNEL="stable"
 AUTHOR="Muhammed Hashir M (Hashir)"
@@ -563,7 +571,16 @@ cat > "$WORK/rootfs/usr/local/bin/portixos-status" <<'EOF'
 #!/bin/sh
 echo "=== PortixOS (SM-G570F / on5xelte) — by Muhammed Hashir M (hashir.one) ==="
 if [ -r /etc/portixos-release ]; then
-  echo "Version: $(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  _pname="$(awk -F= '/^PRETTY_NAME=/{ sub(/^[^=]*=/,""); gsub(/^"|"$/,""); gsub(/\\"/,"\""); print; exit }' /etc/portixos-release)"
+  _ver="$(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  _code="$(awk -F= '/^CODENAME=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  if [ -n "$_pname" ]; then
+    echo "Release: $_pname"
+  elif [ -n "$_code" ]; then
+    echo "Version: $_ver \"$_code\""
+  else
+    echo "Version: $_ver"
+  fi
 fi
 echo "Kernel : $(uname -r) ($(uname -m))"
 echo "Uptime : $(uptime)"
@@ -584,7 +601,7 @@ fi
 echo "Network:"
 ip -4 -brief addr show 2>/dev/null || ip -4 addr show | grep inet
 echo "Services:"
-for s in sshd nginx php-fpm83 mariadb portix portix-panel-tunnel portix-apps-tunnel containerd-fuse-overlayfs containerd docker; do
+for s in sshd nginx php-fpm84 php-fpm83 mariadb portix portix-panel-tunnel portix-apps-tunnel containerd-fuse-overlayfs containerd docker; do
   if [ -x "/etc/init.d/$s" ]; then
     st="$(rc-service "$s" status 2>/dev/null | awk -F: '{gsub(/^ +/,"",$2); print $2}' | head -n 1)"
     printf "  %-26s %s\n" "$s" "${st:-unknown}"

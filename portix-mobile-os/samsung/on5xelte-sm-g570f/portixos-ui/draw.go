@@ -439,14 +439,17 @@ func truncateText(s string, maxPx, size int, bold bool) string {
 		return s
 	}
 	runes := []rune(s)
-	for len(runes) > 3 {
+	for len(runes) > 1 {
 		runes = runes[:len(runes)-1]
 		cand := string(runes) + "..."
 		if MeasureText(cand, size, bold) <= maxPx {
 			return cand
 		}
 	}
-	return s
+	if MeasureText("...", size, bold) <= maxPx {
+		return "..."
+	}
+	return string(runes[:min(len(runes), 1)])
 }
 
 func FillDimOverlay(dst *image.RGBA, alpha uint8) {

@@ -143,11 +143,15 @@ type App struct {
 	stMsg     string
 
 	// In-place OTA Updater state (PageUpdates)
-	otaStatus OTAStatus
-	otaProg   OTAProgress
-	otaLogs   []string
-	otaBusy   bool
-	otaMsg    string
+	otaStatus     OTAStatus
+	otaProg       OTAProgress
+	otaLogs       []string
+	otaBusy       bool
+	otaPollActive bool
+	otaMsg        string
+
+	// Set while preview Boot Anim goroutine owns fb.Canvas
+	animBusy bool
 
 	// Transient toast
 	toast    string
@@ -322,15 +326,19 @@ func (a *App) connectSelectedWifi() {
 	a.dirty = true
 	a.mu.Unlock()
 
+	a.mu.Lock()
+	prevInfo := a.info
+	a.mu.Unlock()
 	go func() {
 		ip, err := ConnectWifi(ssid, pass)
-		info := RefreshSlowSysInfo(a.info)
+		info := RefreshSlowSysInfo(prevInfo)
 		a.mu.Lock()
 		a.connecting = false
 		if err != nil {
 			a.wifiErr = err.Error()
 			a.dirty = true
 			a.mu.Unlock()
+			a.kickRender()
 			return
 		}
 		a.wifiErr = ""
@@ -345,6 +353,7 @@ func (a *App) connectSelectedWifi() {
 		}
 		a.dirty = true
 		a.mu.Unlock()
+		a.kickRender()
 	}()
 }
 
@@ -426,7 +435,7 @@ func (a *App) Run() {
 		if a.wizardMode && (timeoutSec == 0 || timeoutSec < 120) {
 			timeoutSec = 120
 		}
-		if a.awake && timeoutSec > 0 && time.Since(a.lastAct) > time.Duration(timeoutSec)*time.Second {
+		if a.awake && !a.animBusy && timeoutSec > 0 && time.Since(a.lastAct) > time.Duration(timeoutSec)*time.Second {
 			a.awake = false
 			a.fb.Sleep()
 		}
@@ -477,7 +486,7 @@ func (a *App) Run() {
 		}
 
 		wantAmbient := hudAmbient && (lastHUDDraw.IsZero() || now.Sub(lastHUDDraw) >= 60*time.Millisecond)
-		shouldRender := a.awake && (a.dirty || forceImmediate || transitioning || wantAmbient)
+		shouldRender := a.awake && !a.animBusy && (a.dirty || forceImmediate || transitioning || wantAmbient)
 		if shouldRender {
 			a.dirty = false
 			if a.page == PageHUD {
@@ -562,9 +571,13 @@ func (a *App) handleEvent(ev InputEvent) {
 	}
 
 	a.lastAct = time.Now()
+	if a.animBusy {
+		a.mu.Unlock()
+		return
+	}
 	switch ev.Kind {
 	case EventKeyPower:
-		if !a.connecting && !a.stackBusy {
+		if !a.connecting && !a.stackBusy && !a.otaBusy && !a.stBusy {
 			a.awake = false
 			a.fb.Sleep()
 		}
@@ -711,7 +724,18 @@ func (a *App) drawModal() {
 	btnH := 70
 	gap := 14
 	bodyLines := wrapText(a.modal.body, mw-68, 19, false, 8)
+	// Clamp modal height so bottom sheet always fits cleanly inside viewport height.
+	maxBodyLines := (a.fb.Height - 210 - len(a.modal.actions)*(btnH+gap)) / 30
+	if maxBodyLines < 1 {
+		maxBodyLines = 1
+	}
+	if len(bodyLines) > maxBodyLines {
+		bodyLines = wrapText(a.modal.body, mw-68, 19, false, maxBodyLines)
+	}
 	mh := 152 + len(bodyLines)*30 + len(a.modal.actions)*(btnH+gap)
+	if mh > a.fb.Height-36 {
+		mh = a.fb.Height - 36
+	}
 	mx := 18
 	targetY := a.fb.Height - mh - 20
 	my := targetY + int((1.0-slide)*float64(mh+40))
@@ -810,14 +834,18 @@ func (a *App) drawWelcome() {
 	DrawPortixEmblem(c, cx, 265, 144)
 
 	DrawTextCenter(c, cx, 400, "Welcome to PortixOS", 42, true, ColText)
-	DrawTextCenter(c, cx, 444, "First-Time Server Setup Wizard", 22, false, ColMuted)
+	welcomeSub := "First-Time Server Setup Wizard"
+	if a.info.OSCodename != "" {
+		welcomeSub = formatVersionWithCodename(a.info.OSVersion, a.info.OSCodename) + "  •  Setup Wizard"
+	}
+	DrawTextCenter(c, cx, 444, truncateText(welcomeSub, a.fb.Width-80, 22, false), 22, false, ColMuted)
 
 	specs := [][2]string{
 		{"Device", "Samsung SM-G570F  (Exynos 7570 • 4c)"},
 		{"Kernel", "Linux " + a.info.Kernel + "  •  aarch64"},
 		{"Memory", fmt.Sprintf("%d MB RAM  +  %d MB zram swap", a.info.MemTotalMB, a.info.SwapTotMB)},
-		{"Storage", fmt.Sprintf("%.1f GB free of %.1f GB", a.info.DiskTotGB-a.info.DiskUsedGB, a.info.DiskTotGB)},
-		{"Containers", "Native Docker 27.3.1  (cgroup v1)"},
+		{"Storage", fmt.Sprintf("%.1f GB free of %.1f GB", math.Max(0, a.info.DiskTotGB-a.info.DiskUsedGB), a.info.DiskTotGB)},
+		{"Containers", "Native Docker (cgroup v1)"},
 	}
 	DrawGlassCard(c, 40, 500, a.fb.Width-80, 310, 24, ColSurface, ColBorder)
 	for i, sp := range specs {
@@ -879,9 +907,13 @@ func (a *App) drawWifiList() {
 	}
 	startIdx := a.wifiPage * perPage
 
-	if len(a.networks) == 0 && !a.scanning {
+	if len(a.networks) == 0 {
 		DrawGlassCard(c, 40, y, a.fb.Width-80, 120, 20, ColSurface, ColBorderDim)
-		DrawTextCenter(c, a.fb.Width/2, y+68, "No networks yet — tap Rescan", 21, false, ColMuted)
+		emptyMsg := "No networks yet — tap Rescan"
+		if a.scanning {
+			emptyMsg = "Scanning 2.4 GHz networks..."
+		}
+		DrawTextCenter(c, a.fb.Width/2, y+68, emptyMsg, 21, false, ColMuted)
 	}
 	for i := startIdx; i < len(a.networks) && i < startIdx+perPage; i++ {
 		netw := a.networks[i]
@@ -915,9 +947,19 @@ func (a *App) drawWifiList() {
 			ssidCopy := netw.SSID
 			a.addHit(Rect{r.X + r.W - 134, r.Y + 20, 118, 60}, func() {
 				a.showConfirm("Forget Wi-Fi?", "Disconnect from "+ssidCopy+" and remove saved credentials?", "Forget", true, func() {
-					_ = ForgetWifi()
-					a.info = RefreshSlowSysInfo(a.info)
-					a.setToast("Disconnected from "+ssidCopy, false)
+					a.mu.Lock()
+					prev := a.info
+					a.mu.Unlock()
+					go func() {
+						_ = ForgetWifi()
+						info := RefreshSlowSysInfo(prev)
+						a.mu.Lock()
+						a.info = info
+						a.setToastLocked("Disconnected from "+ssidCopy, false)
+						a.dirty = true
+						a.mu.Unlock()
+						a.kickRender()
+					}()
 				})
 			})
 		} else {
@@ -944,34 +986,65 @@ func (a *App) drawWifiList() {
 	if totalPages > 1 {
 		py := 896
 		prevB := Rect{X: 40, Y: py, W: 150, H: 52}
-		DrawButton(c, prevB, "← Prev", 18, false, false)
-		a.addHit(prevB, func() {
-			if a.wifiPage > 0 {
-				a.wifiPage--
-			}
-		})
+		if a.wifiPage > 0 {
+			DrawButton(c, prevB, "← Prev", 18, false, false)
+			a.addHit(prevB, func() {
+				a.mu.Lock()
+				if a.wifiPage > 0 {
+					a.wifiPage--
+					a.dirty = true
+				}
+				a.mu.Unlock()
+			})
+		} else {
+			DrawGlassCard(c, prevB.X, prevB.Y, prevB.W, prevB.H, prevB.H/3, ColSurface, ColBorderDim)
+			DrawTextCenter(c, prevB.X+prevB.W/2, prevB.Y+prevB.H/2+6, "← Prev", 18, false, ColDim)
+		}
 		DrawTextCenter(c, a.fb.Width/2, py+34, fmt.Sprintf("Page %d / %d", a.wifiPage+1, totalPages), 18, false, ColMuted)
 		nextB := Rect{X: a.fb.Width - 190, Y: py, W: 150, H: 52}
-		DrawButton(c, nextB, "Next →", 18, false, false)
-		a.addHit(nextB, func() {
-			if a.wifiPage < totalPages-1 {
-				a.wifiPage++
-			}
-		})
+		if a.wifiPage < totalPages-1 {
+			DrawButton(c, nextB, "Next →", 18, false, false)
+			a.addHit(nextB, func() {
+				a.mu.Lock()
+				if a.wifiPage < totalPages-1 {
+					a.wifiPage++
+					a.dirty = true
+				}
+				a.mu.Unlock()
+			})
+		} else {
+			DrawGlassCard(c, nextB.X, nextB.Y, nextB.W, nextB.H, nextB.H/3, ColSurface, ColBorderDim)
+			DrawTextCenter(c, nextB.X+nextB.W/2, nextB.Y+nextB.H/2+6, "Next →", 18, false, ColDim)
+		}
 	}
 
 	if a.wizardMode {
 		backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: (a.fb.Width - 100) / 2, H: 70}
 		DrawButton(c, backBtn, "← Back", 21, false, false)
-		a.addHit(backBtn, func() { a.page = PageWelcome })
+		a.addHit(backBtn, func() {
+			a.mu.Lock()
+			a.page = PageWelcome
+			a.dirty = true
+			a.mu.Unlock()
+		})
 
 		nextBtn := Rect{X: backBtn.X + backBtn.W + 20, Y: a.fb.Height - 108, W: backBtn.W, H: 70}
 		DrawButton(c, nextBtn, "Skip / Next →", 21, true, false)
-		a.addHit(nextBtn, func() { a.page = PageSecurity })
+		a.addHit(nextBtn, func() {
+			a.mu.Lock()
+			a.page = PageSecurity
+			a.dirty = true
+			a.mu.Unlock()
+		})
 	} else {
 		backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: a.fb.Width - 80, H: 70}
 		DrawButton(c, backBtn, "← Back to System", 21, false, false)
-		a.addHit(backBtn, func() { a.page = PageSystem })
+		a.addHit(backBtn, func() {
+			a.mu.Lock()
+			a.page = PageSystem
+			a.dirty = true
+			a.mu.Unlock()
+		})
 	}
 }
 
@@ -998,7 +1071,12 @@ func (a *App) drawWifiPassword() {
 		eyeLbl = "Hide"
 	}
 	DrawButton(c, eyeBtn, eyeLbl, 18, false, false)
-	a.addHit(eyeBtn, func() { a.showPass = !a.showPass })
+	a.addHit(eyeBtn, func() {
+		a.mu.Lock()
+		a.showPass = !a.showPass
+		a.dirty = true
+		a.mu.Unlock()
+	})
 
 	if a.wifiErr != "" {
 		col := ColRose
@@ -1011,9 +1089,12 @@ func (a *App) drawWifiPassword() {
 	cancelBtn := Rect{X: 40, Y: 332, W: 210, H: 66}
 	DrawButton(c, cancelBtn, "← Back", 20, false, false)
 	a.addHit(cancelBtn, func() {
+		a.mu.Lock()
 		if !a.connecting {
 			a.page = PageWifiList
+			a.dirty = true
 		}
+		a.mu.Unlock()
 	})
 
 	connBtn := Rect{X: 270, Y: 332, W: a.fb.Width - 310, H: 66}
@@ -1077,7 +1158,9 @@ func (a *App) drawKeyboard(startY int) {
 			DrawTextCenter(c, r.X+r.W/2, r.Y+r.H/2+fs/3, label, fs, isSpec, col)
 			k := label
 			a.addHit(r, func() {
+				a.mu.Lock()
 				if a.connecting {
+					a.mu.Unlock()
 					return
 				}
 				switch k {
@@ -1097,6 +1180,8 @@ func (a *App) drawKeyboard(startY int) {
 				default:
 					a.passInput += k
 				}
+				a.dirty = true
+				a.mu.Unlock()
 			})
 		}
 	}
@@ -1104,17 +1189,23 @@ func (a *App) drawKeyboard(startY int) {
 	clearBtn := Rect{X: 20, Y: by, W: 140, H: 84}
 	DrawButton(c, clearBtn, "Clear", 20, false, true)
 	a.addHit(clearBtn, func() {
+		a.mu.Lock()
 		if !a.connecting {
 			a.passInput = ""
+			a.dirty = true
 		}
+		a.mu.Unlock()
 	})
 
 	spaceBtn := Rect{X: 170, Y: by, W: 370, H: 84}
 	DrawButton(c, spaceBtn, "Space", 20, false, false)
 	a.addHit(spaceBtn, func() {
+		a.mu.Lock()
 		if !a.connecting {
 			a.passInput += " "
+			a.dirty = true
 		}
+		a.mu.Unlock()
 	})
 
 	okBtn := Rect{X: 550, Y: by, W: 150, H: 84}
@@ -1150,7 +1241,9 @@ func (a *App) drawSecurity() {
 	DrawButton(c, genBtn, "Generate Strong Random Password", 22, false, false)
 	a.addHit(genBtn, func() {
 		pw := GenerateStrongPassword(12)
-		if err := SetRootPassword(pw); err == nil {
+		err := SetRootPassword(pw)
+		a.mu.Lock()
+		if err == nil {
 			a.newRootPass = pw
 			a.passSaved = true
 			a.info.PassChanged = true
@@ -1158,6 +1251,8 @@ func (a *App) drawSecurity() {
 		} else {
 			a.secMsg = "Error: " + err.Error()
 		}
+		a.dirty = true
+		a.mu.Unlock()
 	})
 
 	DrawGlassCard(c, 40, 616, a.fb.Width-80, 180, 20, ColSurface, ColBorderDim)
@@ -1167,13 +1262,29 @@ func (a *App) drawSecurity() {
 
 	backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: (a.fb.Width - 100) / 2, H: 70}
 	DrawButton(c, backBtn, "← Back", 21, false, false)
-	a.addHit(backBtn, func() { a.page = PageWifiList })
+	a.addHit(backBtn, func() {
+		a.mu.Lock()
+		a.page = PageWifiList
+		a.dirty = true
+		a.mu.Unlock()
+	})
 
 	nextBtn := Rect{X: backBtn.X + backBtn.W + 20, Y: a.fb.Height - 108, W: backBtn.W, H: 70}
 	DrawButton(c, nextBtn, "Next: Services →", 21, true, false)
 	a.addHit(nextBtn, func() {
-		a.info = RefreshSlowSysInfo(a.info)
+		a.mu.Lock()
+		prev := a.info
 		a.page = PageStack
+		a.dirty = true
+		a.mu.Unlock()
+		go func() {
+			info := RefreshSlowSysInfo(prev)
+			a.mu.Lock()
+			a.info = info
+			a.dirty = true
+			a.mu.Unlock()
+			a.kickRender()
+		}()
 	})
 }
 
@@ -1183,6 +1294,7 @@ func (a *App) triggerStack(action, label string) {
 		a.mu.Unlock()
 		return
 	}
+	prev := a.info
 	a.stackBusy = true
 	a.stackMsg = label + "..."
 	a.dirty = true
@@ -1190,7 +1302,7 @@ func (a *App) triggerStack(action, label string) {
 
 	go func() {
 		err := RunStackAction(action)
-		info := RefreshSlowSysInfo(a.info)
+		info := RefreshSlowSysInfo(prev)
 		a.mu.Lock()
 		a.stackBusy = false
 		if err != nil {
@@ -1203,6 +1315,7 @@ func (a *App) triggerStack(action, label string) {
 		a.info = info
 		a.dirty = true
 		a.mu.Unlock()
+		a.kickRender()
 	}()
 }
 
@@ -1220,16 +1333,18 @@ func (a *App) drawStack() {
 	DrawText(c, 40, 154, truncateText(sub, a.fb.Width-80, 18, false), 18, false, ColCyan)
 
 	si := a.info
+	phpTitle := firstNonEmpty(si.PHPLabel, "PHP FPM")
+	phpDesc := firstNonEmpty(si.PHPUnit, "php-fpm") + " + Composer"
 	items := []struct {
 		title  string
 		desc   string
 		active bool
 		action string
 	}{
-		{"Nginx 1.26", "Reverse proxy & PHP vhosts", si.SvcNginx, "install-web"},
-		{"PHP 8.3 FPM", "php8.3-fpm.sock + Composer", si.SvcPHP, "install-web"},
-		{"MariaDB 11.4", "MySQL server (127.0.0.1:3306)", si.SvcMariaDB, "install-db"},
-		{"phpMyAdmin 5.2", "Web DB manager (/usr/share/phpmyadmin)", si.HasPMA, "install-pma"},
+		{"Nginx", "Reverse proxy & PHP vhosts", si.SvcNginx, "install-web"},
+		{phpTitle, phpDesc, si.SvcPHP, "install-web"},
+		{"MariaDB", "MySQL server (127.0.0.1:3306)", si.SvcMariaDB, "install-db"},
+		{"phpMyAdmin", "Web DB manager (/usr/share/phpmyadmin)", si.HasPMA, "install-pma"},
 	}
 
 	y := 196
@@ -1264,27 +1379,51 @@ func (a *App) drawStack() {
 	allLbl := "Install All Missing Services"
 	if a.stackBusy {
 		allLbl = "Working... please wait"
+		DrawGlassCard(c, allBtn.X, allBtn.Y, allBtn.W, allBtn.H, allBtn.H/3, ColSurface, ColBorderDim)
+		DrawTextCenter(c, allBtn.X+allBtn.W/2, allBtn.Y+allBtn.H/2+7, allLbl, 22, false, ColDim)
+	} else {
+		DrawButton(c, allBtn, allLbl, 22, false, false)
+		a.addHit(allBtn, func() { a.triggerStack("install-all", "Full stack setup") })
 	}
-	DrawButton(c, allBtn, allLbl, 22, false, false)
-	a.addHit(allBtn, func() { a.triggerStack("install-all", "Full stack setup") })
 
 	if a.wizardMode {
 		backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: (a.fb.Width - 100) / 2, H: 70}
 		DrawButton(c, backBtn, "← Back", 21, false, false)
-		a.addHit(backBtn, func() { a.page = PageSecurity })
+		a.addHit(backBtn, func() {
+			a.mu.Lock()
+			a.page = PageSecurity
+			a.dirty = true
+			a.mu.Unlock()
+		})
 
 		nextBtn := Rect{X: backBtn.X + backBtn.W + 20, Y: a.fb.Height - 108, W: backBtn.W, H: 70}
 		DrawButton(c, nextBtn, "Finish Setup →", 22, true, false)
 		a.addHit(nextBtn, func() {
 			_ = os.MkdirAll("/etc/portix", 0755)
 			_ = os.WriteFile(setupDoneFile, []byte(time.Now().Format(time.RFC3339)+"\n"), 0644)
-			a.info = RefreshSlowSysInfo(a.info)
+			a.mu.Lock()
+			prev := a.info
 			a.page = PageSummary
+			a.dirty = true
+			a.mu.Unlock()
+			go func() {
+				info := RefreshSlowSysInfo(prev)
+				a.mu.Lock()
+				a.info = info
+				a.dirty = true
+				a.mu.Unlock()
+				a.kickRender()
+			}()
 		})
 	} else {
 		backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: a.fb.Width - 80, H: 70}
 		DrawButton(c, backBtn, "← Back to Services", 21, true, false)
-		a.addHit(backBtn, func() { a.page = PageServices })
+		a.addHit(backBtn, func() {
+			a.mu.Lock()
+			a.page = PageServices
+			a.dirty = true
+			a.mu.Unlock()
+		})
 	}
 }
 
@@ -1296,7 +1435,11 @@ func (a *App) drawSummary() {
 	DrawTextCenter(c, cx, 228, "✓", 56, true, color.RGBA{6, 9, 15, 255})
 
 	DrawTextCenter(c, cx, 326, "PortixOS Is Ready!", 40, true, ColText)
-	DrawTextCenter(c, cx, 366, "Your J5 Prime server is live", 21, false, ColMuted)
+	sumSub := "Your J5 Prime server is live"
+	if a.info.OSCodename != "" {
+		sumSub = formatVersionWithCodename(a.info.OSVersion, a.info.OSCodename) + "  •  Server is live"
+	}
+	DrawTextCenter(c, cx, 366, truncateText(sumSub, a.fb.Width-80, 21, false), 21, false, ColMuted)
 
 	ip := firstNonEmpty(a.info.WifiIP, a.info.USBIP, "172.16.42.1")
 	panelURL := "http://" + ip + ":8443/setup"
@@ -1317,7 +1460,7 @@ func (a *App) drawSummary() {
 		{"USB IP", firstNonEmpty(a.info.USBIP, "172.16.42.1")},
 		{"Web Panel", panelURL},
 		{"SSH", sshStr},
-		{"Docker", boolLabel(a.info.SvcDocker, "27.3.1 Active", "Stopped")},
+		{"Docker", boolLabel(a.info.SvcDocker, "Active", "Stopped")},
 	}
 	DrawGlassCard(c, 40, 414, a.fb.Width-80, 380, 24, ColSurface, ColBorder)
 	for i, rw := range rows {
@@ -1338,23 +1481,28 @@ func (a *App) drawSummary() {
 
 	if a.newRootPass != "" {
 		DrawGlassCard(c, 40, 824, a.fb.Width-80, 84, 18, color.RGBA{10, 46, 36, 220}, bootEmerald)
-		DrawTextCenter(c, cx, 876, "Root Pass: "+a.newRootPass, 24, true, bootEmerald)
+		DrawTextCenter(c, cx, 876, truncateText("Root Pass: "+a.newRootPass, a.fb.Width-120, 24, true), 24, true, bootEmerald)
 	}
 
 	hudBtn := Rect{X: 48, Y: 950, W: a.fb.Width - 96, H: 84}
 	DrawButton(c, hudBtn, "Open Live Status HUD", 24, true, false)
 	a.addHit(hudBtn, func() {
+		a.mu.Lock()
 		a.wizardMode = false
 		a.page = PageHUD
+		a.dirty = true
+		a.mu.Unlock()
 	})
 
 	sleepBtn := Rect{X: 48, Y: 1054, W: a.fb.Width - 96, H: 66}
 	DrawButton(c, sleepBtn, "Sleep Screen (Keep Server On)", 20, false, false)
 	a.addHit(sleepBtn, func() {
+		a.mu.Lock()
 		a.wizardMode = false
 		a.page = PageHUD
 		a.awake = false
 		a.fb.Sleep()
+		a.mu.Unlock()
 	})
 }
 

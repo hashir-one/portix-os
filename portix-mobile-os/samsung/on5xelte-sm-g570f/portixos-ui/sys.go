@@ -149,8 +149,13 @@ type SysInfo struct {
 	Hostname        string
 	Kernel          string
 	OSVersion       string
+	OSCodename      string
+	OSPrettyName    string
 	OTAAvailable    bool
 	OTALatest       string
+	OTALatestCode   string
+	PHPUnit         string
+	PHPLabel        string
 	Uptime          string
 	LoadAvg         string
 	CPUPct          float64
@@ -292,7 +297,8 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		si.Kernel = strings.TrimSpace(string(b))
 	}
-	si.OSVersion, si.OTAAvailable, si.OTALatest = ReadFastOTAInfo()
+	si.OSVersion, si.OSCodename, si.OSPrettyName, si.OTAAvailable, si.OTALatest, si.OTALatestCode = ReadFastOTAInfo()
+	si.PHPUnit, si.PHPLabel = detectInstalledPHP()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		fields := strings.Fields(string(b))
 		if len(fields) > 0 {
@@ -497,7 +503,7 @@ func RefreshSlowSysInfo(si SysInfo) SysInfo {
 	si.SvcDocker = isSvcActive("docker")
 	si.SvcSSHD = isSvcActive("sshd")
 	si.SvcNginx = isSvcActive("nginx")
-	si.SvcPHP = isSvcActive("php-fpm83")
+	si.PHPUnit, si.PHPLabel, si.SvcPHP = detectActivePHP()
 	si.SvcMariaDB = isSvcActive("mariadb")
 	si.SvcFail2ban = isSvcActive("fail2ban")
 
@@ -539,7 +545,7 @@ func ReadSysInfo() SysInfo {
 func ControlService(svcName, action string) error {
 	allowedSvc := map[string]bool{
 		"portix": true, "portix-panel-tunnel": true, "portix-apps-tunnel": true,
-		"docker": true, "nginx": true, "php-fpm83": true, "mariadb": true,
+		"docker": true, "nginx": true, "php-fpm83": true, "php-fpm84": true, "mariadb": true,
 		"sshd": true, "fail2ban": true,
 	}
 	allowedAct := map[string]bool{"start": true, "stop": true, "restart": true}
@@ -757,7 +763,28 @@ func ifaceIPv4(name string) string {
 	return ""
 }
 
+func detectInstalledPHP() (unit, label string) {
+	// Prefer PHP 8.4 when present; fall back cleanly to PHP 8.3.
+	if _, err := os.Stat("/etc/init.d/php-fpm84"); err == nil {
+		return "php-fpm84", "PHP 8.4 FPM"
+	}
+	return "php-fpm83", "PHP 8.3 FPM"
+}
+
+func detectActivePHP() (unit, label string, active bool) {
+	if _, err := os.Stat("/etc/init.d/php-fpm84"); err == nil && isSvcActive("php-fpm84") {
+		return "php-fpm84", "PHP 8.4 FPM", true
+	}
+	if _, err := os.Stat("/etc/init.d/php-fpm83"); err == nil && isSvcActive("php-fpm83") {
+		return "php-fpm83", "PHP 8.3 FPM", true
+	}
+	u, l := detectInstalledPHP()
+	return u, l, false
+}
+
 func isSvcActive(name string) bool {
+
+
 	return exec.Command("rc-service", name, "status").Run() == nil
 }
 

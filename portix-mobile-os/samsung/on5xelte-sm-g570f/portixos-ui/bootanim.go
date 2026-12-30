@@ -474,8 +474,13 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	wmPaths := buildWordmarkPaths(wmX, wmY, wmScale)
 	wmDelays := []float64{2.05, 2.24, 2.43, 2.72, 2.66, 2.86, 2.94, 3.12, 3.26}
 	wmBaked := make([]bool, len(wmPaths))
-	// Pre-bake version & author footer onto staticCanvas once.
-	DrawTextCenter(staticCanvas, int(cx), h-56, "PORTIX OS 1.0  •  by Muhammed Hashir M", 15, false, bootVer)
+	// Pre-bake version, codename & author footer onto staticCanvas once.
+	ri := ReadReleaseInfo()
+	bootTitle := "PORTIX OS " + formatVersionWithCodename(ri.Version, ri.Codename)
+	if ri.PrettyName != "" {
+		bootTitle = ri.PrettyName
+	}
+	DrawTextCenter(staticCanvas, int(cx), h-56, truncateText(bootTitle+"  •  by Muhammed Hashir M", w-40, 14, false), 14, false, bootVer)
 	DrawTextCenter(staticCanvas, int(cx), h-32, "hashir.one  •  github.com/hashir-one/portix-os", 14, false, bootTag)
 
 	type streamDef struct{ cosA, sinA, delay float64 }
@@ -494,8 +499,8 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	}{
 		{0.0, 0.08, "Loading kernel modules"},
 		{1.5, 0.24, "Bringing up network"},
-		{3.1, 0.48, "Starting Docker 27.3"},
-		{4.7, 0.66, "Starting PHP 8.3 & Nginx"},
+		{3.1, 0.48, "Starting Docker Engine"},
+		{4.7, 0.66, "Starting PHP-FPM & Nginx"},
 		{6.3, 0.84, "Connecting Cloudflare Tunnel"},
 		{7.8, 0.96, "Starting Portix web panel"},
 		{9.1, 1.00, ""},
@@ -520,7 +525,7 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 				ls := [5]bool{
 					ifaceIPv4("wlan0") != "" || ifaceIPv4("rndis0") != "",
 					isSvcActive("docker"),
-					isSvcActive("php-fpm83") || isSvcActive("nginx"),
+					isSvcActive("php-fpm84") || isSvcActive("php-fpm83") || isSvcActive("nginx"),
 					isSvcActive("portix-panel-tunnel"),
 					isSvcActive("portix"),
 				}

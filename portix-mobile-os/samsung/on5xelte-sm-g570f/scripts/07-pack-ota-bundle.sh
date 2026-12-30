@@ -9,9 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.2}"
+VERSION="${VERSION:-v1.1.3}"
+EDITION="${EDITION:-Mobile}"
+SERIES="${SERIES:-1.1}"
+CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-Android-style Updates screen with live download progress bar, MB/MB package size, percentage, and live OTA log viewer, plus Web UI live deploy logs/timer, quiet-build heartbeat, and threaded fuse-overlayfs fixes.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.3: Celestial codenames across OS, HUD and Web Panel, full portixos-ui race and layout fixes, SIGPIPE-safe OTA restarts, dynamic PHP 8.4/8.3 detection, and LF line-ending guard.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -57,7 +60,16 @@ cat > "$STAGE/usr/local/bin/portixos-status" <<'EOF'
 #!/bin/sh
 echo "=== PortixOS (SM-G570F / on5xelte) — by Muhammed Hashir M (hashir.one) ==="
 if [ -r /etc/portixos-release ]; then
-  echo "Version: $(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  _pname="$(awk -F= '/^PRETTY_NAME=/{ sub(/^[^=]*=/,""); gsub(/^"|"$/,""); gsub(/\\"/,"\""); print; exit }' /etc/portixos-release)"
+  _ver="$(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  _code="$(awk -F= '/^CODENAME=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+  if [ -n "$_pname" ]; then
+    echo "Release: $_pname"
+  elif [ -n "$_code" ]; then
+    echo "Version: $_ver \"$_code\""
+  else
+    echo "Version: $_ver"
+  fi
 fi
 echo "Kernel : $(uname -r) ($(uname -m))"
 echo "Uptime : $(uptime)"
@@ -78,7 +90,7 @@ fi
 echo "Network:"
 ip -4 -brief addr show 2>/dev/null || ip -4 addr show | grep inet
 echo "Services:"
-for s in sshd nginx php-fpm83 mariadb portix portix-panel-tunnel portix-apps-tunnel containerd-fuse-overlayfs containerd docker; do
+for s in sshd nginx php-fpm84 php-fpm83 mariadb portix portix-panel-tunnel portix-apps-tunnel containerd-fuse-overlayfs containerd docker; do
   if [ -x "/etc/init.d/$s" ]; then
     st="$(rc-service "$s" status 2>/dev/null | awk -F: '{gsub(/^ +/,"",$2); print $2}' | head -n 1)"
     printf "  %-26s %s\n" "$s" "${st:-unknown}"
@@ -109,7 +121,11 @@ chmod 0755 "$STAGE/etc/periodic/daily/portixos-ota-check"
 
 cat > "$STAGE/etc/portixos-release" <<EOF
 NAME="PortixOS"
+EDITION="${EDITION}"
+SERIES="${SERIES}"
+CODENAME="${CODENAME}"
 VERSION="${VERSION}"
+PRETTY_NAME="PortixOS ${EDITION} ${SERIES} \\"${CODENAME}\\" (${VERSION})"
 VARIANT="mobile-on5xelte"
 CHANNEL="stable"
 BUILD_DATE="${BUILD_DATE}"
@@ -244,9 +260,12 @@ SIZE="$(wc -c < "$REL_DIR/$BUNDLE_NAME" | tr -d ' ')"
 DL_URL="https://github.com/${REPO}/releases/download/${VERSION}/${BUNDLE_NAME}"
 NOTES_ESC="$(printf '%s' "$NOTES" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 
+CODENAME_ESC="$(printf '%s' "$CODENAME" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+
 cat > "$REL_DIR/ota-manifest.json" <<EOF
 {
   "version": "${VERSION}",
+  "codename": "${CODENAME_ESC}",
   "variant": "mobile-on5xelte",
   "channel": "stable",
   "built_at": "${BUILD_DATE}",

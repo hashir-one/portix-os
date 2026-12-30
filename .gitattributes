@@ -1,0 +1,6 @@
+# Keep shell scripts, OpenRC init scripts, and config templates LF-only for BusyBox ash.
+*.sh text eol=lf
+*.initd text eol=lf
+*.start text eol=lf
+*.conf text eol=lf
+*.pem text eol=lf

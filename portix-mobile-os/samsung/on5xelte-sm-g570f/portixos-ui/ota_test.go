@@ -7,14 +7,28 @@ import (
 
 func TestParseReleaseVersion(t *testing.T) {
 	raw := `NAME="PortixOS"
-VERSION="v1.1.0"
+EDITION="Mobile"
+SERIES="1.1"
+CODENAME="Nova"
+VERSION="v1.1.3"
+PRETTY_NAME="PortixOS Mobile 1.1 \"Nova\" (v1.1.3)"
 VARIANT="mobile-on5xelte"
 `
-	if got := parseReleaseVersion(raw); got != "v1.1.0" {
-		t.Fatalf("got %q want v1.1.0", got)
+	ri := parseReleaseInfo(raw)
+	if ri.Version != "v1.1.3" || ri.Codename != "Nova" || ri.PrettyName != `PortixOS Mobile 1.1 "Nova" (v1.1.3)` {
+		t.Fatalf("unexpected release info: %+v", ri)
 	}
-	if got := parseReleaseVersion("NAME=\"PortixOS\"\n"); got != "v1.0.3" {
-		t.Fatalf("expected fallback v1.0.3, got %q", got)
+	if got := parseReleaseVersion(raw); got != "v1.1.3" {
+		t.Fatalf("got %q want v1.1.3", got)
+	}
+	if got := parseReleaseVersion("NAME=\"PortixOS\"\n"); got != defaultOSVersionFallback {
+		t.Fatalf("expected fallback %q, got %q", defaultOSVersionFallback, got)
+	}
+	if got := formatVersionWithCodename("v1.1.3", "Nova"); got != `v1.1.3 "Nova"` {
+		t.Fatalf("unexpected formatted label: %q", got)
+	}
+	if got := formatVersionWithCodename("v1.1.2", ""); got != "v1.1.2" {
+		t.Fatalf("unexpected codename-less label: %q", got)
 	}
 }
 
@@ -36,12 +50,12 @@ CHANNEL=stable
 }
 
 func TestOTAStatusJSONDecode(t *testing.T) {
-	sample := `{"version":"v1.0.3","latest":"v1.1.0","available":true,"channel":"stable","repo":"hashir-one/portix-os","notes":"Bug fixes","size_bytes":19265308,"checked_at":"2026-12-30T16:00:00Z","has_rollback":true,"rollback_version":"v1.0.2","sig_pinned":true}`
+	sample := `{"version":"v1.1.2","codename":"","pretty_name":"","latest":"v1.1.3","latest_codename":"Nova","available":true,"channel":"stable","repo":"hashir-one/portix-os","notes":"Celestial codenames","size_bytes":19265308,"checked_at":"2026-12-30T16:00:00Z","has_rollback":true,"rollback_version":"v1.1.1","sig_pinned":true}`
 	var st OTAStatus
 	if err := json.Unmarshal([]byte(sample), &st); err != nil {
 		t.Fatalf("unmarshal failed: %v", err)
 	}
-	if st.Version != "v1.0.3" || !st.Available || !st.HasRollback || !st.SigPinned || st.RollbackVersion != "v1.0.2" || st.SizeBytes != 19265308 {
+	if st.Version != "v1.1.2" || st.LatestCodename != "Nova" || !st.Available || !st.HasRollback || !st.SigPinned || st.RollbackVersion != "v1.1.1" || st.SizeBytes != 19265308 {
 		t.Fatalf("unexpected decoded status: %+v", st)
 	}
 }

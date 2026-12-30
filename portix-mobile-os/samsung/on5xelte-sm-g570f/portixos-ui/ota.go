@@ -11,16 +11,26 @@ import (
 )
 
 const (
-	portixosReleaseFile = "/etc/portixos-release"
-	otaStateFile        = "/etc/portix/ota-state"
-	otaProgressFile     = "/run/portixos-ota-progress"
-	otaLogFile          = "/var/log/portix/ota.log"
-	otaScriptBin        = "/usr/local/bin/portixos-ota"
+	portixosReleaseFile      = "/etc/portixos-release"
+	otaStateFile             = "/etc/portix/ota-state"
+	otaProgressFile          = "/run/portixos-ota-progress"
+	otaLogFile               = "/var/log/portix/ota.log"
+	otaScriptBin             = "/usr/local/bin/portixos-ota"
+	defaultOSVersionFallback = "unknown"
 )
+
+type ReleaseInfo struct {
+	Version    string
+	Codename   string
+	PrettyName string
+}
 
 type OTAStatus struct {
 	Version         string `json:"version"`
+	Codename        string `json:"codename"`
+	PrettyName      string `json:"pretty_name"`
 	Latest          string `json:"latest"`
+	LatestCodename  string `json:"latest_codename"`
 	Available       bool   `json:"available"`
 	Channel         string `json:"channel"`
 	Repo            string `json:"repo"`
@@ -139,19 +149,65 @@ func ReadOTALogTail(maxLines int) []string {
 	return trimOTALogLines(string(buf[:n]), maxLines)
 }
 
-func parseReleaseVersion(raw string) string {
-	for _, line := range strings.Split(raw, "\n") {
+func unquoteReleaseVal(v string) string {
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = v[1 : len(v)-1]
+	}
+	v = strings.ReplaceAll(v, `\"`, `"`)
+	return strings.TrimSpace(v)
+}
+
+func parseReleaseInfo(raw string) ReleaseInfo {
+	ri := ReleaseInfo{Version: defaultOSVersionFallback}
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "VERSION=") {
+		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		v := strings.TrimSpace(strings.TrimPrefix(line, "VERSION="))
-		v = strings.Trim(v, "\"'")
-		if v != "" {
-			return v
+		kv := strings.SplitN(line, "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		k := strings.TrimSpace(kv[0])
+		v := unquoteReleaseVal(kv[1])
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "VERSION":
+			ri.Version = v
+		case "CODENAME":
+			ri.Codename = v
+		case "PRETTY_NAME":
+			ri.PrettyName = v
 		}
 	}
-	return "v1.0.3"
+	return ri
+}
+
+func parseReleaseVersion(raw string) string {
+	return parseReleaseInfo(raw).Version
+}
+
+func ReadReleaseInfo() ReleaseInfo {
+	b, err := os.ReadFile(portixosReleaseFile)
+	if err != nil {
+		return ReleaseInfo{Version: defaultOSVersionFallback}
+	}
+	return parseReleaseInfo(string(b))
+}
+
+func formatVersionWithCodename(ver, codename string) string {
+	ver = strings.TrimSpace(ver)
+	codename = strings.TrimSpace(codename)
+	if ver == "" {
+		ver = defaultOSVersionFallback
+	}
+	if codename != "" {
+		return ver + ` "` + codename + `"`
+	}
+	return ver
 }
 
 func parseOTAState(raw string) map[string]string {
@@ -174,13 +230,14 @@ func parseOTAState(raw string) map[string]string {
 	return out
 }
 
-// ReadFastOTAInfo reads installed OS version and cached OTA state with zero subprocess forks.
-func ReadFastOTAInfo() (version string, available bool, latest string) {
-	version = "v1.1.0"
-	if b, err := os.ReadFile(portixosReleaseFile); err == nil {
-		version = parseReleaseVersion(string(b))
-	}
+// ReadFastOTAInfo reads installed OS version, codename, and cached OTA state with zero subprocess forks.
+func ReadFastOTAInfo() (version, codename, prettyName string, available bool, latest, latestCodename string) {
+	ri := ReadReleaseInfo()
+	version = ri.Version
+	codename = ri.Codename
+	prettyName = ri.PrettyName
 	latest = version
+	latestCodename = codename
 	if b, err := os.ReadFile(otaStateFile); err == nil {
 		st := parseOTAState(string(b))
 		if st["AVAILABLE"] == "1" {
@@ -188,9 +245,14 @@ func ReadFastOTAInfo() (version string, available bool, latest string) {
 		}
 		if st["LATEST"] != "" {
 			latest = st["LATEST"]
+			if st["LATEST_CODENAME"] != "" {
+				latestCodename = st["LATEST_CODENAME"]
+			} else if latest != version {
+				latestCodename = ""
+			}
 		}
 	}
-	return version, available, latest
+	return version, codename, prettyName, available, latest, latestCodename
 }
 
 func ReadDetailedOTAStatus() (OTAStatus, error) {
@@ -221,17 +283,21 @@ func CheckOTAUpdates() (OTAStatus, error) {
 	return st, nil
 }
 
-// runOTADetached runs portixos-ota in its own session so restarting portixos-ui mid-update cannot abort it.
+// runOTADetached runs portixos-ota in its own session with stdio detached so restarting portixos-ui mid-update cannot cause SIGPIPE.
 func runOTADetached(args ...string) error {
 	cmd := exec.Command(otaScriptBin, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg == "" {
-			msg = err.Error()
+	if err := cmd.Run(); err != nil {
+		logs := ReadOTALogTail(8)
+		for i := len(logs) - 1; i >= 0; i-- {
+			if strings.Contains(logs[i], "ERROR:") || strings.Contains(logs[i], "FAILED") {
+				return fmt.Errorf("%s", logs[i])
+			}
 		}
-		return fmt.Errorf("%s", msg)
+		if len(logs) > 0 {
+			return fmt.Errorf("%s", logs[len(logs)-1])
+		}
+		return err
 	}
 	return nil
 }

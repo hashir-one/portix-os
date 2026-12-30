@@ -5,7 +5,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.2}"
+VERSION="${VERSION:-v1.1.3}"
+EDITION="${EDITION:-Mobile}"
+SERIES="${SERIES:-1.1}"
+CODENAME="${CODENAME:-Nova}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-twrp-stage"
@@ -112,7 +115,7 @@ abort() {
 }
 
 ui_print "============================================"
-ui_print "  PortixOS ${VERSION} by Muhammed Hashir M  "
+ui_print "  PortixOS ${EDITION} ${SERIES} \"${CODENAME}\" (${VERSION}) "
 ui_print "  Cloud, AI & Systems Engineer • hashir.one "
 ui_print "  Target: Samsung J5 Prime (SM-G570F)       "
 ui_print "  github.com/hashir-one/portix-os           "
@@ -257,7 +260,7 @@ rm -f /tmp/portix-boot.img
 
 sync
 ui_print "============================================"
-ui_print "  PortixOS ${VERSION} installed OK!         "
+ui_print "  PortixOS ${VERSION} (${CODENAME}) installed OK! "
 ui_print "  Built by Muhammed Hashir M • hashir.one   "
 ui_print "  Reboot -> System.                         "
 ui_print "  Default SSH: root / portixos              "
@@ -266,11 +269,11 @@ ui_print "  Backup: /data/portixos-backup/stock-boot  "
 ui_print "============================================"
 exit 0
 EOF
-sed -i "s|\${VERSION}|${VERSION}|g" "$STAGE/META-INF/com/google/android/update-binary"
+sed -i "s|\${VERSION}|${VERSION}|g; s|\${EDITION}|${EDITION}|g; s|\${SERIES}|${SERIES}|g; s|\${CODENAME}|${CODENAME}|g" "$STAGE/META-INF/com/google/android/update-binary"
 chmod 0755 "$STAGE/META-INF/com/google/android/update-binary"
 
 cat > "$STAGE/README.txt" <<EOF
-PortixOS ${VERSION} — Complete TWRP Flashable Package (Samsung SM-G570F / on5xelte)
+PortixOS ${EDITION} ${SERIES} "${CODENAME}" (${VERSION}) — Complete TWRP Flashable Package (Samsung SM-G570F / on5xelte)
 Built by Muhammed Hashir M (Hashir) — Cloud, AI & Systems Engineer
 Website: https://hashir.one  |  Email: hi@hashir.one
 GitHub:  https://github.com/hashir-one/portix-os
