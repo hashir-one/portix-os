@@ -108,7 +108,7 @@ func TestTCShaperAndDnsmasq(t *testing.T) {
 		Devices:  devs,
 		DNSRules: []store.DNSRule{{Domain: "ads.example.com", Action: "block", Enabled: true}},
 	})
-	for _, must := range []string{"dhcp-option=option:router,192.168.1.2", "dhcp-host=44:12:99:ab:10:22,192.168.1.105,living-room-tv", "address=/ads.example.com/0.0.0.0"} {
+	for _, must := range []string{"dhcp-option=option:router,192.168.1.2", "dhcp-host=44:12:99:ab:10:22,192.168.1.105,living-room-tv", "address=/ads.example.com/#"} {
 		if !strings.Contains(dm, must) {
 			t.Fatalf("missing %q in dnsmasq config:\n%s", must, dm)
 		}
@@ -299,7 +299,7 @@ func TestSingleNicHairpinNatAndGuestIsolation(t *testing.T) {
 		"guest_portal",
 		"guest_block_admin",
 		"guest_forward",
-		"tcp dport { 53, 80, 8088 } accept",
+		"tcp dport { 53, 8088 } accept",
 		"drop",
 	} {
 		if !strings.Contains(out, must) {
@@ -325,7 +325,7 @@ func TestSingleNicShaperSplit(t *testing.T) {
 	}
 	all := strings.Join(joined, "\n")
 	for _, must := range []string{
-		"classid 1:2 htb rate 1000mbit",
+		"classid 1:2 htb rate 10000mbit",
 		"default 2",
 		"192.168.1.0/24",
 		"192.168.1.1/32",
@@ -349,12 +349,12 @@ func TestLeaseSyncAndCounterReset(t *testing.T) {
 		StaticIP: true, DLMbps: 25, ULMbps: 10, DailyQuotaMB: 100, QuotaAction: "throttle_1m",
 	})
 	leaseFile := filepath.Join(t.TempDir(), "dnsmasq.leases")
-	raw := "1700000000 aa:11:22:33:44:55 192.168.1.111 iphone-hashir *\n1700000000 bb:cc:dd:ee:ff:01 192.168.1.150 living-tv *\n"
+	raw := "9999999999 aa:11:22:33:44:55 192.168.1.111 iphone-hashir *\n9999999999 02:cc:dd:ee:ff:01 192.168.1.150 living-tv *\n"
 	if err := os.WriteFile(leaseFile, []byte(raw), 0644); err != nil {
 		t.Fatal(err)
 	}
 	changed, added := netos.SyncDnsmasqLeases(st, leaseFile, false)
-	if !changed || len(added) != 1 || added[0].MAC != "bb:cc:dd:ee:ff:01" {
+	if !changed || len(added) != 1 || added[0].MAC != "02:cc:dd:ee:ff:01" {
 		t.Fatalf("unexpected lease sync result: changed=%v added=%+v", changed, added)
 	}
 	phone, _ := st.GetDevice("aa:11:22:33:44:55")
@@ -413,6 +413,8 @@ func TestDHCPDiscoverAndOffer(t *testing.T) {
 	}
 	offer := make([]byte, 300)
 	offer[0] = 2 // BOOTREPLY
+	offer[1] = 1 // htype Ethernet
+	offer[2] = 6 // hlen MAC
 	binary.BigEndian.PutUint32(offer[4:8], 0x12345678)
 	copy(offer[236:240], []byte{99, 130, 83, 99})
 	copy(offer[240:], []byte{53, 1, 2, 54, 4, 192, 168, 1, 1, 255})
@@ -512,7 +514,10 @@ func TestGuestPortalIsolation(t *testing.T) {
 	if _, ok := out["id"].(float64); !ok {
 		t.Fatalf("expected guest session id, got %+v", out)
 	}
-	// Switching to manual approval MUST put new guest requests into pending queue
+	// Switching to manual approval MUST put new guest requests (after closing prior active session) into pending queue
+	if prevID, ok := out["id"].(float64); ok {
+		_ = st.UpdateGuestStatus(int64(prevID), "kicked", 0, "test_reset")
+	}
 	gc := store.DefaultGuestConfig()
 	gc.ApprovalMode = "manual"
 	_ = st.SaveGuestConfig(gc)
@@ -599,12 +604,12 @@ func TestAuditCriticalSecurityAndPacketPathRegressions(t *testing.T) {
 		}
 	}
 	for _, must := range []string{
-		"limit rate over 40/second burst 80 packets drop",
-		`iifname "wlan0" tcp dport { 53, 80, 8088 } accept`,
+		"meter syn4_lim { ip saddr limit rate over 40/second burst 80 packets } drop",
+		`iifname "wlan0" tcp dport { 53, 8088 } accept`,
 		`redirect to :8088`,
 		`oifname != "wlan0" ip saddr 192.168.77.0/24 masquerade`,
 		`iifname "eth0.20" oifname "eth0" counter drop`,
-		`iifname "eth0.30" fib daddr type local tcp dport { 22,8443 } counter drop`,
+		`iifname "eth0.30" fib daddr type local tcp dport { 22, 8443 } counter drop`,
 		`ip6 saddr 2001:db8::1 fib daddr type local counter drop`,
 		`iifname != "eth1" ip saddr { 10.0.0.0/8`,
 		"de:ad:be:ef:77:09 . 192.168.77.109",
@@ -646,7 +651,10 @@ func TestEmptyNonDemoAllEndpointsNoNullSlices(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	lr, _ := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader([]byte(`{"username":"admin","password":"secret123"}`)))
+	lr, err := http.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader([]byte(`{"username":"admin","password":"secret123"}`)))
+	if err != nil || lr.StatusCode != 200 || len(lr.Cookies()) == 0 {
+		t.Fatalf("login failed: err=%v resp=%v", err, lr)
+	}
 	ck := lr.Cookies()[0]
 	_ = lr.Body.Close()
 

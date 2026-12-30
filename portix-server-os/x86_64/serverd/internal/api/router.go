@@ -1,16 +1,21 @@
 package api
 
 import (
+	"bytes"
+	"database/sql"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
-	"regexp"
-	"strconv"
+	"path/filepath"
 	"strings"
+	"strconv"
 	"sync"
 	"time"
 
@@ -21,6 +26,13 @@ import (
 
 //go:embed all:webdist
 var embeddedUI embed.FS
+
+type webhookJob struct {
+	cfg   store.AlertsConfig
+	key   string
+	title string
+	body  string
+}
 
 type Server struct {
 	st        *store.Store
@@ -34,6 +46,19 @@ type Server struct {
 	staticDir string
 	setupMu   sync.Mutex
 	upgrader  websocket.Upgrader
+
+	loginRL  *guestRateLimiter
+	loginSem chan struct{}
+
+	wsMu    sync.Mutex
+	wsCount int
+
+	pubMu      sync.Mutex
+	pubCache   map[string]any
+	pubCacheAt time.Time
+
+	applyCh   chan struct{}
+	webhookCh chan webhookJob
 }
 
 func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner, auth *Auth, demo bool, staticDir string) *Server {
@@ -46,20 +71,62 @@ func NewServer(st *store.Store, mon *netos.Monitor, inst *netos.InstallerRunner,
 		watchdog:  netos.NewWANWatchdog(demo),
 		demo:      demo,
 		staticDir: staticDir,
+		loginRL:   newGuestRateLimiter(10, 60*time.Second),
+		loginSem:  make(chan struct{}, 4),
+		applyCh:   make(chan struct{}, 1),
+		webhookCh: make(chan webhookJob, 32),
 		upgrader: websocket.Upgrader{
 			CheckOrigin: func(r *http.Request) bool { return auth.IsAllowedOrigin(r) },
 		},
 	}
 	s.guard = netos.NewRevertGuard(func(revID int64) {
+		prevGC, _ := s.st.GetGuestConfig()
 		if err := s.st.RestoreRevision(revID); err != nil {
 			_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Auto-revert failed for Revision #%d: %v", revID, err))
 			return
 		}
-		_, _ = s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, true)
+		if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, true); err != nil {
+			_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Auto-revert apply failed for Revision #%d: %v", revID, err))
+			return
+		}
+		if gc, gerr := s.st.GetGuestConfig(); gerr == nil && gc != prevGC {
+			cfg, _ := s.st.GetConfig()
+			_ = netos.ApplyGuestAP(gc, s.demo, cfg.LANIFace, cfg.WANIFace)
+		}
 		_ = s.st.ClearPending()
 		_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Auto-revert triggered after 60s — restored Revision #%d", revID))
 	})
+	go s.policyWorker()
+	go s.webhookWorker()
 	return s
+}
+
+func (s *Server) policyWorker() {
+	for range s.applyCh {
+		if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, false); err != nil {
+			log.Printf("portixosd: async policy apply failed: %v", err)
+		}
+	}
+}
+
+func (s *Server) webhookWorker() {
+	for job := range s.webhookCh {
+		if err := netos.SendAlertWebhook(job.cfg, job.key, job.title, job.body, s.demo); err != nil {
+			log.Printf("portixosd: webhook (%s) error: %v", job.key, err)
+		}
+	}
+}
+
+func (s *Server) DispatchWebhook(ac store.AlertsConfig, key, title, body string) {
+	select {
+	case s.webhookCh <- webhookJob{cfg: ac, key: key, title: title, body: body}:
+	default:
+		log.Printf("portixosd: webhook queue full — dropping %s alert", key)
+	}
+}
+
+func (s *Server) dispatchWebhook(ac store.AlertsConfig, key, title, body string) {
+	s.DispatchWebhook(ac, key, title, body)
 }
 
 func (s *Server) SetEngines(ap *netos.PolicyApplier, wd *netos.WANWatchdog) {
@@ -72,17 +139,22 @@ func (s *Server) SetEngines(ap *netos.PolicyApplier, wd *netos.WANWatchdog) {
 }
 
 func (s *Server) reapplyPolicyAsync() {
-	go func() {
-		_, _ = s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, false)
-	}()
+	select {
+	case s.applyCh <- struct{}{}:
+	default:
+	}
 }
 
-var leaseRe = regexp.MustCompile(`^[0-9]{1,6}[smhd]?$`)
+func addSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Permitted-Cross-Domain-Policies", "none")
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Public health, read-only Tier-1 status summary & auth endpoints
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "product": "PortixOS Server"})
 	})
@@ -96,7 +168,7 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.auth.RevokeRequest(r)
-		s.auth.ClearSession(w)
+		s.auth.ClearSessionForRequest(w, r)
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	})
 
@@ -110,7 +182,6 @@ func (s *Server) Handler() http.Handler {
 		return true
 	}
 
-	// Protected API wrapper (requires valid password session cookie on installed servers)
 	wrap := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !checkCSRF(w, r) {
@@ -123,24 +194,29 @@ func (s *Server) Handler() http.Handler {
 			h(w, r)
 		}
 	}
-	// Live ISO wrapper (installer endpoints strictly restricted to Live ISO or demo mode)
 	wrapLiveISO := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !checkCSRF(w, r) {
 				return
 			}
-			if !IsLiveISO() && !s.demo {
-				writeJSON(w, http.StatusForbidden, map[string]string{"error": "installer is disabled on an installed server"})
+			if (!IsLiveISO() || IsTryLive()) && !s.demo {
+				writeJSON(w, http.StatusForbidden, map[string]string{"error": "installer is disabled on an installed or Try-Live server"})
 				return
 			}
-			if _, ok := s.auth.IsAuthenticated(r); ok || s.auth.IsLiveISOLoopback(r) {
+			if _, ok := s.auth.IsAuthenticated(r); ok {
 				h(w, r)
 				return
+			}
+			if s.auth.IsLiveISOLoopback(r) {
+				hasAdmin, err := s.st.HasAdminUser()
+				if err == nil && !hasAdmin {
+					h(w, r)
+					return
+				}
 			}
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "authentication required"})
 		}
 	}
-	// First-run wrapper (allows local Setup Wizard Wi-Fi config strictly before admin password exists or on Live ISO)
 	wrapFirstRun := func(h http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if !checkCSRF(w, r) {
@@ -215,11 +291,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/alerts/test", wrap(s.handleTestAlerts))
 	mux.HandleFunc("GET /api/remote", wrap(s.handleRemoteAccess))
 
-	// Multi-Wi-Fi Failover (NetworkManager; loopback allowed on first run before admin password exists or on Live ISO)
+	// Multi-Wi-Fi Failover
 	mux.HandleFunc("GET /api/wifi", wrapFirstRun(s.handleWifiStatus))
 	mux.HandleFunc("POST /api/wifi/connect", wrapFirstRun(s.handleWifiConnect))
-	mux.HandleFunc("POST /api/wifi/priority", wrap(s.handleWifiPriority))
-	mux.HandleFunc("DELETE /api/wifi/{name}", wrap(s.handleWifiForget))
+	mux.HandleFunc("POST /api/wifi/priority", wrapFirstRun(s.handleWifiPriority))
+	mux.HandleFunc("DELETE /api/wifi/{name}", wrapFirstRun(s.handleWifiForget))
 
 	// Unified All-in-One Server Stack
 	mux.HandleFunc("GET /api/server/services", wrap(s.handleServices))
@@ -241,26 +317,57 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/installer/status", wrapLiveISO(s.handleInstallerStatus))
 	mux.HandleFunc("GET /api/installer/disks", wrapLiveISO(s.handleDisks))
 	mux.HandleFunc("POST /api/installer/start", wrapLiveISO(s.handleInstallerStart))
+	mux.HandleFunc("POST /api/installer/reboot", wrapLiveISO(s.handleInstallerReboot))
 
-	// Serve SPA (supports disk static dir override or embedded webdist)
 	var subFS fs.FS
+	rootClean := ""
 	if s.staticDir != "" {
+		if abs, err := filepath.EvalSymlinks(s.staticDir); err == nil {
+			rootClean = abs
+		}
 		subFS = os.DirFS(s.staticDir)
 	} else {
-		subFS, _ = fs.Sub(embeddedUI, "webdist")
+		sub, err := fs.Sub(embeddedUI, "webdist")
+		if err == nil {
+			subFS = sub
+		} else {
+			log.Printf("portixosd: embedded webdist error: %v", err)
+			subFS = os.DirFS(".")
+		}
 	}
 	fileSrv := http.FileServer(http.FS(subFS))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if s.auth.CheckKioskQuery(w, r) {
-			http.Redirect(w, r, r.URL.Path, http.StatusFound)
+			target := r.URL.Path
+			if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") {
+				target = "/"
+			}
+			http.Redirect(w, r, target, http.StatusFound)
 			return
 		}
 		p := strings.TrimPrefix(r.URL.Path, "/")
-		if p != "" && !strings.Contains(p, "..") {
-			if f, err := subFS.Open(p); err == nil {
-				_ = f.Close()
-				fileSrv.ServeHTTP(w, r)
-				return
+		if p != "" && p != "." && !strings.HasPrefix(p, "/") {
+			clean := filepath.ToSlash(filepath.Clean(p))
+			if !strings.HasPrefix(clean, "../") && clean != ".." {
+				// Prevent escaping staticDir via symlinks
+				safe := true
+				if rootClean != "" {
+					cand := filepath.Join(rootClean, filepath.FromSlash(clean))
+					if resolved, rerr := filepath.EvalSymlinks(cand); rerr == nil {
+						if resolved != rootClean && !strings.HasPrefix(resolved, rootClean+string(os.PathSeparator)) {
+							safe = false
+						}
+					}
+				}
+				if safe {
+					if info, serr := fs.Stat(subFS, clean); serr == nil && !info.IsDir() {
+						if strings.HasPrefix(clean, "assets/") {
+							w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+						}
+						fileSrv.ServeHTTP(w, r)
+						return
+					}
+				}
 			}
 		}
 		idx, err := fs.ReadFile(subFS, "index.html")
@@ -273,11 +380,15 @@ func (s *Server) Handler() http.Handler {
 		_, _ = w.Write(idx)
 	})
 
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		addSecurityHeaders(w)
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -287,7 +398,34 @@ func decodeJSON(r *http.Request, dst any) error {
 	return json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(dst)
 }
 
+func decodeOptionalJSON(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	err := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20)).Decode(dst)
+	if errors.Is(err, io.EOF) {
+		return nil
+	}
+	return err
+}
+
 func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
+	hasAdmin, herr := s.st.HasAdminUser()
+	if herr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "status temporarily unavailable"})
+		return
+	}
+	s.pubMu.Lock()
+	if s.pubCache != nil && time.Since(s.pubCacheAt) < 5*time.Second && !s.demo {
+		snap := map[string]any{}
+		for k, v := range s.pubCache {
+			snap[k] = v
+		}
+		snap["needs_setup"] = !hasAdmin && !s.demo
+		s.pubMu.Unlock()
+		writeJSON(w, http.StatusOK, snap)
+		return
+	}
+	s.pubMu.Unlock()
+
 	cfg, _ := s.st.GetConfig()
 	host := s.mon.SampleHost(cfg.WANIFace)
 	svcs := netos.ListServices(s.demo)
@@ -295,7 +433,6 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 	tunOv := netos.GetTunnelOverview(s.demo)
 	wifi := netos.WifiStatus(cfg.WifiInetFailover, s.demo)
 
-	// Strictly sanitize: zero secrets, tokens, MACs, client lists, firewall rules, or logs!
 	pubSvcs := make([]map[string]any, 0, len(svcs))
 	for _, sv := range svcs {
 		pubSvcs = append(pubSvcs, map[string]any{"name": sv.Name, "active": sv.Active})
@@ -312,19 +449,26 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 			"protocol":          t.Protocol,
 		})
 	}
-	hasAdmin, _ := s.st.HasAdminUser()
+	scheme := requestScheme(r)
+	portSuffix := ":8443"
+	if _, p, err := net.SplitHostPort(r.Host); err == nil && p != "" {
+		portSuffix = ":" + p
+		if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+			portSuffix = ""
+		}
+	}
 	accessURLs := make([]map[string]any, 0, 3)
 	if ip := net.ParseIP(host.PrimaryIP); ip != nil && ip.To4() != nil {
 		accessURLs = append(accessURLs, map[string]any{
 			"label":   "LAN IP",
-			"url":     fmt.Sprintf("http://%s:8443", ip.To4().String()),
+			"url":     fmt.Sprintf("%s://%s%s", scheme, ip.To4().String(), portSuffix),
 			"primary": true,
 		})
 	}
 	if host.Hostname != "" {
 		accessURLs = append(accessURLs, map[string]any{
 			"label":   "mDNS",
-			"url":     fmt.Sprintf("http://%s.local:8443", host.Hostname),
+			"url":     fmt.Sprintf("%s://%s.local%s", scheme, host.Hostname, portSuffix),
 			"primary": len(accessURLs) == 0,
 		})
 	}
@@ -338,16 +482,16 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	wd := s.watchdog.Status()
-	writeJSON(w, http.StatusOK, map[string]any{
+	payload := map[string]any{
 		"hostname":       host.Hostname,
 		"base_os":        host.BaseOS,
 		"kernel":         host.Kernel,
 		"version":        host.Version,
 		"codename":       netos.ReleaseCodename,
 		"needs_setup":    !hasAdmin && !s.demo,
+		"is_loopback":    isLoopback(r),
 		"access_urls":    accessURLs,
-		"watchdog":       wd,
+		"watchdog":       s.watchdog.Status(),
 		"mode":           cfg.Mode,
 		"uptime":         host.Uptime,
 		"cpu_cores":      host.CPUCores,
@@ -364,24 +508,36 @@ func (s *Server) handlePublicStatus(w http.ResponseWriter, r *http.Request) {
 		"lid_policy":     host.LidPolicy,
 		"primary_ip":     host.PrimaryIP,
 		"primary_iface":  host.PrimaryIFace,
-		"wifi_connected": wifi.Connected,
+		"wifi_connected": wifi.Connected != "",
 		"down_mbps":      host.DownMbps,
 		"up_mbps":        host.UpMbps,
 		"health":         health,
 		"tunnels":        pubTuns,
 		"services":       pubSvcs,
-	})
+	}
+	if !s.demo {
+		s.pubMu.Lock()
+		s.pubCache = payload
+		s.pubCacheAt = time.Now()
+		s.pubMu.Unlock()
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
-	hasAdmin, _ := s.st.HasAdminUser()
+	hasAdmin, err := s.st.HasAdminUser()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "auth database unavailable"})
+		return
+	}
 	user, ok := s.auth.IsAuthenticated(r)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"needs_setup":   !hasAdmin && !s.demo,
 		"authenticated": ok,
 		"username":      user,
-		"live_iso":      IsLiveISO(),
+		"live_iso":      IsLiveISO() && !IsTryLive(),
 		"demo":          s.demo,
+		"is_loopback":   isLoopback(r),
 	})
 }
 
@@ -400,7 +556,12 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	s.setupMu.Lock()
 	defer s.setupMu.Unlock()
-	if has, _ := s.st.HasAdminUser(); has {
+	has, herr := s.st.HasAdminUser()
+	if herr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "database error"})
+		return
+	}
+	if has {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "already configured"})
 		return
 	}
@@ -408,18 +569,23 @@ func (s *Server) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil || len(req.Password) < 6 {
+	if err := decodeJSON(r, &req); err != nil || len([]rune(req.Password)) < 6 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 6 characters"})
 		return
 	}
 	if err := s.auth.SetupAdmin(req.Username, req.Password); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		if strings.Contains(strings.ToLower(err.Error()), "unique") || strings.Contains(strings.ToLower(err.Error()), "constraint") {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "already configured"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	user := strings.TrimSpace(req.Username)
 	if user == "" {
 		user = "admin"
 	}
+	_ = s.st.AddAudit("AUTH", "Initial admin account created: "+user)
 	s.auth.SetSessionForRequest(w, r, user)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -429,11 +595,28 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "cross-origin request blocked"})
 		return
 	}
+	ip := canonicalClientIP(r.RemoteAddr)
+	if !s.loginRL.allow(ip) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many login attempts — wait a minute"})
+		return
+	}
+	select {
+	case s.loginSem <- struct{}{}:
+		defer func() { <-s.loginSem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "authentication busy — retry shortly"})
+		return
+	}
 	var req struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil || !s.auth.VerifyLogin(req.Username, req.Password) {
+	if err := decodeJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request"})
+		return
+	}
+	if !s.auth.VerifyLogin(req.Username, req.Password) {
+		_ = s.st.AddAudit("AUTH", fmt.Sprintf("Failed login attempt from %s", ip))
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid credentials"})
 		return
 	}
@@ -441,16 +624,22 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if user == "" {
 		user = "admin"
 	}
+	_ = s.st.AddAudit("AUTH", fmt.Sprintf("Admin login: %s from %s", user, ip))
 	s.auth.SetSessionForRequest(w, r, user)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
-	cfg, _ := s.st.GetConfig()
+	cfg, err := s.st.GetConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	host := s.mon.SampleHost(cfg.WANIFace)
-	devs, _ := s.st.ListDevices()
-	if devs == nil {
-		devs = []store.Device{}
+	devs, derr := s.st.ListDevices()
+	if derr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": derr.Error()})
+		return
 	}
 	online, throttled, blocked := 0, 0, 0
 	var dailySum float64
@@ -531,11 +720,26 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
+	s.wsMu.Lock()
+	if s.wsCount >= 16 {
+		s.wsMu.Unlock()
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many live telemetry streams"})
+		return
+	}
+	s.wsCount++
+	s.wsMu.Unlock()
+	defer func() {
+		s.wsMu.Lock()
+		s.wsCount--
+		s.wsMu.Unlock()
+	}()
+
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
 	defer conn.Close()
+	conn.SetReadLimit(4096)
 	_ = conn.SetReadDeadline(time.Now().Add(60 * time.Second))
 	conn.SetPongHandler(func(string) error {
 		return conn.SetReadDeadline(time.Now().Add(60 * time.Second))
@@ -553,16 +757,26 @@ func (s *Server) handleWSLive(w http.ResponseWriter, r *http.Request) {
 	pingT := time.NewTicker(20 * time.Second)
 	defer t.Stop()
 	defer pingT.Stop()
+	tickCount := 0
 	for {
 		select {
 		case <-done:
 			return
 		case <-pingT.C:
+			if _, ok := s.auth.IsAuthenticated(r); !ok {
+				return
+			}
 			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		case <-t.C:
+			tickCount++
+			if tickCount%15 == 0 {
+				if _, ok := s.auth.IsAuthenticated(r); !ok {
+					return
+				}
+			}
 			cfg, _ := s.st.GetConfig()
 			hm := s.mon.SampleHost(cfg.WANIFace)
 			revActive, revRem := s.guard.Status()
@@ -589,44 +803,47 @@ func (s *Server) handleInterfaces(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	cfg, _ := s.st.GetConfig()
+	cfg, err := s.st.GetConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, cfg)
 }
 
+var allowedAppBlocks = map[string]bool{"youtube": true, "social": true, "gaming": true, "adult": true}
+
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	var cfg store.Config
+	prev, err := s.st.GetConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := prev
 	if err := decodeJSON(r, &cfg); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if cfg.Mode != "host" && cfg.Mode != "single-nic-gw" && cfg.Mode != "dual-nic-gw" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid mode"})
+	if err := netos.ValidateModeConfig(cfg, s.demo); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if cfg.WANIFace != "" && !netos.IsSafeIFace(cfg.WANIFace) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid WAN interface name"})
-		return
-	}
-	if cfg.LANIFace != "" && !netos.IsSafeIFace(cfg.LANIFace) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid LAN interface name"})
-		return
-	}
-	if cfg.DHCPLease != "" && !leaseRe.MatchString(strings.TrimSpace(cfg.DHCPLease)) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid DHCP lease format (e.g. 12h)"})
-		return
-	}
-	if cfg.LANCIDR != "" {
-		if ip, _, err := net.ParseCIDR(cfg.LANCIDR); err != nil || ip.To4() == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid LAN CIDR"})
+	if cfg.AdminMAC != "" {
+		if _, err := net.ParseMAC(strings.TrimSpace(cfg.AdminMAC)); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid admin MAC address"})
 			return
 		}
 	}
-	for _, ipStr := range []string{cfg.LANIP, cfg.UpstreamGW, cfg.DHCPStart, cfg.DHCPEnd} {
-		if strings.TrimSpace(ipStr) != "" {
-			if ip := net.ParseIP(strings.TrimSpace(ipStr)); ip == nil || ip.To4() == nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid IPv4 address: %s", ipStr)})
-				return
-			}
+	for _, u := range cfg.DNSUpstream {
+		if ip := net.ParseIP(strings.TrimSpace(u)); ip == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid DNS upstream IP: %s", u)})
+			return
+		}
+	}
+	for _, app := range cfg.AppBlocks {
+		if !allowedAppBlocks[strings.ToLower(strings.TrimSpace(app))] {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("unknown app block category: %s", app)})
+			return
 		}
 	}
 	if cfg.GlobalDLMbps < 0 || cfg.GlobalDLMbps > 10000 || cfg.GlobalULMbps < 0 || cfg.GlobalULMbps > 10000 {
@@ -637,9 +854,15 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
+	s.guard.Confirm()
+	if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, false); err != nil {
+		_ = s.st.SetPending("config apply failed")
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
 	_ = s.st.ClearPending()
+	_, _ = s.st.SaveRevision("Updated server & policy settings")
 	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Updated settings (mode=%s, cap=%d/%d Mbps, adblock=%v)", cfg.Mode, cfg.GlobalDLMbps, cfg.GlobalULMbps, cfg.DNSAdblock))
-	s.reapplyPolicyAsync()
 	writeJSON(w, http.StatusOK, cfg)
 }
 
@@ -676,8 +899,12 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid gateway mode"})
 		return
 	}
-	prevBundle, _ := s.st.ExportBundle()
-	cfg, _ := s.st.GetConfig()
+	prevBundle, err := s.st.ExportBundle()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := prevBundle.Config
 	cfg.Mode = req.Mode
 	if strings.TrimSpace(req.WANIFace) != "" {
 		cfg.WANIFace = strings.TrimSpace(req.WANIFace)
@@ -687,8 +914,8 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.TrimSpace(req.LANCIDR) != "" {
 		cfg.LANCIDR = strings.TrimSpace(req.LANCIDR)
-		if idx := strings.IndexByte(cfg.LANCIDR, '/'); idx > 0 {
-			cfg.LANIP = cfg.LANCIDR[:idx]
+		if ip, _, perr := net.ParseCIDR(cfg.LANCIDR); perr == nil && ip.To4() != nil {
+			cfg.LANIP = ip.To4().String()
 		}
 	}
 	if strings.TrimSpace(req.UpstreamGW) != "" {
@@ -707,15 +934,24 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "detail": "Check WAN/LAN interface selection and subnet settings."})
 		return
 	}
-	prevRev, _ := s.st.SaveRevision("Pre-mode switch backup")
-	_ = s.st.SaveConfig(cfg)
+	prevRev, rerr := s.st.SaveRevision("Pre-mode switch backup")
+	if rerr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": rerr.Error()})
+		return
+	}
+	if serr := s.st.SaveConfig(cfg); serr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": serr.Error()})
+		return
+	}
 	if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, true); err != nil {
 		_ = s.st.RestoreRevision(prevRev)
-		_, _ = s.applier.ApplyDiff(prevBundle, s.demo, true)
+		if _, rbErr := s.applier.ApplyDiff(prevBundle, s.demo, true); rbErr != nil {
+			log.Printf("portixosd: mode rollback apply error: %v", rbErr)
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error(), "detail": "Previous gateway mode was restored automatically."})
 		return
 	}
-	if req.Mode == "host" {
+	if req.Mode == "host" || !req.AutoRevert {
 		s.guard.Confirm()
 	}
 	_ = s.st.ClearPending()
@@ -728,17 +964,34 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfirm(w http.ResponseWriter, r *http.Request) {
 	ok := s.guard.Confirm()
-	_, _ = s.st.SaveRevision("Confirmed live gateway configuration")
-	_ = s.st.AddAudit("CONFIG", "Confirmed active gateway policy (auto-revert disarmed)")
+	if ok {
+		_, _ = s.st.SaveRevision("Confirmed live gateway configuration")
+		_ = s.st.AddAudit("CONFIG", "Confirmed active gateway policy (auto-revert disarmed)")
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"confirmed": ok})
 }
 
 func (s *Server) handleSafeReset(w http.ResponseWriter, r *http.Request) {
 	s.guard.Confirm()
-	cfg, _ := s.st.GetConfig()
+	prev, err := s.st.GetConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	cfg := prev
 	cfg.Mode = "host"
-	_ = s.st.SaveConfig(cfg)
-	if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, true); err != nil {
+	b, berr := s.st.ExportBundle()
+	if berr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": berr.Error()})
+		return
+	}
+	b.Config = cfg
+	if _, err := s.applier.ApplyDiff(b, s.demo, true); err != nil {
+		// Save host mode only if kernel apply succeeded, otherwise return clean error!
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if err := s.st.SaveConfig(cfg); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
@@ -749,8 +1002,16 @@ func (s *Server) handleSafeReset(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
-	cur, _ := s.st.ExportBundle()
-	revs, _ := s.st.ListRevisions(true)
+	cur, err := s.st.ExportBackup()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	revs, err := s.st.ListRevisions(true)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	var prev store.ConfigBundle
 	if len(revs) > 0 {
 		_ = json.Unmarshal([]byte(revs[0].Snapshot), &prev)
@@ -763,42 +1024,67 @@ func (s *Server) handleCommit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	revID, _ := s.st.SaveRevision("Committed policy changes")
+	revID, err := s.st.SaveRevision("Committed policy changes")
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	_ = s.st.ClearPending()
 	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Committed atomic nftables + tc ruleset (Revision #%d)", revID))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revision": revID})
 }
 
 func (s *Server) handleRevisions(w http.ResponseWriter, r *http.Request) {
-	revs, _ := s.st.ListRevisions(false)
+	revs, err := s.st.ListRevisions(false)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, revs)
 }
 
 func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
+	if err != nil || id <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid revision id"})
 		return
 	}
+	prevBundle, err := s.st.ExportBackup()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	prevRaw, _ := json.Marshal(prevBundle)
 	if err := s.st.RestoreRevision(id); err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "revision not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	if _, err := s.applier.ApplyFromStore(s.st.ExportBundle, s.demo, true); err != nil {
+		_ = s.st.RestoreBundleJSON(string(prevRaw), "")
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
+	}
+	s.guard.Confirm()
+	if gc, gerr := s.st.GetGuestConfig(); gerr == nil {
+		cfg, _ := s.st.GetConfig()
+		_ = netos.ApplyGuestAP(gc, s.demo, cfg.LANIFace, cfg.WANIFace)
 	}
 	_ = s.st.ClearPending()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
-	b, err := s.st.ExportBundle()
+	b, err := s.st.ExportBackup()
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", "attachment; filename=portix-server-backup.json")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -806,7 +1092,11 @@ func (s *Server) handleExportBackup(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
-	devs, _ := s.st.ListDevices()
+	devs, err := s.st.ListDevices()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	if s.demo {
 		rates := map[string][2]float64{
 			"aa:bb:cc:12:34:56": {12.4, 3.1},
@@ -838,30 +1128,66 @@ func (s *Server) handleUpsertDevice(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	d.MAC = r.PathValue("mac")
-	if hw, err := net.ParseMAC(strings.TrimSpace(d.MAC)); err != nil || len(hw) != 6 {
+	macRaw := strings.TrimSpace(r.PathValue("mac"))
+	hw, err := net.ParseMAC(macRaw)
+	if err != nil || len(hw) != 6 || bytes.Equal(hw, make([]byte, 6)) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid MAC address"})
 		return
+	}
+	d.MAC = strings.ToLower(hw.String())
+	prev, prevErr := s.st.GetDevice(d.MAC)
+	if prevErr == nil {
+		if d.Hostname == "" {
+			d.Hostname = prev.Hostname
+		}
+		if d.LastSeen == 0 {
+			d.LastSeen = prev.LastSeen
+		}
 	}
 	if d.IP != "" {
 		if ip := net.ParseIP(strings.TrimSpace(d.IP)); ip == nil || ip.To4() == nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid IPv4 address"})
 			return
 		}
+		d.IP = strings.TrimSpace(d.IP)
 	}
-	if d.DLMbps < 0 || d.ULMbps < 0 || d.BurstMbps < 0 || d.DailyQuotaMB < 0 || d.MonthlyQuotaMB < 0 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limits and quotas cannot be negative"})
+	if d.DLMbps < 0 || d.DLMbps > 10000 || d.ULMbps < 0 || d.ULMbps > 10000 || d.BurstMbps < 0 || d.BurstMbps > 10000 || d.DailyQuotaMB < 0 || d.DailyQuotaMB > 10485760 || d.MonthlyQuotaMB < 0 || d.MonthlyQuotaMB > 104857600 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limits or quotas out of allowed bounds"})
+		return
+	}
+	if d.VLANID != 0 && (d.VLANID < 1 || d.VLANID > 4094) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN ID must be 1-4094"})
+		return
+	}
+	switch d.QoSTier {
+	case "", "high", "normal", "low", "bulk":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid QoS tier"})
+		return
+	}
+	switch d.QuotaAction {
+	case "", "throttle_1m", "block", "alert":
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid quota action"})
+		return
+	}
+	if d.IsAdmin && (d.Blocked || d.PauseUntil > 0) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot block or pause admin device"})
 		return
 	}
 	if d.Vendor == "" {
 		d.Vendor = netos.LookupVendor(d.MAC)
 	}
+	_ = s.st.ClearDeletedMAC(d.MAC)
 	if err := s.st.UpsertDevice(d); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	if d.Blocked && !s.demo {
+	if !s.demo && (d.Blocked || d.PauseUntil > time.Now().Unix()) {
 		netos.FlushConntrack(d.IP)
+		if prevErr == nil && prev.IP != "" && prev.IP != d.IP {
+			netos.FlushConntrack(prev.IP)
+		}
 	}
 	_ = s.st.AddAudit("LIMIT", fmt.Sprintf("Policy updated for %s (%s): %d/%d Mbps, daily quota %d MB", d.Name, d.MAC, d.DLMbps, d.ULMbps, d.DailyQuotaMB))
 	s.reapplyPolicyAsync()
@@ -873,7 +1199,10 @@ func (s *Server) handlePauseDevice(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Minutes int `json:"minutes"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
 	d, err := s.st.GetDevice(mac)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "device not found"})
@@ -890,34 +1219,85 @@ func (s *Server) handlePauseDevice(w http.ResponseWriter, r *http.Request) {
 		if req.Minutes > 10080 {
 			req.Minutes = 10080
 		}
+		// Keep UI/backend consistent: timed Pause clears permanent Block so resuming restores access cleanly.
+		d.Blocked = false
 		d.PauseUntil = time.Now().Add(time.Duration(req.Minutes) * time.Minute).Unix()
 		if !s.demo {
 			netos.FlushConntrack(d.IP)
 		}
 	}
-	_ = s.st.UpsertDevice(d)
+	if err := s.st.UpsertDevice(d); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	s.reapplyPolicyAsync()
 	_ = s.st.AddAudit("DROP", fmt.Sprintf("Paused %s for %d min", d.Name, req.Minutes))
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, d)
 }
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	mac := r.PathValue("mac")
-	if d, err := s.st.GetDevice(mac); err == nil && d.IsAdmin {
+	d, err := s.st.GetDevice(mac)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "device not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if d.IsAdmin {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "cannot delete admin device"})
 		return
-	} else if err == nil && d.IP != "" && !s.demo {
+	}
+	if d.IP != "" && !s.demo {
 		netos.FlushConntrack(d.IP)
 	}
-	_ = s.st.DeleteDevice(mac)
+	if err := s.st.DeleteDevice(mac); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	s.reapplyPolicyAsync()
 	_ = s.st.AddAudit("CONFIG", "Removed device policy "+mac)
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListACL(w http.ResponseWriter, r *http.Request) {
-	list, _ := s.st.ListACLRules()
+	list, err := s.st.ListACLRules()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func isValidACLEndpoint(raw string, isDst bool, chain string) bool {
+	s := strings.TrimSpace(raw)
+	sl := strings.ToLower(s)
+	if s == "" || sl == "any" || sl == "rfc1918" {
+		return true
+	}
+	if !isDst && sl == "admin" {
+		return true
+	}
+	if isDst && sl == "self" {
+		return true
+	}
+	if net.ParseIP(s) != nil {
+		return true
+	}
+	if _, _, err := net.ParseCIDR(s); err == nil {
+		return true
+	}
+	if strings.HasPrefix(sl, "vlan:") {
+		if isDst && strings.EqualFold(chain, "INPUT") {
+			return false
+		}
+		if id, err := strconv.Atoi(strings.TrimPrefix(sl, "vlan:")); err == nil && id >= 1 && id <= 4094 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleSaveACL(w http.ResponseWriter, r *http.Request) {
@@ -927,10 +1307,53 @@ func (s *Server) handleSaveACL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if idStr := r.PathValue("id"); idStr != "" {
-		rule.ID, _ = strconv.ParseInt(idStr, 10, 64)
+		id, err := strconv.ParseInt(idStr, 10, 64)
+		if err != nil || id <= 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ACL rule id"})
+			return
+		}
+		rule.ID = id
+	}
+	rule.Chain = strings.ToUpper(strings.TrimSpace(rule.Chain))
+	if rule.Chain != "INPUT" && rule.Chain != "FWD" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "chain must be INPUT or FWD"})
+		return
+	}
+	rule.Action = strings.ToUpper(strings.TrimSpace(rule.Action))
+	if rule.Action != "ALLOW" && rule.Action != "DROP" && rule.Action != "LIMIT" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be ALLOW, DROP, or LIMIT"})
+		return
+	}
+	rule.Proto = strings.ToLower(strings.TrimSpace(rule.Proto))
+	if rule.Proto == "" {
+		rule.Proto = "any"
+	}
+	if rule.Proto != "any" && rule.Proto != "tcp" && rule.Proto != "udp" && rule.Proto != "icmp" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "proto must be any, tcp, udp, or icmp"})
+		return
+	}
+	if !isValidACLEndpoint(rule.Src, false, rule.Chain) || !isValidACLEndpoint(rule.Dst, true, rule.Chain) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ACL source or destination address/selector"})
+		return
+	}
+	if strings.TrimSpace(rule.DstPort) != "" {
+		if rule.Proto != "tcp" && rule.Proto != "udp" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "destination ports require tcp or udp protocol"})
+			return
+		}
+		norm, ok := netos.ParseSafePortList(rule.DstPort)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid destination port list (use 1-65535, e.g. 22,8443 or 8000-8100)"})
+			return
+		}
+		rule.DstPort = norm
 	}
 	id, err := s.st.UpsertACLRule(rule)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "rule not found or locked"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -940,14 +1363,30 @@ func (s *Server) handleSaveACL(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteACL(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	_ = s.st.DeleteACLRule(id)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid ACL rule id"})
+		return
+	}
+	if err := s.st.DeleteACLRule(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "rule not found or locked"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	_ = s.st.SetPending("acl deleted")
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Deleted ACL rule #%d", id))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListVLANs(w http.ResponseWriter, r *http.Request) {
-	v, _ := s.st.ListVLANs()
+	v, err := s.st.ListVLANs()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, v)
 }
 
@@ -957,50 +1396,82 @@ func (s *Server) handleSaveVLAN(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid VLAN id (1-4094)"})
 		return
 	}
-	if v.Parent != "" && !netos.IsSafeIFace(v.Parent) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid VLAN parent interface"})
+	if v.Parent == "" || !netos.IsSafeIFace(v.Parent) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid VLAN parent interface is required"})
 		return
 	}
-	if v.CIDR != "" {
-		if ip, _, err := net.ParseCIDR(v.CIDR); err != nil || ip.To4() == nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid VLAN CIDR"})
+	if v.ID > 1 && len(fmt.Sprintf("%s.%d", v.Parent, v.ID)) > 15 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN interface name exceeds 15 characters"})
+		return
+	}
+	if v.RateMbps < 0 || v.RateMbps > 10000 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN rate must be 0-10000 Mbps"})
+		return
+	}
+	ip, ipn, err := net.ParseCIDR(strings.TrimSpace(v.CIDR))
+	if err != nil || ip.To4() == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid IPv4 VLAN CIDR is required"})
+		return
+	}
+	var s4, e4 net.IP
+	if v.DHCPStart != "" {
+		s4 = net.ParseIP(strings.TrimSpace(v.DHCPStart)).To4()
+		if s4 == nil || !ipn.Contains(s4) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN DHCP start must be inside CIDR"})
 			return
 		}
 	}
-	for _, sIP := range []string{v.DHCPStart, v.DHCPEnd} {
-		if sIP != "" {
-			if ip := net.ParseIP(sIP); ip == nil || ip.To4() == nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid VLAN DHCP IPv4"})
-				return
-			}
+	if v.DHCPEnd != "" {
+		e4 = net.ParseIP(strings.TrimSpace(v.DHCPEnd)).To4()
+		if e4 == nil || !ipn.Contains(e4) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN DHCP end must be inside CIDR"})
+			return
 		}
+	}
+	if s4 != nil && e4 != nil && bytes.Compare(s4, e4) > 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "VLAN DHCP start must be <= DHCP end"})
+		return
 	}
 	if err := s.st.SaveVLAN(v); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
 	_ = s.st.SetPending("vlan updated")
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Saved VLAN %d (%s, %s)", v.ID, v.Name, v.CIDR))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleDeleteVLAN(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.PathValue("id"))
+	id, err := strconv.Atoi(r.PathValue("id"))
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid VLAN id"})
+		return
+	}
 	if err := s.st.DeleteVLAN(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "VLAN not found"})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	_ = s.st.SetPending("vlan deleted")
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Deleted VLAN %d", id))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListNAT(w http.ResponseWriter, r *http.Request) {
-	list, _ := s.st.ListPortForwards()
+	list, err := s.st.ListPortForwards()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleSaveNAT(w http.ResponseWriter, r *http.Request) {
 	var pf store.PortForward
-	if err := decodeJSON(r, &pf); err != nil || pf.ExtPort <= 0 || pf.ExtPort > 65535 || pf.IntPort <= 0 || pf.IntPort > 65535 {
+	if err := decodeJSON(r, &pf); err != nil || pf.ExtPort <= 0 || pf.ExtPort > 65535 || pf.IntPort <= 0 || pf.IntPort > 65535 || pf.ID < 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid port forward (ports 1-65535)"})
 		return
 	}
@@ -1008,23 +1479,49 @@ func (s *Server) handleSaveNAT(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid internal IPv4 address"})
 		return
 	}
+	pf.Proto = strings.ToLower(strings.TrimSpace(pf.Proto))
 	if pf.Proto != "tcp" && pf.Proto != "udp" && pf.Proto != "both" {
-		pf.Proto = "tcp"
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "protocol must be tcp, udp, or both"})
+		return
 	}
-	_ = s.st.SavePortForward(pf)
+	if err := s.st.SavePortForward(pf); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "port forward not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	_ = s.st.SetPending("nat updated")
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Saved NAT %s (%s %d -> %s:%d)", pf.Name, pf.Proto, pf.ExtPort, pf.IntIP, pf.IntPort))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleDeleteNAT(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	_ = s.st.DeletePortForward(id)
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid port forward id"})
+		return
+	}
+	if err := s.st.DeletePortForward(id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "port forward not found"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	_ = s.st.SetPending("nat deleted")
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Deleted NAT rule #%d", id))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleListDNS(w http.ResponseWriter, r *http.Request) {
-	list, _ := s.st.ListDNSRules()
+	list, err := s.st.ListDNSRules()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -1038,17 +1535,31 @@ func (s *Server) handleSaveDNS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid domain name (use e.g. ads.example.com)"})
 		return
 	}
+	dr.Action = strings.ToLower(strings.TrimSpace(dr.Action))
+	if dr.Action == "" {
+		dr.Action = "block"
+	}
+	if dr.Action != "block" && dr.Action != "allow" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "action must be block or allow"})
+		return
+	}
 	dr.Domain = strings.ToLower(strings.TrimSpace(dr.Domain))
 	if err := s.st.SaveDNSRule(dr); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = s.st.AddAudit("DNS", fmt.Sprintf("Saved DNS %s rule: %s", dr.Action, dr.Domain))
 	s.reapplyPolicyAsync()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleDeleteDNS(w http.ResponseWriter, r *http.Request) {
-	_ = s.st.DeleteDNSRule(r.PathValue("domain"))
+	dom := r.PathValue("domain")
+	if err := s.st.DeleteDNSRule(dom); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.st.AddAudit("DNS", "Deleted DNS rule: "+dom)
 	s.reapplyPolicyAsync()
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -1075,11 +1586,15 @@ func (s *Server) handleWifiConnect(w http.ResponseWriter, r *http.Request) {
 	if req.Priority != nil {
 		prio = *req.Priority
 	}
+	if prio < 0 || prio > 999 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "priority must be 0-999"})
+		return
+	}
 	if err := netos.WifiSaveAndConnect(req.SSID, req.Password, prio, req.Hidden, req.AutoConnect, s.demo); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	_ = s.st.AddAudit("WIFI", fmt.Sprintf("Saved & connected Wi-Fi %s (priority %d)", req.SSID, prio))
+	_ = s.st.AddAudit("WIFI", fmt.Sprintf("Saved & connected Wi-Fi %s (priority %d)", netos.SanitizeSSID(req.SSID), prio))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1091,6 +1606,10 @@ func (s *Server) handleWifiPriority(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if req.Priority < 0 || req.Priority > 999 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "priority must be 0-999"})
 		return
 	}
 	if err := netos.WifiSetPriority(req.Name, req.Priority, req.AutoConnect, s.demo); err != nil {
@@ -1125,43 +1644,29 @@ func (s *Server) handleServiceAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDockerList(w http.ResponseWriter, r *http.Request) {
-	list := netos.ListContainers(s.demo)
-	if list == nil {
-		list = []netos.ContainerItem{}
-	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, netos.ListContainers(s.demo))
 }
 
 func (s *Server) handleDockerAction(w http.ResponseWriter, r *http.Request) {
-	if err := netos.DockerAction(r.PathValue("id"), r.PathValue("action"), s.demo); err != nil {
+	id, act := r.PathValue("id"), r.PathValue("action")
+	if err := netos.DockerAction(id, act, s.demo); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = s.st.AddAudit("SERVER", fmt.Sprintf("Docker %s -> %s", id, act))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
 func (s *Server) handleSites(w http.ResponseWriter, r *http.Request) {
-	list := netos.ListSites(s.demo)
-	if list == nil {
-		list = []netos.SiteItem{}
-	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, netos.ListSites(s.demo))
 }
 
 func (s *Server) handleDatabases(w http.ResponseWriter, r *http.Request) {
-	list := netos.ListDatabases(s.demo)
-	if list == nil {
-		list = []netos.DBItem{}
-	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, netos.ListDatabases(s.demo))
 }
 
 func (s *Server) handleDisks(w http.ResponseWriter, r *http.Request) {
-	list := netos.ListDisks(s.demo)
-	if list == nil {
-		list = []netos.DiskInfo{}
-	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, netos.ListDisks(s.demo))
 }
 
 func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
@@ -1186,8 +1691,7 @@ func (s *Server) handleGetTunnels(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTunnelAction(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	action := r.PathValue("action")
+	id, action := r.PathValue("id"), r.PathValue("action")
 	if err := netos.ControlTunnel(id, action, s.demo); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -1215,7 +1719,11 @@ func (s *Server) handleTunnelToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAudit(w http.ResponseWriter, r *http.Request) {
-	list, _ := s.st.ListAudit(100)
+	list, err := s.st.ListAudit(100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 
@@ -1233,7 +1741,7 @@ func (s *Server) handleDiag(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"output": out})
+	writeJSON(w, http.StatusOK, map[string]any{"output": out, "ok": err == nil})
 }
 
 func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
@@ -1251,9 +1759,23 @@ func (s *Server) handleInstallerStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.inst.Start(req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code := http.StatusBadRequest
+		if errors.Is(err, netos.ErrInstallBusy) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
+	_ = s.st.AddAudit("INSTALL", fmt.Sprintf("Started OS installation to %s (%s, %s)", req.Disk, req.Scheme, req.Profile))
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleInstallerReboot(w http.ResponseWriter, r *http.Request) {
+	if err := netos.ApplyPowerSetting("reboot", "now", s.demo); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	_ = s.st.AddAudit("INSTALL", "Initiated reboot from Live ISO installer")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -1294,10 +1816,15 @@ func (s *Server) handleKillFlow(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetGuest(w http.ResponseWriter, r *http.Request) {
-	gc, _ := s.st.GetGuestConfig()
-	sessions, _ := s.st.ListGuestSessions(100)
-	if sessions == nil {
-		sessions = []store.GuestSession{}
+	gc, err := s.st.GetGuestConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	sessions, err := s.st.ListGuestSessions(100)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"config":     gc,
@@ -1321,13 +1848,14 @@ func (s *Server) handleSaveGuestConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid Guest Wi-Fi interface name"})
 		return
 	}
-	if ip, _, err := net.ParseCIDR(gc.SubnetCIDR); err != nil || ip.To4() == nil {
+	if ip, ipn, err := net.ParseCIDR(gc.SubnetCIDR); err != nil || ip.To4() == nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid Guest subnet CIDR"})
 		return
-	}
-	if ip := net.ParseIP(gc.GatewayIP); ip == nil || ip.To4() == nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid Guest gateway IPv4"})
-		return
+	} else {
+		if gw := net.ParseIP(gc.GatewayIP).To4(); gw == nil || !ipn.Contains(gw) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Guest gateway IP must fall inside subnet CIDR"})
+			return
+		}
 	}
 	if gc.DefaultDLMbps < 1 || gc.DefaultDLMbps > 1000 || gc.DefaultULMbps < 1 || gc.DefaultULMbps > 1000 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "guest speed caps must be 1–1000 Mbps"})
@@ -1341,13 +1869,21 @@ func (s *Server) handleSaveGuestConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "guest duration must be 1–10080 minutes"})
 		return
 	}
+	cfg, _ := s.st.GetConfig()
+	if gc.Enabled {
+		if err := netos.ValidateGuestTarget(gc, cfg.LANIFace, cfg.WANIFace); err != nil && !s.demo {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+	}
 	prevGC, _ := s.st.GetGuestConfig()
 	if err := s.st.SaveGuestConfig(gc); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}
-	if err := netos.ApplyGuestAP(gc, s.demo); err != nil {
+	if err := netos.ApplyGuestAP(gc, s.demo, cfg.LANIFace, cfg.WANIFace); err != nil {
 		_ = s.st.SaveGuestConfig(prevGC)
+		_ = netos.ApplyGuestAP(prevGC, s.demo, cfg.LANIFace, cfg.WANIFace)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1358,7 +1894,7 @@ func (s *Server) handleSaveGuestConfig(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGuestAction(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	if err != nil {
+	if err != nil || id <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid guest id"})
 		return
 	}
@@ -1371,20 +1907,43 @@ func (s *Server) handleGuestAction(w http.ResponseWriter, r *http.Request) {
 	gc, _ := s.st.GetGuestConfig()
 	switch action {
 	case "approve":
+		if g.Status != "pending" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "only pending requests can be approved"})
+			return
+		}
 		mins := gc.DefaultMins
 		if mins <= 0 || mins > 10080 {
 			mins = 120
 		}
 		exp := time.Now().Add(time.Duration(mins) * time.Minute).Unix()
-		_ = s.st.UpdateGuestStatus(id, "active", exp, "")
+		if err := s.st.UpdateGuestStatus(id, "active", exp, ""); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Approved guest %s (%s)", g.Name, g.IP))
 	case "deny":
-		_ = s.st.UpdateGuestStatus(id, "denied", 0, "denied_by_admin")
+		if g.Status != "pending" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "only pending requests can be denied"})
+			return
+		}
+		if err := s.st.UpdateGuestStatus(id, "denied", 0, "denied_by_admin"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Denied guest %s (%s)", g.Name, g.IP))
 	case "kick":
-		_ = s.st.UpdateGuestStatus(id, "kicked", 0, "kicked_by_admin")
+		if g.Status != "active" {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "only active sessions can be kicked"})
+			return
+		}
+		if err := s.st.UpdateGuestStatus(id, "kicked", 0, "kicked_by_admin"); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
 		if !s.demo {
 			netos.FlushConntrack(g.IP)
 		}
+		_ = s.st.AddAudit("GUEST", fmt.Sprintf("Kicked guest %s (%s)", g.Name, g.IP))
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown action"})
 		return
@@ -1410,7 +1969,10 @@ func (s *Server) handleUpdateAdblock(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		URL string `json:"url"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
 	n, err := netos.UpdateAdblockList(req.URL, s.demo)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -1425,8 +1987,12 @@ func (s *Server) handlePauseAdblock(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Minutes int `json:"minutes"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeOptionalJSON(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON payload"})
+		return
+	}
 	until := netos.PauseAdblock(req.Minutes)
+	_ = s.st.AddAudit("DNS", fmt.Sprintf("Adblock pause set (%d min)", req.Minutes))
 	s.reapplyPolicyAsync()
 	writeJSON(w, http.StatusOK, map[string]any{"paused_until": until})
 }
@@ -1436,7 +2002,11 @@ func (s *Server) handleWatchdog(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetAlerts(w http.ResponseWriter, r *http.Request) {
-	ac, _ := s.st.GetAlertsConfig()
+	ac, err := s.st.GetAlertsConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, netos.MaskAlerts(ac))
 }
 
@@ -1447,7 +2017,15 @@ func (s *Server) handleSaveAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wh := strings.TrimSpace(ac.DiscordWebhook); wh != "" && !netos.IsAllowedDiscordWebhook(wh) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discord webhook must be an https://discord.com/api/webhooks/ URL"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "discord webhook must be an https://discord.com/api/webhooks/<id>/<token> URL"})
+		return
+	}
+	if tok := strings.TrimSpace(ac.TelegramToken); tok != "" && !netos.IsValidTelegramToken(tok) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid Telegram bot token format"})
+		return
+	}
+	if cid := strings.TrimSpace(ac.TelegramChatID); cid != "" && !netos.IsValidTelegramChatID(cid) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid Telegram chat ID format"})
 		return
 	}
 	if err := s.st.SaveAlertsConfig(ac); err != nil {
@@ -1455,11 +2033,20 @@ func (s *Server) handleSaveAlerts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	saved, _ := s.st.GetAlertsConfig()
+	_ = s.st.AddAudit("CONFIG", fmt.Sprintf("Updated alerts config (enabled=%v, discord=%v, telegram=%v)", saved.Enabled, saved.HasDiscord, saved.HasTelegram))
 	writeJSON(w, http.StatusOK, netos.MaskAlerts(saved))
 }
 
 func (s *Server) handleTestAlerts(w http.ResponseWriter, r *http.Request) {
-	ac, _ := s.st.GetAlertsConfig()
+	ac, err := s.st.GetAlertsConfig()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
+	}
+	if !ac.HasDiscord && !ac.HasTelegram {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "configure a Discord webhook or Telegram bot token first"})
+		return
+	}
 	ac.Enabled = true
 	if err := netos.SendAlertWebhook(ac, "test", "Test Alert", fmt.Sprintf("PortixOS Server %s webhooks are working!", netos.ReleaseCodename), s.demo); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

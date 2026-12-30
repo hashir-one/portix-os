@@ -15,14 +15,17 @@ import (
 
 // PolicyApplier tracks SHA-256 signatures per subsystem so unchanged rules never restart dnsmasq or tc!
 type PolicyApplier struct {
-	mu          sync.Mutex
-	nftHash     string
-	tcHash      string
-	dnsCoreHash string // mode + interfaces + range + lease (requires restart)
-	dnsDynHash  string // reservations + blocklist + rules (SIGHUP reload only!)
-	modePrev    string
-	lanPrev     string
-	cidrPrev    string
+	mu           sync.Mutex
+	nftHash      string
+	tcHash       string
+	dnsCoreHash  string
+	dnsDynHash   string
+	netMetaHash  string
+	modePrev     string
+	lanPrev      string
+	cidrPrev     string
+	failoverIF   string
+	guestEnabled bool
 }
 
 func NewPolicyApplier() *PolicyApplier {
@@ -41,6 +44,18 @@ func (pa *PolicyApplier) Invalidate() {
 	pa.tcHash = ""
 	pa.dnsCoreHash = ""
 	pa.dnsDynHash = ""
+	pa.netMetaHash = ""
+	pa.modePrev = ""
+	pa.lanPrev = ""
+	pa.cidrPrev = ""
+}
+
+// SetFailoverIFace updates the active egress override (used by watchdog failover) so NAT masquerade follows it.
+func (pa *PolicyApplier) SetFailoverIFace(iface string) {
+	pa.mu.Lock()
+	defer pa.mu.Unlock()
+	pa.failoverIF = iface
+	pa.nftHash = ""
 }
 
 // ApplyFromStore exports the latest bundle INSIDE pa.mu so concurrent async edits never apply stale state!
@@ -66,12 +81,17 @@ func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force 
 	if err := ValidateModeConfig(cfg, demo); err != nil {
 		return nil, err
 	}
+	// If watchdog failed over to a backup WAN interface, masquerade out that interface dynamically.
+	effectiveBundle := b
+	if pa.failoverIF != "" && IsSafeIFace(pa.failoverIF) && cfg.Mode == "dual-nic-gw" {
+		effectiveBundle.Config.WANIFace = pa.failoverIF
+	}
 
 	now := time.Now()
-	nftRules := RenderNftRuleset(b, now)
+	nftRules := RenderNftRuleset(effectiveBundle, now)
 	nftSig := shaHex(nftRules)
 
-	tcCmds := PlanTrafficShaping(cfg, b.Devices, now)
+	tcCmds := PlanTrafficShapingFull(cfg, b.Devices, b.VLANs, b.GuestConfig, b.GuestAllowed, now)
 	var tcBuf strings.Builder
 	for _, c := range tcCmds {
 		tcBuf.WriteString(strings.Join(c, " "))
@@ -87,6 +107,8 @@ func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force 
 		blockMeta = fmt.Sprintf("|%d:%d", info.ModTime().UnixNano(), info.Size())
 	}
 	dnsDynSig := shaHex(dnsConf + blockMeta + fmt.Sprintf("|paused=%v", IsAdblockPaused()))
+	netMeta := fmt.Sprintf("%s|%s|%s|%s|%v|%v", cfg.Mode, cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, b.VLANs)
+	netMetaSig := shaHex(netMeta)
 
 	if force || pa.nftHash != nftSig {
 		if err := ValidateAndApplyNft(nftRules, demo); err != nil {
@@ -96,20 +118,34 @@ func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force 
 		applied = append(applied, "nft")
 	}
 
-	if !demo && (force || pa.modePrev != cfg.Mode || pa.lanPrev != cfg.LANIFace || pa.cidrPrev != cfg.LANCIDR) {
-		if cfg.Mode == "single-nic-gw" || cfg.Mode == "dual-nic-gw" {
+	var nmDeferredErr error
+	oldLAN := pa.lanPrev
+	if !demo && (force || pa.netMetaHash != netMetaSig || pa.guestEnabled != b.GuestConfig.Enabled) {
+		isGW := cfg.Mode == "single-nic-gw" || cfg.Mode == "dual-nic-gw"
+		if isGW || b.GuestConfig.Enabled {
 			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run()
-			if cfg.Mode == "single-nic-gw" && safeIFaceRe.MatchString(cfg.LANIFace) {
+		} else {
+			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=0").Run()
+		}
+		if isGW {
+			if cfg.Mode == "single-nic-gw" && IsSafeIFace(cfg.LANIFace) {
 				_ = exec.Command("sysctl", "-w",
 					"net.ipv4.conf.all.send_redirects=0",
 					"net.ipv4.conf."+cfg.LANIFace+".send_redirects=0",
 				).Run()
 			}
-			// Release old LAN interface back to DHCP if switching onto a different LAN NIC (e.g. dual -> single).
-			if pa.lanPrev != "" && pa.lanPrev != cfg.LANIFace && pa.modePrev != "" && pa.modePrev != "host" {
-				_ = RestoreDHCPviaNM(pa.lanPrev, false)
+			if oldLAN != "" && oldLAN != cfg.LANIFace && pa.modePrev != "" && pa.modePrev != "host" {
+				_ = RestoreDHCPviaNM(oldLAN, false)
 			}
 			applyVLANs(b.VLANs)
+			for _, v := range b.VLANs {
+				if v.Enabled && v.ID > 1 && v.ID <= 4094 && IsSafeIFace(v.Parent) {
+					vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
+					if len(vName) <= 15 {
+						_ = exec.Command("sysctl", "-w", "net.ipv4.conf."+vName+".send_redirects=0").Run()
+					}
+				}
+			}
 			var nmErr error
 			if cfg.Mode == "single-nic-gw" {
 				nmErr = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, false)
@@ -117,21 +153,30 @@ func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force 
 				nmErr = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
 			}
 			if nmErr != nil {
-				return applied, fmt.Errorf("network config: %w", nmErr)
+				nmDeferredErr = fmt.Errorf("network config: %w", nmErr)
 			}
-		} else if pa.modePrev != "" && pa.modePrev != "host" && pa.lanPrev != "" {
-			if nmErr := RestoreDHCPviaNM(pa.lanPrev, false); nmErr != nil {
-				return applied, fmt.Errorf("restore dhcp: %w", nmErr)
+		} else if pa.modePrev != "" && pa.modePrev != "host" && oldLAN != "" {
+			// Always proceed with tc/dnsmasq teardown even if modem DHCP is off or unplugged!
+			if nmErr := RestoreDHCPviaNM(oldLAN, false); nmErr != nil {
+				nmDeferredErr = fmt.Errorf("restore dhcp: %w", nmErr)
 			}
 		}
 		pa.modePrev = cfg.Mode
 		pa.lanPrev = cfg.LANIFace
 		pa.cidrPrev = cfg.LANCIDR
+		pa.netMetaHash = netMetaSig
+		pa.guestEnabled = b.GuestConfig.Enabled
 		applied = append(applied, "nm")
 	}
 
 	if force || pa.tcHash != tcSig {
-		if err := ApplyTrafficShaping(cfg, b.Devices, demo); err != nil {
+		if oldLAN != "" && oldLAN != cfg.LANIFace && !demo {
+			teardownQdiscs(oldLAN)
+		}
+		if err := ApplyTrafficShapingFull(cfg, b.Devices, b.VLANs, b.GuestConfig, b.GuestAllowed, demo); err != nil {
+			if nmDeferredErr != nil {
+				return applied, fmt.Errorf("%v; shaper: %w", nmDeferredErr, err)
+			}
 			return applied, fmt.Errorf("shaper: %w", err)
 		}
 		pa.tcHash = tcSig
@@ -140,25 +185,29 @@ func (pa *PolicyApplier) applyDiffLocked(b store.ConfigBundle, demo bool, force 
 
 	if force || pa.dnsCoreHash != dnsCoreSig {
 		if err := ApplyDnsmasq(b, demo); err != nil {
+			if nmDeferredErr != nil {
+				return applied, fmt.Errorf("%v; dnsmasq: %w", nmDeferredErr, err)
+			}
 			return applied, fmt.Errorf("dnsmasq: %w", err)
 		}
 		pa.dnsCoreHash = dnsCoreSig
 		pa.dnsDynHash = dnsDynSig
 		applied = append(applied, "dnsmasq-restart")
 	} else if pa.dnsDynHash != dnsDynSig {
-		// Restart ONLY portix-server dnsmasq via PID file (--conf-file is NOT re-read on SIGHUP!).
 		if err := ApplyDnsmasq(b, demo); err != nil {
+			if nmDeferredErr != nil {
+				return applied, fmt.Errorf("%v; dnsmasq reload: %w", nmDeferredErr, err)
+			}
 			return applied, fmt.Errorf("dnsmasq reload: %w", err)
 		}
 		pa.dnsDynHash = dnsDynSig
 		applied = append(applied, "dnsmasq-reload")
 	}
 
-	return applied, nil
+	return applied, nmDeferredErr
 }
 
 // ReloadDnsmasqConfig safely validates and restarts ONLY portix-server dnsmasq via PID file.
-// (dnsmasq does NOT re-read --conf-file on SIGHUP.)
 func ReloadDnsmasqConfig(b store.ConfigBundle, demo bool) error {
 	if demo || b.Config.Mode == "host" {
 		return nil

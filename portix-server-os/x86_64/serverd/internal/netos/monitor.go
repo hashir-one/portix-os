@@ -1,6 +1,7 @@
 package netos
 
 import (
+	"context"
 	"encoding/json"
 	"net"
 	"os"
@@ -15,7 +16,7 @@ import (
 // IFaceStat describes physical/virtual interface link status, duplex, errors & drops.
 type IFaceStat struct {
 	Name    string `json:"name"`
-	Role    string `json:"role"` // WAN | LAN | WIFI | BRIDGE | SHAPING | VLAN
+	Role    string `json:"role"` // WAN | LAN | WAN+LAN | WIFI | BRIDGE | SHAPING | VLAN
 	Up      bool   `json:"up"`
 	IP      string `json:"ip"`
 	MAC     string `json:"mac"`
@@ -30,7 +31,7 @@ type IFaceStat struct {
 	WoL     bool   `json:"wol"`
 }
 
-// SeriesPoint holds one 1 Hz telemetry sample for uPlot time-series charts.
+// SeriesPoint holds one telemetry sample for charts.
 type SeriesPoint struct {
 	TS       int64   `json:"ts"`
 	DownMbps float64 `json:"down_mbps"`
@@ -40,49 +41,53 @@ type SeriesPoint struct {
 
 // HostMetrics captures live server hardware metrics (CPU, Clock, Temp, RAM, ZRAM, Disk, Battery, Lid).
 type HostMetrics struct {
-	Hostname      string  `json:"hostname"`
-	BaseOS        string  `json:"base_os"`
-	Kernel        string  `json:"kernel"`
-	Version       string  `json:"version"`
-	Uptime        string  `json:"uptime"`
-	CPUModel      string  `json:"cpu_model"`
-	CPUCores      int     `json:"cpu_cores"`
-	CPUPct        float64 `json:"cpu_pct"`
-	CPUMHz        int     `json:"cpu_mhz"`
-	TempC         int     `json:"temp_c"`
-	MemTotalMB    uint64  `json:"mem_total_mb"`
-	MemUsedMB     uint64  `json:"mem_used_mb"`
-	ZramMB        uint64  `json:"zram_mb"`
-	DiskTotalGB   float64 `json:"disk_total_gb"`
-	DiskUsedGB    float64 `json:"disk_used_gb"`
-	ACOnline      bool    `json:"ac_online"`
-	BatteryPct    int     `json:"battery_pct"`
-	BatteryHealth int     `json:"battery_health"`
+	Hostname         string  `json:"hostname"`
+	BaseOS           string  `json:"base_os"`
+	Kernel           string  `json:"kernel"`
+	Version          string  `json:"version"`
+	Uptime           string  `json:"uptime"`
+	CPUModel         string  `json:"cpu_model"`
+	CPUCores         int     `json:"cpu_cores"`
+	CPUPct           float64 `json:"cpu_pct"`
+	CPUMHz           int     `json:"cpu_mhz"`
+	TempC            int     `json:"temp_c"`
+	MemTotalMB       uint64  `json:"mem_total_mb"`
+	MemUsedMB        uint64  `json:"mem_used_mb"`
+	ZramMB           uint64  `json:"zram_mb"`
+	SwapTotalMB      uint64  `json:"swap_total_mb"`
+	DiskTotalGB      float64 `json:"disk_total_gb"`
+	DiskUsedGB       float64 `json:"disk_used_gb"`
+	ACOnline         bool    `json:"ac_online"`
+	BatteryPct       int     `json:"battery_pct"`
+	BatteryHealth    int     `json:"battery_health"`
 	LidPolicy        string  `json:"lid_policy"`
 	PowerMode        string  `json:"power_mode"`
 	ScreenBrightness int     `json:"screen_brightness"`
 	PrimaryIP        string  `json:"primary_ip"`
-	PrimaryIFace  string  `json:"primary_iface"`
-	DownMbps      float64 `json:"down_mbps"`
-	UpMbps        float64 `json:"up_mbps"`
-	LatencyMs     float64 `json:"latency_ms"`
-	FirewallDrops int64   `json:"firewall_drops"`
-	DailyTotalGB  float64 `json:"daily_total_gb"`
+	PrimaryIFace     string  `json:"primary_iface"`
+	DownMbps         float64 `json:"down_mbps"`
+	UpMbps           float64 `json:"up_mbps"`
+	LatencyMs        float64 `json:"latency_ms"`
+	FirewallDrops    int64   `json:"firewall_drops"`
+	DailyTotalGB     float64 `json:"daily_total_gb"`
 }
 
-// Monitor samples host & network metrics cleanly with zero stutter.
+// Monitor samples host & network metrics cleanly with jiffy-safe caching and steady series cadence.
 type Monitor struct {
 	mu           sync.Mutex
 	demo         bool
 	version      string
 	lastIdle     uint64
 	lastTot      uint64
+	lastCPUPct   float64
+	lastCPUAt    time.Time
 	lastIFace    string
 	lastRx       uint64
 	lastTx       uint64
 	lastDown     float64
 	lastUp       float64
 	lastAt       time.Time
+	lastSeriesAt time.Time
 	lastLatMs    float64
 	lastDrops    int64
 	lastDropsAt  time.Time
@@ -99,7 +104,6 @@ func NewMonitor(demo bool, version string) *Monitor {
 	m := &Monitor{demo: demo, version: version}
 	now := time.Now().Unix()
 	if demo {
-		// Seed 60 smooth realistic points for immediate chart rendering
 		for i := 59; i >= 0; i-- {
 			wave := float64((i*7)%13) * 1.4
 			m.series = append(m.series, SeriesPoint{
@@ -152,25 +156,31 @@ func (m *Monitor) SampleHost(wanIFace string) HostMetrics {
 		hm.CPUMHz = readCPUMHzFallback()
 	}
 	hm.TempC = readMaxTempC()
-	hm.MemTotalMB, hm.MemUsedMB, hm.ZramMB = readMemStats()
+	hm.MemTotalMB, hm.MemUsedMB, hm.ZramMB, hm.SwapTotalMB = readMemStats()
 	hm.DiskTotalGB, hm.DiskUsedGB = readRootDiskGB()
 	hm.PrimaryIFace, hm.PrimaryIP = readPrimaryIP()
 	hm.ACOnline, hm.BatteryPct, hm.BatteryHealth = readBatteryStats()
-	hm.DownMbps, hm.UpMbps = m.readIFaceRate(wanIFace)
+	rateIF := wanIFace
+	if rateIF == "" || rateIF == "—" {
+		rateIF = hm.PrimaryIFace
+	}
+	hm.DownMbps, hm.UpMbps = m.readIFaceRate(rateIF)
 	hm.FirewallDrops = m.readFirewallDrops()
+
+	now := time.Now()
 	m.mu.Lock()
 	hm.LatencyMs = m.lastLatMs
-	m.mu.Unlock()
-
-	m.mu.Lock()
-	m.series = append(m.series, SeriesPoint{
-		TS:       time.Now().Unix(),
-		DownMbps: hm.DownMbps,
-		UpMbps:   hm.UpMbps,
-		LatMs:    hm.LatencyMs,
-	})
-	if len(m.series) > 360 {
-		m.series = m.series[len(m.series)-360:]
+	if m.lastSeriesAt.IsZero() || now.Sub(m.lastSeriesAt) >= 2*time.Second {
+		m.lastSeriesAt = now
+		m.series = append(m.series, SeriesPoint{
+			TS:       now.Unix(),
+			DownMbps: hm.DownMbps,
+			UpMbps:   hm.UpMbps,
+			LatMs:    hm.LatencyMs,
+		})
+		if len(m.series) > 360 {
+			m.series = m.series[len(m.series)-360:]
+		}
 	}
 	m.mu.Unlock()
 	return hm
@@ -182,9 +192,9 @@ func (m *Monitor) ListInterfaces(wanIF, lanIF string) []IFaceStat {
 	}
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return nil
+		return []IFaceStat{}
 	}
-	var out []IFaceStat
+	out := make([]IFaceStat, 0, len(ifaces))
 	for _, inf := range ifaces {
 		if inf.Flags&net.FlagLoopback != 0 {
 			continue
@@ -195,6 +205,8 @@ func (m *Monitor) ListInterfaces(wanIF, lanIF string) []IFaceStat {
 			MAC:  strings.ToUpper(inf.HardwareAddr.String()),
 		}
 		switch {
+		case inf.Name == wanIF && inf.Name == lanIF:
+			st.Role = "WAN+LAN"
 		case inf.Name == wanIF:
 			st.Role = "WAN"
 		case inf.Name == lanIF:
@@ -207,6 +219,8 @@ func (m *Monitor) ListInterfaces(wanIF, lanIF string) []IFaceStat {
 			st.Role = "SHAPING"
 		case strings.Contains(inf.Name, "."):
 			st.Role = "VLAN"
+		case isVirtualNIC(inf.Name):
+			st.Role = "VIRTUAL"
 		default:
 			st.Role = "LAN"
 		}
@@ -226,15 +240,21 @@ func (m *Monitor) ListInterfaces(wanIF, lanIF string) []IFaceStat {
 		st.RxErr = readUintFile(base + "/statistics/rx_errors")
 		st.TxErr = readUintFile(base + "/statistics/tx_errors")
 		st.Drops = readUintFile(base + "/statistics/rx_dropped") + readUintFile(base+"/statistics/tx_dropped")
-		if et, err := exec.Command("ethtool", inf.Name).Output(); err == nil {
-			for _, ln := range strings.Split(string(et), "\n") {
-				ln = strings.TrimSpace(ln)
-				if strings.HasPrefix(ln, "Speed:") {
-					st.Speed = strings.TrimSpace(strings.TrimPrefix(ln, "Speed:"))
-				} else if strings.HasPrefix(ln, "Duplex:") {
-					st.Duplex = strings.TrimSpace(strings.TrimPrefix(ln, "Duplex:"))
-				} else if strings.HasPrefix(ln, "Wake-on:") {
-					st.WoL = strings.Contains(ln, "g")
+		// Skip ethtool on virtual interfaces (saves dozens of subprocesses per poll)
+		if !isVirtualNIC(inf.Name) && IsSafeIFace(inf.Name) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			et, err := exec.CommandContext(ctx, "ethtool", "--", inf.Name).Output()
+			cancel()
+			if err == nil {
+				for _, ln := range strings.Split(string(et), "\n") {
+					ln = strings.TrimSpace(ln)
+					if strings.HasPrefix(ln, "Speed:") {
+						st.Speed = strings.TrimSpace(strings.TrimPrefix(ln, "Speed:"))
+					} else if strings.HasPrefix(ln, "Duplex:") {
+						st.Duplex = strings.TrimSpace(strings.TrimPrefix(ln, "Duplex:"))
+					} else if strings.HasPrefix(ln, "Wake-on:") {
+						st.WoL = strings.Contains(ln, "g")
+					}
 				}
 			}
 		}
@@ -244,6 +264,14 @@ func (m *Monitor) ListInterfaces(wanIF, lanIF string) []IFaceStat {
 }
 
 func (m *Monitor) readCPUPct() float64 {
+	m.mu.Lock()
+	if !m.lastCPUAt.IsZero() && time.Since(m.lastCPUAt) < 500*time.Millisecond {
+		v := m.lastCPUPct
+		m.mu.Unlock()
+		return v
+	}
+	m.mu.Unlock()
+
 	b, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0
@@ -254,7 +282,7 @@ func (m *Monitor) readCPUPct() float64 {
 		}
 		f := strings.Fields(ln)
 		var tot, idle uint64
-		for i := 1; i < len(f) && i <= 8; i++ { // Stop at steal (col 8) so guest/guest_nice aren't double-counted!
+		for i := 1; i < len(f) && i <= 8; i++ {
 			v, _ := strconv.ParseUint(f[i], 10, 64)
 			tot += v
 			if i == 4 || i == 5 {
@@ -262,17 +290,19 @@ func (m *Monitor) readCPUPct() float64 {
 			}
 		}
 		m.mu.Lock()
+		defer m.mu.Unlock()
 		prevTot, prevIdle := m.lastTot, m.lastIdle
 		m.lastTot, m.lastIdle = tot, idle
-		m.mu.Unlock()
+		m.lastCPUAt = time.Now()
 		if prevTot == 0 || tot <= prevTot || idle < prevIdle {
-			return 0
+			return m.lastCPUPct
 		}
 		dt, di := tot-prevTot, idle-prevIdle
 		if di > dt {
-			return 0
+			return m.lastCPUPct
 		}
-		return float64(dt-di) * 100.0 / float64(dt)
+		m.lastCPUPct = float64(dt-di) * 100.0 / float64(dt)
+		return m.lastCPUPct
 	}
 	return 0
 }
@@ -284,11 +314,17 @@ func (m *Monitor) readFirewallDrops() int64 {
 		m.mu.Unlock()
 		return v
 	}
-	m.lastDropsAt = time.Now()
+	prevDrops := m.lastDrops
 	m.mu.Unlock()
-	out, err := exec.Command("nft", "-j", "list", "chain", "inet", "portix_netos", "input").Output()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	out, err := exec.CommandContext(ctx, "nft", "-j", "list", "chain", "inet", "portix_netos", "input").Output()
+	cancel()
 	if err != nil {
-		return 0
+		m.mu.Lock()
+		m.lastDropsAt = time.Now()
+		m.mu.Unlock()
+		return prevDrops
 	}
 	var doc struct {
 		NFTables []struct {
@@ -303,7 +339,7 @@ func (m *Monitor) readFirewallDrops() int64 {
 		} `json:"nftables"`
 	}
 	if json.Unmarshal(out, &doc) != nil {
-		return 0
+		return prevDrops
 	}
 	var drops int64
 	for _, entry := range doc.NFTables {
@@ -318,33 +354,29 @@ func (m *Monitor) readFirewallDrops() int64 {
 	}
 	m.mu.Lock()
 	m.lastDrops = drops
+	m.lastDropsAt = time.Now()
 	m.mu.Unlock()
 	return drops
 }
 
 func (m *Monitor) readIFaceRate(iface string) (downMbps, upMbps float64) {
-	if iface == "" || iface == "—" {
-		iface, _ = readPrimaryIP()
-	}
-	if iface == "" || iface == "—" {
+	if !IsSafeIFace(iface) {
 		return 0, 0
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	rx := readUintFile("/sys/class/net/" + iface + "/statistics/rx_bytes")
 	tx := readUintFile("/sys/class/net/" + iface + "/statistics/tx_bytes")
 	now := time.Now()
-	m.mu.Lock()
 	if m.lastAt.IsZero() || m.lastIFace != iface {
 		m.lastIFace = iface
 		m.lastRx, m.lastTx, m.lastAt = rx, tx, now
 		m.lastDown, m.lastUp = 0, 0
-		m.mu.Unlock()
 		return 0, 0
 	}
 	dt := now.Sub(m.lastAt).Seconds()
 	if dt <= 0.25 {
-		d, u := m.lastDown, m.lastUp
-		m.mu.Unlock()
-		return d, u
+		return m.lastDown, m.lastUp
 	}
 	if rx >= m.lastRx {
 		downMbps = float64(rx-m.lastRx) * 8 / 1e6 / dt
@@ -354,7 +386,6 @@ func (m *Monitor) readIFaceRate(iface string) (downMbps, upMbps float64) {
 	}
 	m.lastRx, m.lastTx, m.lastAt = rx, tx, now
 	m.lastDown, m.lastUp = downMbps, upMbps
-	m.mu.Unlock()
 	return downMbps, upMbps
 }
 
@@ -424,7 +455,7 @@ func readMaxTempC() int {
 				continue
 			}
 			c := v / 1000
-			if c > maxT && c < 130 {
+			if c > maxT && c < 105 {
 				maxT = c
 			}
 		}
@@ -432,12 +463,12 @@ func readMaxTempC() int {
 	return maxT
 }
 
-func readMemStats() (tot, used, zram uint64) {
+func readMemStats() (tot, used, zram, swapTot uint64) {
 	b, err := os.ReadFile("/proc/meminfo")
 	if err != nil {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
-	var avail, swapTot uint64
+	var avail uint64
 	for _, ln := range strings.Split(string(b), "\n") {
 		f := strings.Fields(ln)
 		if len(f) < 2 {
@@ -453,15 +484,25 @@ func readMemStats() (tot, used, zram uint64) {
 			swapTot = kb / 1024
 		}
 	}
-	if zb := readUintFile("/sys/block/zram0/disksize"); zb > 0 {
-		zram = zb / (1024 * 1024)
-	} else {
-		zram = swapTot
+	// Sum active zram swap devices separately from plain disk swap partitions!
+	if sw, err := os.ReadFile("/proc/swaps"); err == nil {
+		for _, ln := range strings.Split(string(sw), "\n")[1:] {
+			f := strings.Fields(ln)
+			if len(f) >= 3 && strings.Contains(f[0], "/zram") {
+				kb, _ := strconv.ParseUint(f[2], 10, 64)
+				zram += kb / 1024
+			}
+		}
+	}
+	if zram == 0 {
+		if zb := readUintFile("/sys/block/zram0/disksize"); zb > 0 {
+			zram = zb / (1024 * 1024)
+		}
 	}
 	if tot >= avail {
 		used = tot - avail
 	}
-	return tot, used, zram
+	return tot, used, zram, swapTot
 }
 
 func readUptimeStr() string {
@@ -496,7 +537,7 @@ func readPrimaryIP() (string, string) {
 		return "—", "Offline"
 	}
 	for _, i := range ifs {
-		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagLoopback != 0 {
+		if i.Flags&net.FlagUp == 0 || i.Flags&net.FlagRunning == 0 || i.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		if isVirtualNIC(i.Name) || strings.Contains(i.Name, ".") {
@@ -514,25 +555,45 @@ func readPrimaryIP() (string, string) {
 
 func readBatteryStats() (ac bool, pct int, health int) {
 	pct, health = -1, -1
+	hasMains := false
+	var sumCap, batCount int64
+	var sumFull, sumDesign int64
 	dirs, _ := filepath.Glob("/sys/class/power_supply/*")
 	for _, d := range dirs {
+		typ := strings.ToLower(readTrimFile(filepath.Join(d, "type"), ""))
 		n := filepath.Base(d)
-		if strings.HasPrefix(n, "AC") || strings.HasPrefix(n, "ADP") {
+		if typ == "mains" || strings.HasPrefix(n, "AC") || strings.HasPrefix(n, "ADP") {
+			hasMains = true
 			if readTrimFile(filepath.Join(d, "online"), "0") == "1" {
 				ac = true
 			}
-		} else if strings.HasPrefix(n, "BAT") {
-			if v, err := strconv.Atoi(readTrimFile(filepath.Join(d, "capacity"), "-1")); err == nil {
-				pct = v
+		} else if typ == "battery" || strings.HasPrefix(n, "BAT") {
+			if v, err := strconv.Atoi(readTrimFile(filepath.Join(d, "capacity"), "-1")); err == nil && v >= 0 {
+				sumCap += int64(v)
+				batCount++
 			}
 			ef, _ := strconv.ParseInt(readTrimFile(filepath.Join(d, "energy_full"), "0"), 10, 64)
 			ed, _ := strconv.ParseInt(readTrimFile(filepath.Join(d, "energy_full_design"), "0"), 10, 64)
-			if ed > 0 && ef > 0 {
-				health = int(ef * 100 / ed)
-				if health > 100 {
-					health = 100
-				}
+			if ef == 0 || ed == 0 {
+				ef, _ = strconv.ParseInt(readTrimFile(filepath.Join(d, "charge_full"), "0"), 10, 64)
+				ed, _ = strconv.ParseInt(readTrimFile(filepath.Join(d, "charge_full_design"), "0"), 10, 64)
 			}
+			if ef > 0 && ed > 0 {
+				sumFull += ef
+				sumDesign += ed
+			}
+		}
+	}
+	if !hasMains && batCount == 0 {
+		ac = true // desktops/VMs with no power_supply entries are mains-powered
+	}
+	if batCount > 0 {
+		pct = int(sumCap / batCount)
+	}
+	if sumDesign > 0 && sumFull > 0 {
+		health = int(sumFull * 100 / sumDesign)
+		if health > 100 {
+			health = 100
 		}
 	}
 	return ac, pct, health

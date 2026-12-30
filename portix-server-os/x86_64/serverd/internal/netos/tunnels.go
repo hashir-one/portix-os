@@ -1,14 +1,17 @@
 package netos
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -69,35 +72,66 @@ func probeCloudflaredReady(port int) (bool, int) {
 		return false, 0
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return false, 0
+	}
 	var body struct {
 		Status           int `json:"status"`
 		ReadyConnections int `json:"readyConnections"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&body) == nil {
-		return resp.StatusCode == 200 && body.ReadyConnections > 0, body.ReadyConnections
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16*1024)).Decode(&body); err != nil {
+		return false, 0
 	}
-	return resp.StatusCode == 200, 0
+	return body.Status == 200 && body.ReadyConnections > 0, body.ReadyConnections
 }
 
 func probeCloudflaredProtocol(port int) string {
-	cli := &http.Client{Timeout: 600 * time.Millisecond}
+	cli := &http.Client{Timeout: 700 * time.Millisecond}
 	resp, err := cli.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", port))
 	if err != nil {
 		return ""
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if resp.StatusCode != 200 {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return ""
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
 		return ""
 	}
+	quicCount, h2Count := 0.0, 0.0
+	for _, ln := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(ln, "#") || !strings.Contains(ln, "cloudflared_tunnel_ha_connections") {
+			continue
+		}
+		f := strings.Fields(ln)
+		if len(f) < 2 {
+			continue
+		}
+		val, verr := strconv.ParseFloat(f[len(f)-1], 64)
+		if verr != nil {
+			continue
+		}
+		if strings.Contains(ln, `protocol="quic"`) {
+			quicCount += val
+		} else if strings.Contains(ln, `protocol="http2"`) {
+			h2Count += val
+		}
+	}
+	switch {
+	case quicCount > 0 && h2Count > 0:
+		return "QUIC+HTTP2"
+	case quicCount > 0:
+		return "QUIC"
+	case h2Count > 0:
+		return "HTTP2"
+	}
+	// Fallback for cloudflared builds without protocol label on ha_connections
 	s := string(raw)
-	if strings.Contains(s, "quic") && strings.Contains(s, "cloudflared_tunnel") {
-		if strings.Contains(s, `protocol="http2"`) {
-			return "HTTP2"
-		}
-		if strings.Contains(s, `protocol="quic"`) {
-			return "QUIC"
-		}
+	if strings.Contains(s, `protocol="quic"`) {
+		return "QUIC"
 	}
 	if strings.Contains(s, `protocol="http2"`) {
 		return "HTTP2"
@@ -120,7 +154,10 @@ func GetTunnelOverview(demo bool) TunnelOverview {
 	ov := TunnelOverview{Tunnels: []TunnelInfo{}}
 	if path, err := exec.LookPath("cloudflared"); err == nil && path != "" {
 		ov.Installed = true
-		if out, vErr := exec.Command("cloudflared", "--version").Output(); vErr == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		out, vErr := exec.CommandContext(ctx, "cloudflared", "--version").Output()
+		cancel()
+		if vErr == nil {
 			fields := strings.Fields(string(out))
 			if len(fields) >= 3 {
 				ov.Version = fields[0] + " " + fields[2]
@@ -139,10 +176,13 @@ func GetTunnelOverview(demo bool) TunnelOverview {
 			Protocol:    "",
 			Status:      "unconfigured",
 		}
-		if info, err := os.Stat(tunnelEnvPath(d.ID)); err == nil && info.Size() > 16 {
+		if info, err := os.Stat(tunnelEnvPath(d.ID)); err == nil && info.Size() >= 33 {
 			ti.Configured = true
 		}
-		if exec.Command("systemctl", "is-active", "--quiet", d.Unit).Run() == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		active := exec.CommandContext(ctx, "systemctl", "is-active", "--quiet", d.Unit).Run() == nil
+		cancel()
+		if active {
 			ti.Active = true
 			ti.Configured = true
 			ready, conns := probeCloudflaredReady(d.Metrics)
@@ -169,7 +209,6 @@ func ComputeHealthSummary(services []ServiceStatus) HealthSummary {
 	total := 0
 	healthy := 0
 	for _, s := range services {
-		// Skip optional tunnels if they aren't enabled yet so unconfigured servers still read healthy
 		if (s.Name == "portix-panel-tunnel" || s.Name == "portix-apps-tunnel") && !s.Enabled && !s.Active {
 			continue
 		}
@@ -179,7 +218,9 @@ func ComputeHealthSummary(services []ServiceStatus) HealthSummary {
 		}
 	}
 	label := "HEALTHY"
-	if healthy == 0 && total > 0 {
+	if total == 0 {
+		label = "UNKNOWN"
+	} else if healthy == 0 {
 		label = "OFFLINE"
 	} else if healthy < total {
 		label = "DEGRADED"
@@ -187,8 +228,8 @@ func ComputeHealthSummary(services []ServiceStatus) HealthSummary {
 	return HealthSummary{Healthy: healthy, Total: total, Label: fmt.Sprintf("%d/%d %s", healthy, total, label)}
 }
 
-// SaveTunnelToken persists a Cloudflare Tunnel token into a root-only 0600 env file
-// and installs/restarts the corresponding systemd unit without putting the secret in argv.
+// SaveTunnelToken atomically persists a Cloudflare Tunnel token into a 0600/0640 env file
+// and installs/restarts the corresponding systemd unit (running unprivileged as portix-cf when present).
 func SaveTunnelToken(id, token, domain string, demo bool) error {
 	var unit string
 	var port int
@@ -203,28 +244,57 @@ func SaveTunnelToken(id, token, domain string, demo bool) error {
 		return fmt.Errorf("unknown tunnel id: %s", id)
 	}
 	token = strings.TrimSpace(token)
-	if len(token) < 20 || len(token) > 4096 || !safeTunnelTokenRe.MatchString(token) {
+	if len(token) < 20 || len(token) > 4096 || !safeTunnelTokenRe.MatchString(token) || strings.Trim(token, "./_-+=") == "" {
 		return fmt.Errorf("invalid tunnel token (must be base64/URL-safe token with no spaces or newlines)")
 	}
 	cleanDomain := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(strings.ToLower(domain)), "https://"), "http://")
 	cleanDomain = strings.TrimSuffix(cleanDomain, "/")
-	if cleanDomain != "" && !safeDomainRe.MatchString(cleanDomain) {
+	if cleanDomain != "" && !IsSafeDomain(cleanDomain) {
 		return fmt.Errorf("invalid tunnel domain")
 	}
 	if demo {
 		return nil
 	}
-	cfBin := "/usr/local/bin/cloudflared"
-	if p, err := exec.LookPath("cloudflared"); err == nil && p != "" {
-		cfBin = p
+	cfBin, err := exec.LookPath("cloudflared")
+	if err != nil || cfBin == "" || strings.ContainsAny(cfBin, " \t\r\n\"") {
+		return fmt.Errorf("cloudflared binary is not installed")
 	}
-	_ = os.MkdirAll("/etc/portix", 0750)
+	_ = os.MkdirAll("/etc/portix", 0755)
+	envPath := tunnelEnvPath(id)
+	tmpEnv, err := os.CreateTemp("/etc/portix", ".tunnel-"+id+"-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpEnvPath := tmpEnv.Name()
 	envContent := fmt.Sprintf("TUNNEL_TOKEN=%s\n", token)
-	if err := os.WriteFile(tunnelEnvPath(id), []byte(envContent), 0600); err != nil {
+	if _, err := tmpEnv.WriteString(envContent); err != nil {
+		_ = tmpEnv.Close()
+		_ = os.Remove(tmpEnvPath)
+		return err
+	}
+	envPerm := os.FileMode(0600)
+	userLine := ""
+	if u, uerr := user.Lookup("portix-cf"); uerr == nil {
+		uid, _ := strconv.Atoi(u.Uid)
+		gid, _ := strconv.Atoi(u.Gid)
+		_ = tmpEnv.Chown(0, gid)
+		envPerm = 0640
+		userLine = "User=portix-cf\nGroup=portix-cf\n"
+		_ = uid
+	}
+	_ = tmpEnv.Chmod(envPerm)
+	if err := tmpEnv.Close(); err != nil {
+		_ = os.Remove(tmpEnvPath)
+		return err
+	}
+	if err := os.Rename(tmpEnvPath, envPath); err != nil {
+		_ = os.Remove(tmpEnvPath)
 		return err
 	}
 	if cleanDomain != "" {
 		_ = os.WriteFile(tunnelMetaPath(id), []byte(cleanDomain+"\n"), 0644)
+	} else {
+		_ = os.Remove(tunnelMetaPath(id))
 	}
 	execLine := fmt.Sprintf("%s tunnel --no-autoupdate --metrics 127.0.0.1:%d run", cfBin, port)
 	if _, err := os.Stat("/usr/local/bin/portix-tunnel-run"); err == nil {
@@ -237,20 +307,26 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-EnvironmentFile=%s
+%sEnvironmentFile=%s
 ExecStart=%s
 Restart=always
 RestartSec=6
 
 [Install]
 WantedBy=multi-user.target
-`, id, tunnelEnvPath(id), execLine)
+`, id, userLine, envPath, execLine)
 	if err := os.WriteFile(filepath.Join("/etc/systemd/system", unit+".service"), []byte(unitFile), 0644); err != nil {
 		return err
 	}
-	_ = exec.Command("systemctl", "daemon-reload").Run()
-	_ = exec.Command("systemctl", "enable", unit+".service").Run()
-	out, err := exec.Command("systemctl", "restart", unit+".service").CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "systemctl", "daemon-reload").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl daemon-reload: %s", strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.CommandContext(ctx, "systemctl", "enable", unit+".service").CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl enable: %s", strings.TrimSpace(string(out)))
+	}
+	out, err := exec.CommandContext(ctx, "systemctl", "restart", unit+".service").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%s", strings.TrimSpace(string(out)))
 	}
@@ -268,6 +344,11 @@ func ControlTunnel(id, action string, demo bool) error {
 	}
 	if unit == "" {
 		return fmt.Errorf("unknown tunnel id: %s", id)
+	}
+	if !demo && action == "start" {
+		if info, err := os.Stat(tunnelEnvPath(id)); err != nil || info.Size() < 33 {
+			return fmt.Errorf("tunnel %s is not configured yet — add a token first", id)
+		}
 	}
 	return ControlService(unit, action, demo)
 }

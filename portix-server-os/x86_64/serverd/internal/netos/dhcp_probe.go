@@ -17,24 +17,21 @@ func EncodeDHCPDiscover(mac net.HardwareAddr, xid uint32) []byte {
 	pkt[1] = 1 // Ethernet
 	pkt[2] = 6 // MAC length
 	binary.BigEndian.PutUint32(pkt[4:8], xid)
-	binary.BigEndian.PutUint16(pkt[10:12], 0x8000) // broadcast reply flag so we catch it without owning IP
+	binary.BigEndian.PutUint16(pkt[10:12], 0x8000) // broadcast reply flag
 	copy(pkt[28:34], mac)
 	copy(pkt[236:240], dhcpMagicCookie)
 	i := 240
-	// Option 53: DHCP Message Type = DISCOVER (1)
 	pkt[i], pkt[i+1], pkt[i+2] = 53, 1, 1
 	i += 3
-	// Option 55: Parameter Request List (subnet, router, dns)
 	pkt[i], pkt[i+1], pkt[i+2], pkt[i+3], pkt[i+4] = 55, 3, 1, 3, 6
 	i += 5
-	// Option 255: End
 	pkt[i] = 255
 	return pkt
 }
 
 // ParseDHCPOffer checks if pkt is a DHCPOFFER matching xid and extracts Option 54 Server Identifier IP.
 func ParseDHCPOffer(pkt []byte, wantXID uint32) (serverIP string, ok bool) {
-	if len(pkt) < 244 || pkt[0] != 2 { // BOOTREPLY
+	if len(pkt) < 244 || pkt[0] != 2 || pkt[1] != 1 || pkt[2] != 6 {
 		return "", false
 	}
 	if binary.BigEndian.Uint32(pkt[4:8]) != wantXID {
@@ -64,7 +61,7 @@ func ParseDHCPOffer(pkt []byte, wantXID uint32) (serverIP string, ok bool) {
 			break
 		}
 		val := pkt[pos+2 : pos+2+olen]
-		if opt == 53 && olen == 1 && val[0] == 2 { // DHCPOFFER
+		if opt == 53 && olen == 1 && val[0] == 2 {
 			isOffer = true
 		}
 		if opt == 54 && olen == 4 {
@@ -81,18 +78,19 @@ func ParseDHCPOffer(pkt []byte, wantXID uint32) (serverIP string, ok bool) {
 	return serverIP, true
 }
 
-// probeDHCPBroadcast performs a real read-only UDP DHCPDISCOVER probe with a 2.5s timeout.
 func probeDHCPBroadcast(iface string) DHCPProbeResult {
 	ifc, err := net.InterfaceByName(iface)
 	if err != nil {
-		return DHCPProbeResult{IFace: iface, Detail: fmt.Sprintf("Interface %s not found.", iface)}
+		return DHCPProbeResult{IFace: iface, ProbeUnavailable: true, Detail: fmt.Sprintf("Interface %s not found.", iface)}
 	}
 	mac := ifc.HardwareAddr
 	if len(mac) < 6 {
 		mac = net.HardwareAddr{0x02, 0x50, 0x4f, 0x52, 0x54, 0x01}
 	}
 	var xidBuf [4]byte
-	_, _ = rand.Read(xidBuf[:])
+	if _, rerr := rand.Read(xidBuf[:]); rerr != nil {
+		return DHCPProbeResult{IFace: iface, ProbeUnavailable: true, Detail: "RNG error during DHCP probe."}
+	}
 	xid := binary.BigEndian.Uint32(xidBuf[:])
 	pkt := EncodeDHCPDiscover(mac, xid)
 
@@ -106,23 +104,44 @@ func probeDHCPBroadcast(iface string) DHCPProbeResult {
 		}
 	}
 	defer pc.Close()
-	_ = pc.SetDeadline(time.Now().Add(2500 * time.Millisecond))
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	_ = pc.SetDeadline(deadline)
 
 	dst := &net.UDPAddr{IP: net.IPv4bcast, Port: 67}
 	if _, err := pc.WriteTo(pkt, dst); err != nil {
-		return DHCPProbeResult{IFace: iface, Detail: fmt.Sprintf("DHCP probe send failed on %s: %v", iface, err)}
+		return DHCPProbeResult{
+			IFace:            iface,
+			Conflict:         false,
+			ProbeUnavailable: true,
+			Detail:           fmt.Sprintf("DHCP probe send failed on %s: %v", iface, err),
+		}
+	}
+	localIPs := map[string]bool{}
+	if addrs, aerr := ifc.Addrs(); aerr == nil {
+		for _, a := range addrs {
+			if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil {
+				localIPs[ipn.IP.To4().String()] = true
+			}
+		}
 	}
 	buf := make([]byte, 1500)
-	for {
+	for time.Now().Before(deadline) {
 		n, addr, rerr := pc.ReadFrom(buf)
 		if rerr != nil {
-			break
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				break
+			}
+			continue
 		}
 		if srvIP, ok := ParseDHCPOffer(buf[:n], xid); ok {
 			if srvIP == "" || srvIP == "0.0.0.0" {
 				if ua, ok2 := addr.(*net.UDPAddr); ok2 {
 					srvIP = ua.IP.String()
 				}
+			}
+			// Ignore PortixOS's own local dnsmasq if already running in gateway mode.
+			if localIPs[srvIP] {
+				continue
 			}
 			return DHCPProbeResult{
 				IFace:    iface,

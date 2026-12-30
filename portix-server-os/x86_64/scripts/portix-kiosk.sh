@@ -3,33 +3,31 @@
 # Guaranteed visible mouse cursor + fullscreen across VMware (no 3D), VirtualBox, GMA 4500MHD & UEFI!
 set -eu
 
-TOKEN=""
-if [ -r /run/portixos-kiosk.token ]; then
-    TOKEN="$(cat /run/portixos-kiosk.token)"
-fi
-
+# Only open Disk Installer in actual installer mode (never Try Live RAM mode!)
 TARGET_URL="http://127.0.0.1:8443/"
-if [ -f /etc/portix/.live-iso ]; then
-    if [ -n "$TOKEN" ]; then
-        TARGET_URL="http://127.0.0.1:8443/installer?kiosk=${TOKEN}"
-    else
-        TARGET_URL="http://127.0.0.1:8443/installer"
-    fi
+if [ -f /etc/portix/.live-iso ] && [ ! -f /etc/portix/.try-live ]; then
+    TARGET_URL="http://127.0.0.1:8443/installer"
 fi
 
-# Wait up to 24s for portixosd to bind :8443 so slow CPUs never show a connection error page
+# Wait up to 40s for portixosd to bind :8443 so slow CPUs never show a connection error page.
+# (Plymouth step 6 runs separately as root in portix-boot-console.service.)
 i=0
-while [ "$i" -lt 60 ]; do
+while [ "$i" -lt 100 ]; do
     if curl -fsS -m 1 http://127.0.0.1:8443/api/health >/dev/null 2>&1; then
-        command -v /usr/local/bin/portix-boot-step >/dev/null 2>&1 && /usr/local/bin/portix-boot-step console >/dev/null 2>&1 || true
         break
     fi
     sleep 0.4
     i=$((i + 1))
 done
 
-XINIT_RC="${HOME:-/home/portix-ui}/.xinitrc"
-LOG_FILE="${HOME:-/home/portix-ui}/portix-kiosk.log"
+HOME_DIR="${HOME:-/home/portix-ui}"
+XINIT_RC="$HOME_DIR/.xinitrc"
+LOG_FILE="$HOME_DIR/portix-kiosk.log"
+
+# Cap kiosk log size across reboots
+if [ -f "$LOG_FILE" ] && [ "$(wc -c < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    mv -f "$LOG_FILE" "${LOG_FILE}.old" 2>/dev/null || true
+fi
 
 cat > "$XINIT_RC" <<EOF
 #!/bin/sh
@@ -48,6 +46,6 @@ exec chromium --kiosk --incognito --no-first-run --noerrdialogs \
     --window-position=0,0 --start-fullscreen --start-maximized \
     "${TARGET_URL}"
 EOF
-chmod 0755 "$XINIT_RC"
+chmod 0700 "$XINIT_RC"
 
 exec startx "$XINIT_RC" -- :0 vt1 -nolisten tcp -keeptty > "$LOG_FILE" 2>&1

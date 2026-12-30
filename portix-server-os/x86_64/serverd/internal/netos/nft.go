@@ -5,15 +5,11 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
 )
-
-var safeIFaceRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,16}$`)
-var safePortListRe = regexp.MustCompile(`^[0-9,\-]{1,64}$`)
 
 // RenderNftRuleset generates a single atomic `table inet portix_netos` ruleset.
 // Strictly isolated from Docker's `ip`/`ip6` chains — never flushes the whole netfilter ruleset!
@@ -21,40 +17,16 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	var sb strings.Builder
 	cfg := b.Config
 	isGW := cfg.Mode == "single-nic-gw" || cfg.Mode == "dual-nic-gw"
+	lanOK := IsSafeIFace(cfg.LANIFace)
+	wanOK := IsSafeIFace(cfg.WANIFace)
+	guestOK := b.GuestConfig.Enabled && IsSafeIFace(b.GuestConfig.Iface)
+	lanNet := lanSubnetCIDR(cfg)
 
 	sb.WriteString("table inet portix_netos\n")
 	sb.WriteString("delete table inet portix_netos\n")
 	sb.WriteString("table inet portix_netos {\n")
 
-	// Accounting sets / counters per managed device & active guest sessions
-	sb.WriteString("  chain acct {\n")
-	sb.WriteString("    type filter hook forward priority -10; policy accept;\n")
-	for _, d := range b.Devices {
-		ip := net.ParseIP(d.IP)
-		hw, ok := isValidNonZeroMAC(d.MAC)
-		if ip == nil || ip.To4() == nil || !ok {
-			continue
-		}
-		tag := strings.ReplaceAll(strings.ToLower(hw.String()), ":", "")
-		fmt.Fprintf(&sb, "    ip saddr %s counter comment \"tx_%s\"\n", ip.To4().String(), tag)
-		fmt.Fprintf(&sb, "    ip daddr %s counter comment \"rx_%s\"\n", ip.To4().String(), tag)
-	}
-	if b.GuestConfig.Enabled && safeIFaceRe.MatchString(b.GuestConfig.Iface) {
-		for _, g := range b.GuestAllowed {
-			if g.ID <= 0 {
-				continue
-			}
-			ip4 := net.ParseIP(strings.TrimSpace(g.IP)).To4()
-			if ip4 == nil {
-				continue
-			}
-			fmt.Fprintf(&sb, "    iifname \"%s\" ip saddr %s counter comment \"gtx_%d\"\n", b.GuestConfig.Iface, ip4.String(), g.ID)
-			fmt.Fprintf(&sb, "    oifname \"%s\" ip daddr %s counter comment \"grx_%d\"\n", b.GuestConfig.Iface, ip4.String(), g.ID)
-		}
-	}
-	sb.WriteString("  }\n\n")
-
-	// Host INPUT chain (anti-lockout + DoS guards + RFC1918 SSH/Panel + custom INPUT rules)
+	// Host INPUT chain (anti-lockout + DoS guards + guest isolation + RFC1918 SSH/Panel + custom INPUT rules)
 	sb.WriteString("  chain input {\n")
 	sb.WriteString("    type filter hook input priority filter - 5; policy drop;\n")
 	sb.WriteString("    iif \"lo\" accept\n")
@@ -62,36 +34,57 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	sb.WriteString("    iifname \"docker0\" accept\n")
 	sb.WriteString("    iifname \"br-*\" accept\n")
 	if cfg.ICMPRateLimit {
-		sb.WriteString("    ip protocol icmp limit rate 15/second accept\n")
-		sb.WriteString("    ip6 nexthdr ipv6-icmp limit rate 15/second accept\n")
+		// Always allow essential NDP/RA/PMTU ICMPv6 so LAN IPv6 never breaks under burst!
+		sb.WriteString("    ip6 nexthdr ipv6-icmp icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-solicit, nd-router-advert, packet-too-big, time-exceeded, parameter-problem } accept\n")
+		sb.WriteString("    ip protocol icmp meter icmp4_lim { ip saddr limit rate 15/second burst 30 packets } accept\n")
+		sb.WriteString("    ip6 nexthdr ipv6-icmp meter icmp6_lim { ip6 saddr limit rate 15/second burst 30 packets } accept\n")
 	} else {
 		sb.WriteString("    ip protocol icmp accept\n")
 		sb.WriteString("    ip6 nexthdr ipv6-icmp accept\n")
 	}
 	if cfg.SYNFloodGuard {
-		// Drop only excess SYN packets (>40/s); legitimate SYNs fall through to ACLs & policy drop!
-		sb.WriteString("    tcp flags & (fin | syn | rst | ack) == syn ct state new limit rate over 40/second burst 80 packets drop\n")
+		// Per-source-IP SYN guard prevents one noisy client from starving everyone else's handshakes!
+		sb.WriteString("    tcp flags & (fin | syn | rst | ack) == syn ct state new meter syn4_lim { ip saddr limit rate over 40/second burst 80 packets } drop\n")
+		sb.WriteString("    tcp flags & (fin | syn | rst | ack) == syn ct state new meter syn6_lim { ip6 saddr limit rate over 40/second burst 80 packets } drop\n")
 	}
-	sb.WriteString("    udp dport 5353 accept\n")
 	sb.WriteString("    udp sport 67 udp dport 68 accept\n")
-	if isGW && safeIFaceRe.MatchString(cfg.LANIFace) {
+	if isGW && lanOK {
 		fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept\n", cfg.LANIFace)
 		fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport 53 accept\n", cfg.LANIFace)
 		for _, v := range b.VLANs {
-			if v.Enabled && v.ID > 1 && v.ID <= 4094 && safeIFaceRe.MatchString(v.Parent) {
+			if v.Enabled && v.ID > 1 && v.ID <= 4094 && IsSafeIFace(v.Parent) {
 				vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
-				fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept\n", vName)
-				fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport 53 accept\n", vName)
+				if len(vName) <= 15 {
+					fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept\n", vName)
+					fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport 53 accept\n", vName)
+				}
 			}
 		}
 	}
-	// Guest AP DHCP, DNS & Captive Portal access (explicitly allowed, THEN drop all other guest->host traffic BEFORE RFC1918 admin accept!)
-	guestOK := b.GuestConfig.Enabled && safeIFaceRe.MatchString(b.GuestConfig.Iface)
+	// Guest AP DHCP, DNS & Captive Portal access (explicitly allowed, THEN drop all other guest->host traffic BEFORE RFC1918/mDNS!)
 	if guestOK {
 		gIf := b.GuestConfig.Iface
 		fmt.Fprintf(&sb, "    iifname \"%s\" udp dport { 53, 67 } accept comment \"guest_dns_dhcp\"\n", gIf)
-		fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport { 53, 80, 8088 } accept comment \"guest_portal\"\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport { 53, 8088 } accept comment \"guest_portal\"\n", gIf)
+		fmt.Fprintf(&sb, "    iifname \"%s\" ct status dnat tcp dport 8088 accept comment \"guest_portal_dnat\"\n", gIf)
 		fmt.Fprintf(&sb, "    iifname \"%s\" drop comment \"guest_block_admin\"\n", gIf)
+	}
+	// Isolated secondary VLANs may not access host admin ports (SSH/HTTP/HTTPS/Panel)
+	if isGW {
+		for _, v := range b.VLANs {
+			if v.Enabled && v.Isolated && v.ID > 1 && v.ID <= 4094 && IsSafeIFace(v.Parent) {
+				vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
+				if len(vName) <= 15 {
+					fmt.Fprintf(&sb, "    iifname \"%s\" tcp dport { 22, 80, 443, 8443 } drop comment \"vlan_%d_block_admin\"\n", vName, v.ID)
+				}
+			}
+		}
+	}
+	// mDNS only off WAN and below guest_block_admin
+	if cfg.Mode == "dual-nic-gw" && wanOK {
+		fmt.Fprintf(&sb, "    iifname != \"%s\" udp dport 5353 accept\n", cfg.WANIFace)
+	} else {
+		sb.WriteString("    udp dport 5353 accept\n")
 	}
 	// User custom INPUT ACL rules run BEFORE default management allow rules
 	for _, r := range b.ACLRules {
@@ -103,7 +96,7 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 		}
 	}
 	// Anti-lockout management access (in dual-nic-gw, NEVER expose SSH/panel on WAN interface!)
-	if cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace) {
+	if cfg.Mode == "dual-nic-gw" && wanOK {
 		fmt.Fprintf(&sb, "    iifname != \"%s\" ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 } tcp dport { 22, 80, 443, 8443 } accept\n", cfg.WANIFace)
 		fmt.Fprintf(&sb, "    iifname != \"%s\" ip6 saddr fe80::/10 tcp dport { 22, 80, 443, 8443 } accept\n", cfg.WANIFace)
 	} else {
@@ -113,49 +106,123 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 	sb.WriteString("    counter comment \"default_drop_input\"\n")
 	sb.WriteString("  }\n\n")
 
-	// Forward chain (only restricts routed traffic in Gateway modes; always preserves Docker!)
+	// Trusted MAC set for strict QuarantineUnknown allowlist enforcement
+	if isGW && cfg.QuarantineUnknown {
+		seenMAC := map[string]bool{}
+		var trustedEls []string
+		addTrusted := func(raw string) {
+			if hw, ok := isValidNonZeroMAC(raw); ok {
+				m := strings.ToLower(hw.String())
+				if !seenMAC[m] {
+					seenMAC[m] = true
+					trustedEls = append(trustedEls, m)
+				}
+			}
+		}
+		addTrusted(cfg.AdminMAC)
+		for _, d := range b.Devices {
+			if d.Trusted || d.IsAdmin {
+				addTrusted(d.MAC)
+			}
+		}
+		sb.WriteString("  set trusted_macs {\n")
+		sb.WriteString("    type ether_addr\n")
+		if len(trustedEls) > 0 {
+			fmt.Fprintf(&sb, "    elements = { %s }\n", strings.Join(trustedEls, ", "))
+		}
+		sb.WriteString("  }\n\n")
+	}
+
+	// Forward chain (only restricts routed traffic in Gateway modes; preserves Docker off WAN!)
 	sb.WriteString("  chain forward {\n")
 	sb.WriteString("    type filter hook forward priority filter - 5; policy accept;\n")
 	sb.WriteString("    ct state established,related accept\n")
 	sb.WriteString("    iifname \"docker0\" accept\n")
 	sb.WriteString("    iifname \"br-*\" accept\n")
-	sb.WriteString("    oifname \"docker0\" accept\n")
-	sb.WriteString("    oifname \"br-*\" accept\n")
+	if cfg.Mode == "dual-nic-gw" && wanOK {
+		fmt.Fprintf(&sb, "    iifname != \"%s\" oifname \"docker0\" accept\n", cfg.WANIFace)
+		fmt.Fprintf(&sb, "    iifname != \"%s\" oifname \"br-*\" accept\n", cfg.WANIFace)
+	} else {
+		sb.WriteString("    oifname \"docker0\" accept\n")
+		sb.WriteString("    oifname \"br-*\" accept\n")
+	}
 
 	if isGW {
-		if cfg.BogonFilter && safeIFaceRe.MatchString(cfg.WANIFace) {
-			fmt.Fprintf(&sb, "    iifname \"%s\" ip saddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 224.0.0.0/4 } drop\n", cfg.WANIFace)
+		if cfg.BogonFilter && wanOK {
+			fmt.Fprintf(&sb, "    iifname \"%s\" ip saddr { 0.0.0.0/8, 127.0.0.0/8, 169.254.0.0/16, 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } drop\n", cfg.WANIFace)
 		}
 		// Anti-lockout admin MAC bypass
-		if mac, err := net.ParseMAC(cfg.AdminMAC); err == nil {
-			fmt.Fprintf(&sb, "    ether saddr %s accept comment \"admin_antilockout\"\n", mac.String())
+		if hw, ok := isValidNonZeroMAC(cfg.AdminMAC); ok {
+			fmt.Fprintf(&sb, "    ether saddr %s accept comment \"admin_antilockout\"\n", strings.ToLower(hw.String()))
 		}
-		// Per-device blocks, timed pauses, schedules, and over-quota blocks
+		// Quarantine unknown LAN clients immediately (even before DHCP lease sync or for static IPs!)
+		if cfg.QuarantineUnknown && lanOK {
+			fmt.Fprintf(&sb, "    iifname \"%s\" ether saddr != @trusted_macs counter drop comment \"quarantine\"\n", cfg.LANIFace)
+		}
+		// Per-device blocks, timed pauses, schedules, and over-quota blocks (deduplicated IPs!)
+		seenBlkIP := map[string]bool{}
 		for _, d := range b.Devices {
 			if d.IsAdmin {
 				continue
 			}
-			mac, merr := net.ParseMAC(d.MAC)
+			hw, okMAC := isValidNonZeroMAC(d.MAC)
 			ip := net.ParseIP(d.IP)
 			state := store.ComputeQuotaState(d, now)
 			schedBlocked := inBlockedSchedule(d.Schedule, now)
 			if state == "blocked" || schedBlocked {
-				if merr == nil {
-					fmt.Fprintf(&sb, "    ether saddr %s counter drop comment \"blk_%s\"\n", mac.String(), d.MAC)
+				if okMAC {
+					mStr := strings.ToLower(hw.String())
+					fmt.Fprintf(&sb, "    ether saddr %s counter drop comment \"blk_%s\"\n", mStr, mStr)
+					fmt.Fprintf(&sb, "    ether daddr %s counter drop comment \"blk_dl_%s\"\n", mStr, mStr)
 				}
-				if ip != nil && ip.To4() != nil {
-					fmt.Fprintf(&sb, "    ip saddr %s counter drop\n", ip.String())
-					fmt.Fprintf(&sb, "    ip daddr %s counter drop\n", ip.String())
+				if ip != nil {
+					if ip4 := ip.To4(); ip4 != nil {
+						ipStr := ip4.String()
+						if !seenBlkIP[ipStr] {
+							seenBlkIP[ipStr] = true
+							fmt.Fprintf(&sb, "    ip saddr %s counter drop\n", ipStr)
+							fmt.Fprintf(&sb, "    ip daddr %s counter drop\n", ipStr)
+						}
+					} else {
+						ipStr := ip.String()
+						if !seenBlkIP[ipStr] {
+							seenBlkIP[ipStr] = true
+							fmt.Fprintf(&sb, "    ip6 saddr %s counter drop\n", ipStr)
+							fmt.Fprintf(&sb, "    ip6 daddr %s counter drop\n", ipStr)
+						}
+					}
 				}
-			} else if cfg.QuarantineUnknown && !d.Trusted && merr == nil {
-				fmt.Fprintf(&sb, "    ether saddr %s counter drop comment \"quarantine\"\n", mac.String())
+			} else if cfg.QuarantineUnknown && !d.Trusted && okMAC {
+				fmt.Fprintf(&sb, "    ether saddr %s counter drop comment \"quarantine\"\n", strings.ToLower(hw.String()))
 			}
 		}
-		// VLAN isolation rules
+		// VLAN isolation rules: in single-nic-gw, LANIFace IS also the modem uplink, so scope drops to lanNet!
 		for _, v := range b.VLANs {
-			if v.Enabled && v.Isolated && v.ID > 1 && safeIFaceRe.MatchString(v.Parent) {
-				vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
-				fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" counter drop comment \"vlan_%d_iso\"\n", vName, cfg.LANIFace, v.ID)
+			if !v.Enabled || !v.Isolated || v.ID <= 1 || v.ID > 4094 || !IsSafeIFace(v.Parent) {
+				continue
+			}
+			vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
+			if len(vName) > 15 {
+				continue
+			}
+			if lanOK {
+				if cfg.Mode == "single-nic-gw" && lanNet != "" {
+					fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" ip daddr %s counter drop comment \"vlan_%d_iso\"\n", vName, cfg.LANIFace, lanNet, v.ID)
+				} else if cfg.Mode == "dual-nic-gw" {
+					fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" counter drop comment \"vlan_%d_iso\"\n", vName, cfg.LANIFace, v.ID)
+				}
+			}
+			for _, ov := range b.VLANs {
+				if !ov.Enabled || ov.ID <= 1 || ov.ID > 4094 || ov.ID == v.ID || !IsSafeIFace(ov.Parent) {
+					continue
+				}
+				ovName := fmt.Sprintf("%s.%d", ov.Parent, ov.ID)
+				if len(ovName) <= 15 {
+					fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" counter drop comment \"vlan_%d_iso_%d\"\n", vName, ovName, v.ID, ov.ID)
+				}
+			}
+			if guestOK {
+				fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" counter drop comment \"vlan_%d_iso_guest\"\n", vName, b.GuestConfig.Iface, v.ID)
 			}
 		}
 		// User custom FWD ACL rules
@@ -168,23 +235,65 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 			}
 		}
 	}
+	sb.WriteString("  }\n\n")
+
+	// Accounting runs at priority 0 (AFTER forward & guest_forward drops) so dropped packets never drain quotas!
+	sb.WriteString("  chain acct {\n")
+	sb.WriteString("    type filter hook forward priority 0; policy accept;\n")
+	seenAcctIP := map[string]bool{}
+	for _, d := range b.Devices {
+		ip := net.ParseIP(d.IP)
+		hw, ok := isValidNonZeroMAC(d.MAC)
+		if ip == nil || !ok {
+			continue
+		}
+		tag := strings.ReplaceAll(strings.ToLower(hw.String()), ":", "")
+		if ip4 := ip.To4(); ip4 != nil {
+			ipStr := ip4.String()
+			if seenAcctIP[ipStr] {
+				continue
+			}
+			seenAcctIP[ipStr] = true
+			fmt.Fprintf(&sb, "    ip saddr %s counter comment \"tx_%s\"\n", ipStr, tag)
+			fmt.Fprintf(&sb, "    ip daddr %s counter comment \"rx_%s\"\n", ipStr, tag)
+		} else {
+			ipStr := ip.String()
+			if seenAcctIP[ipStr] {
+				continue
+			}
+			seenAcctIP[ipStr] = true
+			fmt.Fprintf(&sb, "    ip6 saddr %s counter comment \"tx_%s\"\n", ipStr, tag)
+			fmt.Fprintf(&sb, "    ip6 daddr %s counter comment \"rx_%s\"\n", ipStr, tag)
+		}
+	}
+	if guestOK {
+		for _, g := range b.GuestAllowed {
+			if g.ID <= 0 {
+				continue
+			}
+			ip4 := net.ParseIP(strings.TrimSpace(g.IP)).To4()
+			if ip4 == nil {
+				continue
+			}
+			fmt.Fprintf(&sb, "    iifname \"%s\" ip saddr %s counter comment \"gtx_%d\"\n", b.GuestConfig.Iface, ip4.String(), g.ID)
+			fmt.Fprintf(&sb, "    oifname \"%s\" ip daddr %s counter comment \"grx_%d\"\n", b.GuestConfig.Iface, ip4.String(), g.ID)
+		}
+	}
 	sb.WriteString("  }\n")
 
-	// NAT, Captive-Portal Port-80 Redirect & Port Forwards:
-	// Never disturbs Docker's ip/ip6 chains!
+	// NAT, Captive-Portal Port-80 Redirect & Port Forwards (strictly IPv4 masquerade; never NAT66!)
 	guestNet := ""
 	if guestOK {
 		guestNet = subnetFromCIDR(b.GuestConfig.SubnetCIDR, b.GuestConfig.GatewayIP)
 	}
-	needPrerouting := (cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace)) || guestOK
+	needPrerouting := (cfg.Mode == "dual-nic-gw" && wanOK) || guestOK
 	if needPrerouting {
 		sb.WriteString("\n  chain prerouting {\n")
 		sb.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
 		if guestOK {
-			// OS captive-portal probes (Android/iOS/Windows) hit TCP port 80 -> redirect unapproved guests to :8088!
 			fmt.Fprintf(&sb, "    iifname \"%s\" ether saddr . ip saddr != @guest_allowed tcp dport 80 redirect to :8088 comment \"guest_captive_redir\"\n", b.GuestConfig.Iface)
 		}
-		if cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace) {
+		if cfg.Mode == "dual-nic-gw" && wanOK {
 			for _, pf := range b.PortForwards {
 				if !pf.Enabled || pf.ExtPort <= 0 || pf.ExtPort > 65535 || pf.IntPort <= 0 || pf.IntPort > 65535 {
 					continue
@@ -207,32 +316,37 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 		sb.WriteString("  }\n")
 	}
 
-	needPostrouting := (cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace)) ||
-		(cfg.Mode == "single-nic-gw" && safeIFaceRe.MatchString(cfg.LANIFace) && lanSubnetCIDR(cfg) != "") ||
+	needPostrouting := (cfg.Mode == "dual-nic-gw" && wanOK) ||
+		(cfg.Mode == "single-nic-gw" && lanOK && lanNet != "") ||
 		(guestOK && guestNet != "")
 	if needPostrouting {
 		sb.WriteString("\n  chain postrouting {\n")
 		sb.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
-		if cfg.Mode == "dual-nic-gw" && safeIFaceRe.MatchString(cfg.WANIFace) {
-			fmt.Fprintf(&sb, "    oifname \"%s\" masquerade comment \"portix_dual_nat\"\n", cfg.WANIFace)
-		} else if cfg.Mode == "single-nic-gw" && safeIFaceRe.MatchString(cfg.LANIFace) {
-			lanNet := lanSubnetCIDR(cfg)
+		if cfg.Mode == "dual-nic-gw" && wanOK {
+			fmt.Fprintf(&sb, "    meta nfproto ipv4 oifname \"%s\" masquerade comment \"portix_dual_nat\"\n", cfg.WANIFace)
+		} else if cfg.Mode == "single-nic-gw" && lanOK {
 			if lanNet != "" {
-				fmt.Fprintf(&sb, "    iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_hairpin_nat\"\n",
+				fmt.Fprintf(&sb, "    meta nfproto ipv4 iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_hairpin_nat\"\n",
 					cfg.LANIFace, cfg.LANIFace, lanNet, lanNet)
 			}
 			for _, v := range b.VLANs {
-				if v.Enabled && v.ID > 1 && v.ID <= 4094 {
+				if v.Enabled && v.ID > 1 && v.ID <= 4094 && IsSafeIFace(v.Parent) {
+					vName := fmt.Sprintf("%s.%d", v.Parent, v.ID)
 					vNet := subnetFromCIDR(v.CIDR, "")
-					if vNet != "" {
-						fmt.Fprintf(&sb, "    oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_vlan_%d_nat\"\n",
-							cfg.LANIFace, vNet, vNet, v.ID)
+					if vNet != "" && len(vName) <= 15 {
+						if lanNet != "" {
+							fmt.Fprintf(&sb, "    meta nfproto ipv4 iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_vlan_%d_nat\"\n",
+								vName, cfg.LANIFace, vNet, lanNet, v.ID)
+						} else {
+							fmt.Fprintf(&sb, "    meta nfproto ipv4 iifname \"%s\" oifname \"%s\" ip saddr %s ip daddr != %s masquerade comment \"portix_vlan_%d_nat\"\n",
+								vName, cfg.LANIFace, vNet, vNet, v.ID)
+						}
 					}
 				}
 			}
 		}
 		if guestOK && guestNet != "" {
-			fmt.Fprintf(&sb, "    oifname != \"%s\" ip saddr %s masquerade comment \"portix_guest_nat\"\n", b.GuestConfig.Iface, guestNet)
+			fmt.Fprintf(&sb, "    meta nfproto ipv4 oifname != \"%s\" ip saddr %s masquerade comment \"portix_guest_nat\"\n", b.GuestConfig.Iface, guestNet)
 		}
 		sb.WriteString("  }\n")
 	}
@@ -242,7 +356,6 @@ func RenderNftRuleset(b store.ConfigBundle, now time.Time) string {
 		gIf := b.GuestConfig.Iface
 		sb.WriteString("\n  set guest_allowed {\n")
 		sb.WriteString("    type ether_addr . ipv4_addr\n")
-		sb.WriteString("    flags timeout\n")
 		var validEls []string
 		seenEl := map[string]bool{}
 		for _, g := range b.GuestAllowed {
@@ -287,69 +400,139 @@ func lanSubnetCIDR(cfg store.Config) string {
 
 func renderACLRuleLine(r store.ACLRule, cfg store.Config) string {
 	var parts []string
-	if ip := net.ParseIP(strings.TrimSpace(r.Src)); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			parts = append(parts, "ip saddr "+ip4.String())
-		} else {
-			parts = append(parts, "ip6 saddr "+ip.String())
+	isIPv6 := false
+	isIPv4 := false
+	src := strings.TrimSpace(r.Src)
+	srcLower := strings.ToLower(src)
+	switch {
+	case src == "" || srcLower == "any":
+		// intentionally unconstrained
+	case srcLower == "rfc1918":
+		isIPv4 = true
+		parts = append(parts, "ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }")
+	case srcLower == "admin":
+		hw, ok := isValidNonZeroMAC(cfg.AdminMAC)
+		if !ok {
+			return ""
 		}
-	} else if ip, ipn, err := net.ParseCIDR(strings.TrimSpace(r.Src)); err == nil {
-		if ip.To4() != nil {
-			parts = append(parts, "ip saddr "+ipn.String())
+		parts = append(parts, "ether saddr "+strings.ToLower(hw.String()))
+	default:
+		if ip := net.ParseIP(src); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				isIPv4 = true
+				parts = append(parts, "ip saddr "+ip4.String())
+			} else {
+				isIPv6 = true
+				parts = append(parts, "ip6 saddr "+ip.String())
+			}
+		} else if ip, ipn, err := net.ParseCIDR(src); err == nil {
+			if ip.To4() != nil {
+				isIPv4 = true
+				parts = append(parts, "ip saddr "+ipn.String())
+			} else {
+				isIPv6 = true
+				parts = append(parts, "ip6 saddr "+ipn.String())
+			}
+		} else if vid, ok := parseVLANID(src); ok && IsSafeIFace(cfg.LANIFace) {
+			if vid == 1 {
+				parts = append(parts, fmt.Sprintf("iifname \"%s\"", cfg.LANIFace))
+			} else {
+				parts = append(parts, fmt.Sprintf("iifname \"%s.%d\"", cfg.LANIFace, vid))
+			}
 		} else {
-			parts = append(parts, "ip6 saddr "+ipn.String())
+			return ""
 		}
-	} else if vid, ok := parseVLANID(r.Src); ok && safeIFaceRe.MatchString(cfg.LANIFace) {
-		if vid == 1 {
-			parts = append(parts, fmt.Sprintf("iifname \"%s\"", cfg.LANIFace))
-		} else {
-			parts = append(parts, fmt.Sprintf("iifname \"%s.%d\"", cfg.LANIFace, vid))
-		}
-	} else if r.Src != "" && r.Src != "any" && r.Src != "admin" && r.Src != "rfc1918" {
-		return ""
 	}
-	if strings.EqualFold(strings.TrimSpace(r.Dst), "self") {
+
+	dst := strings.TrimSpace(r.Dst)
+	dstLower := strings.ToLower(dst)
+	switch {
+	case dst == "" || dstLower == "any":
+		// unconstrained
+	case dstLower == "self":
 		parts = append(parts, "fib daddr type local")
-	} else if ip := net.ParseIP(strings.TrimSpace(r.Dst)); ip != nil {
-		if ip4 := ip.To4(); ip4 != nil {
-			parts = append(parts, "ip daddr "+ip4.String())
-		} else {
-			parts = append(parts, "ip6 daddr "+ip.String())
+	case dstLower == "rfc1918":
+		if isIPv6 {
+			return ""
 		}
-	} else if ip, ipn, err := net.ParseCIDR(strings.TrimSpace(r.Dst)); err == nil {
-		if ip.To4() != nil {
-			parts = append(parts, "ip daddr "+ipn.String())
+		isIPv4 = true
+		parts = append(parts, "ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 }")
+	default:
+		if ip := net.ParseIP(dst); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				if isIPv6 {
+					return ""
+				}
+				isIPv4 = true
+				parts = append(parts, "ip daddr "+ip4.String())
+			} else {
+				if isIPv4 {
+					return ""
+				}
+				isIPv6 = true
+				parts = append(parts, "ip6 daddr "+ip.String())
+			}
+		} else if ip, ipn, err := net.ParseCIDR(dst); err == nil {
+			if ip.To4() != nil {
+				if isIPv6 {
+					return ""
+				}
+				isIPv4 = true
+				parts = append(parts, "ip daddr "+ipn.String())
+			} else {
+				if isIPv4 {
+					return ""
+				}
+				isIPv6 = true
+				parts = append(parts, "ip6 daddr "+ipn.String())
+			}
+		} else if vid, ok := parseVLANID(dst); ok && IsSafeIFace(cfg.LANIFace) {
+			if strings.EqualFold(r.Chain, "INPUT") {
+				return "" // oifname never matches in INPUT hook
+			}
+			if vid == 1 {
+				parts = append(parts, fmt.Sprintf("oifname \"%s\"", cfg.LANIFace))
+			} else {
+				parts = append(parts, fmt.Sprintf("oifname \"%s.%d\"", cfg.LANIFace, vid))
+			}
 		} else {
-			parts = append(parts, "ip6 daddr "+ipn.String())
+			return ""
 		}
-	} else if vid, ok := parseVLANID(r.Dst); ok && safeIFaceRe.MatchString(cfg.LANIFace) {
-		if vid == 1 {
-			parts = append(parts, fmt.Sprintf("oifname \"%s\"", cfg.LANIFace))
-		} else {
-			parts = append(parts, fmt.Sprintf("oifname \"%s.%d\"", cfg.LANIFace, vid))
-		}
-	} else if r.Dst != "" && r.Dst != "any" {
-		return ""
 	}
-	p := strings.ToLower(r.Proto)
+
+	p := strings.ToLower(strings.TrimSpace(r.Proto))
 	if p == "tcp" || p == "udp" {
-		portClean := strings.ReplaceAll(strings.TrimSpace(r.DstPort), " ", "")
-		if portClean != "" && safePortListRe.MatchString(portClean) {
-			parts = append(parts, fmt.Sprintf("%s dport { %s }", p, portClean))
+		if strings.TrimSpace(r.DstPort) != "" {
+			norm, ok := ParseSafePortList(r.DstPort)
+			if !ok {
+				return ""
+			}
+			parts = append(parts, fmt.Sprintf("%s dport { %s }", p, norm))
 		} else {
 			parts = append(parts, fmt.Sprintf("meta l4proto %s", p))
 		}
 	} else if p == "icmp" {
-		parts = append(parts, "ip protocol icmp")
+		if isIPv6 {
+			parts = append(parts, "meta l4proto icmpv6")
+		} else {
+			parts = append(parts, "ip protocol icmp")
+		}
+	} else if p != "" && p != "any" {
+		return ""
 	}
 	match := strings.Join(parts, " ")
-	switch strings.ToUpper(r.Action) {
+	if match != "" {
+		match += " "
+	}
+	switch strings.ToUpper(strings.TrimSpace(r.Action)) {
 	case "ALLOW":
-		return match + " counter accept"
+		return match + "counter accept"
 	case "LIMIT":
-		return match + " counter limit rate over 100/second drop"
+		return match + "counter limit rate over 100/second drop"
+	case "DROP":
+		return match + "counter drop"
 	default:
-		return match + " counter drop"
+		return ""
 	}
 }
 
@@ -374,7 +557,6 @@ func inBlockedSchedule(sched string, now time.Time) bool {
 	if start < end {
 		return cur >= start && cur < end
 	}
-	// Overnight wrap (e.g. 23:00-06:00)
 	return cur >= start || cur < end
 }
 
@@ -399,17 +581,21 @@ func ValidateAndApplyNft(ruleset string, demo bool) error {
 	if out, err := exec.Command("nft", "-f", tmp.Name()).CombinedOutput(); err != nil {
 		return fmt.Errorf("nft apply failed: %s", strings.TrimSpace(string(out)))
 	}
-	_ = os.MkdirAll("/etc/portix", 0750)
+	_ = os.MkdirAll("/etc/portix", 0755)
 	_ = os.WriteFile("/etc/portix/portix-netos.nft", []byte(ruleset), 0600)
 	return nil
 }
 
-// FlushConntrack terminates active flows immediately when a device is blocked/paused.
+// FlushConntrack terminates active IPv4 or IPv6 flows immediately when a device is blocked/paused.
 func FlushConntrack(ip string) {
-	parsed := net.ParseIP(ip)
-	if parsed == nil || parsed.To4() == nil {
+	parsed := net.ParseIP(strings.TrimSpace(ip))
+	if parsed == nil {
 		return
 	}
-	_ = exec.Command("conntrack", "-D", "-s", parsed.String()).Run()
-	_ = exec.Command("conntrack", "-D", "-d", parsed.String()).Run()
+	fam := "ipv6"
+	if parsed.To4() != nil {
+		fam = "ipv4"
+	}
+	_ = exec.Command("conntrack", "-f", fam, "-D", "-s", parsed.String()).Run()
+	_ = exec.Command("conntrack", "-f", fam, "-D", "-d", parsed.String()).Run()
 }

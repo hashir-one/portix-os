@@ -24,6 +24,7 @@ export interface Config {
   safe_search?: boolean;
   auto_failover?: boolean;
   admin_mac: string;
+  updated_at?: number;
 }
 
 export interface Device {
@@ -227,6 +228,7 @@ export interface SiteItem {
 export interface DBItem {
   name: string;
   engine: string;
+  status?: string;
 }
 
 export interface DiskInfo {
@@ -318,6 +320,7 @@ export interface PublicStatusPayload {
   version: string;
   codename?: string;
   needs_setup?: boolean;
+  is_loopback?: boolean;
   access_urls?: AccessURL[];
   watchdog?: WatchdogState;
   mode: GatewayMode;
@@ -336,7 +339,7 @@ export interface PublicStatusPayload {
   lid_policy: string;
   primary_ip: string;
   primary_iface: string;
-  wifi_connected: string;
+  wifi_connected: boolean;
   down_mbps: number;
   up_mbps: number;
   health: HealthSummary;
@@ -425,6 +428,7 @@ export interface RemoteAccessStatus {
   tailscale_ip: string;
   tailscale_auth_url: string;
   tailscale_dns_name: string;
+  tailscale_subnets?: string[];
   cgnat_note: string;
 }
 

@@ -6,18 +6,28 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
 	"golang.org/x/crypto/bcrypt"
+)
+
+var (
+	safeUsernameRe   = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,32}$`)
+	dummyBcryptHash  = func() []byte {
+		h, _ := bcrypt.GenerateFromPassword([]byte("portix-dummy-timing-parity"), bcrypt.DefaultCost)
+		return h
+	}()
 )
 
 type Auth struct {
@@ -42,6 +52,7 @@ func NewAuthWithKeyDir(st *store.Store, kioskTokenFile, dbPath string, demo bool
 	if !demo && dbPath != ":memory:" {
 		if b, err := os.ReadFile(secPath); err == nil && len(b) == 32 {
 			copy(sec, b)
+			_ = os.Chmod(secPath, 0600)
 		} else {
 			if _, rerr := rand.Read(sec); rerr != nil {
 				log.Fatalf("portixosd: failed generating session secret: %v", rerr)
@@ -69,7 +80,7 @@ func hasProxyHeaders(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "Forwarded"} {
+	for _, h := range []string{"X-Forwarded-For", "X-Real-IP", "CF-Connecting-IP", "Forwarded", "X-Forwarded-Proto", "X-Forwarded-Host", "True-Client-IP", "Via"} {
 		if strings.TrimSpace(r.Header.Get(h)) != "" {
 			return true
 		}
@@ -77,8 +88,8 @@ func hasProxyHeaders(r *http.Request) bool {
 	return false
 }
 
-func isLoopback(r *http.Request) bool {
-	if hasProxyHeaders(r) {
+func isDirectLoopback(r *http.Request) bool {
+	if r == nil {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -89,9 +100,39 @@ func isLoopback(r *http.Request) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// IsAllowedOrigin prevents cross-site request forgery & cross-site WebSocket hijacking.
-// Non-browser clients without Origin/Referer headers are permitted.
+func isLoopback(r *http.Request) bool {
+	if hasProxyHeaders(r) {
+		return false
+	}
+	return isDirectLoopback(r)
+}
+
+func normalizeHostPort(host, scheme string) string {
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.ToLower(host)
+	}
+	if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+		return strings.ToLower(h)
+	}
+	return strings.ToLower(net.JoinHostPort(h, p))
+}
+
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if isDirectLoopback(r) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return "https"
+	}
+	return "http"
+}
+
+// IsAllowedOrigin prevents CSRF & CSWSH by checking Sec-Fetch-Site, scheme, and normalized Host.
 func (a *Auth) IsAllowedOrigin(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		origin = strings.TrimSpace(r.Header.Get("Referer"))
@@ -99,22 +140,31 @@ func (a *Auth) IsAllowedOrigin(r *http.Request) bool {
 	if origin == "" {
 		return true
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if strings.EqualFold(origin, "null") {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return false
+	}
+	reqScheme := requestScheme(r)
+	if !strings.EqualFold(u.Scheme, reqScheme) {
+		return false
+	}
+	return normalizeHostPort(u.Host, strings.ToLower(u.Scheme)) == normalizeHostPort(r.Host, reqScheme)
 }
 
-func (a *Auth) sign(user string) string {
+func (a *Auth) sign(user string) (string, error) {
 	exp := time.Now().Add(24 * time.Hour).Format(time.RFC3339)
 	jtiBuf := make([]byte, 12)
-	_, _ = rand.Read(jtiBuf)
+	if _, err := rand.Read(jtiBuf); err != nil {
+		return "", err
+	}
 	jti := hex.EncodeToString(jtiBuf)
 	payload := user + "|" + exp + "|" + jti
 	mac := hmac.New(sha256.New, a.secret)
 	mac.Write([]byte(payload))
-	return payload + "|" + hex.EncodeToString(mac.Sum(nil))
+	return payload + "|" + hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 func (a *Auth) parseCookie(r *http.Request) (user, jti string, exp time.Time, ok bool) {
@@ -140,7 +190,7 @@ func (a *Auth) parseCookie(r *http.Request) (user, jti string, exp time.Time, ok
 	a.mu.Lock()
 	_, isRevoked := a.revoked[parts[2]]
 	a.mu.Unlock()
-	if isRevoked {
+	if isRevoked || a.st.IsTokenRevoked(parts[2]) {
 		return "", "", time.Time{}, false
 	}
 	return parts[0], parts[2], exp, true
@@ -165,31 +215,43 @@ func (a *Auth) RevokeRequest(r *http.Request) {
 	}
 	a.revoked[jti] = exp
 	a.mu.Unlock()
+	_ = a.st.RevokeToken(jti, exp.Unix())
 }
 
 func (a *Auth) SetSession(w http.ResponseWriter, user string) {
 	a.SetSessionForRequest(w, nil, user)
 }
 
-func (a *Auth) SetSessionForRequest(w http.ResponseWriter, r *http.Request, user string) {
-	secure := r != nil && (r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https"))
+func (a *Auth) SetSessionForRequest(w http.ResponseWriter, r *http.Request, user string) bool {
+	val, err := a.sign(user)
+	if err != nil {
+		return false
+	}
+	secure := r != nil && requestScheme(r) == "https"
 	http.SetCookie(w, &http.Cookie{
 		Name:     "portix_session",
-		Value:    a.sign(user),
+		Value:    val,
 		Path:     "/",
 		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   86400,
 	})
+	return true
 }
 
 func (a *Auth) ClearSession(w http.ResponseWriter) {
+	a.ClearSessionForRequest(w, nil)
+}
+
+func (a *Auth) ClearSessionForRequest(w http.ResponseWriter, r *http.Request) {
+	secure := r != nil && requestScheme(r) == "https"
 	http.SetCookie(w, &http.Cookie{
 		Name:     "portix_session",
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})
@@ -200,24 +262,32 @@ func IsLiveISO() bool {
 	return err == nil
 }
 
+func IsTryLive() bool {
+	_, err := os.Stat("/etc/portix/.try-live")
+	return err == nil
+}
+
 func (a *Auth) IsLiveISOLoopback(r *http.Request) bool {
-	return isLoopback(r) && IsLiveISO()
+	// Only actual Disk Installer mode (NOT Try Live RAM mode!) gets live installer access.
+	return isLoopback(r) && IsLiveISO() && !IsTryLive()
 }
 
 func (a *Auth) IsFirstRunLoopback(r *http.Request) bool {
 	if !isLoopback(r) {
 		return false
 	}
-	if IsLiveISO() {
+	if IsLiveISO() && !IsTryLive() {
 		return true
 	}
-	hasAdmin, _ := a.st.HasAdminUser()
+	hasAdmin, err := a.st.HasAdminUser()
+	if err != nil {
+		// Fail closed on DB error!
+		return false
+	}
 	return !hasAdmin && !a.demo
 }
 
 func (a *Auth) CheckKioskQuery(w http.ResponseWriter, r *http.Request) bool {
-	// Only the Live ISO installer uses loopback token auto-auth; installed servers boot to public
-	// Tier-1 Server Status and require the admin password to unlock Network & Admin controls.
 	if !a.IsLiveISOLoopback(r) || a.kioskToken == "" {
 		return false
 	}
@@ -226,8 +296,7 @@ func (a *Auth) CheckKioskQuery(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 	if subtle.ConstantTimeCompare([]byte(got), []byte(a.kioskToken)) == 1 {
-		a.SetSession(w, "installer-live")
-		return true
+		return a.SetSessionForRequest(w, r, "installer-live")
 	}
 	return false
 }
@@ -247,19 +316,28 @@ func (a *Auth) SetupAdmin(user, pass string) error {
 	if user == "" {
 		user = "admin"
 	}
+	if !safeUsernameRe.MatchString(user) {
+		return fmt.Errorf("username must be 1-32 characters (letters, digits, ., _, -)")
+	}
+	if len(pass) > 72 {
+		return fmt.Errorf("password must be 72 bytes or fewer")
+	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(pass), bcrypt.DefaultCost)
 	if err != nil {
 		return err
 	}
-	return a.st.SaveAdminUser(user, string(hash))
+	return a.st.CreateAdminUserOnce(user, string(hash))
 }
 
 func (a *Auth) VerifyLogin(user, pass string) bool {
 	if a.demo {
-		return pass == "portixos" || pass == "demo"
+		ok1 := subtle.ConstantTimeCompare([]byte(pass), []byte("portixos")) == 1
+		ok2 := subtle.ConstantTimeCompare([]byte(pass), []byte("demo")) == 1
+		return ok1 || ok2
 	}
 	hash, err := a.st.GetAdminHash(strings.TrimSpace(user))
 	if err != nil {
+		_ = bcrypt.CompareHashAndPassword(dummyBcryptHash, []byte(pass))
 		return false
 	}
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(pass)) == nil

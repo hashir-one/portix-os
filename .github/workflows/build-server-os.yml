@@ -6,15 +6,15 @@ on:
       version:
         description: "Release version (without server-x86_64-v prefix)"
         required: true
-        default: "2.0.0"
+        default: "1.0.0-alpha.7"
       publish_release:
         description: "Publish release server-x86_64-v<version>"
         type: boolean
-        default: true
+        default: false
       prerelease:
         description: "Mark release as pre-release"
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: write
@@ -23,34 +23,67 @@ jobs:
   build-server-os:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      SRV_VER: ${{ inputs.version }}
     steps:
-      - name: Checkout dispatch ref (monorepo)
-        uses: actions/checkout@v4
+      - name: Validate version input
+        run: |
+          if ! printf '%s' "$SRV_VER" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$'; then
+            echo "ERROR: invalid version format: $SRV_VER" >&2
+            exit 1
+          fi
+          MAJOR="${SRV_VER%%.*}"
+          case "$MAJOR" in
+            1) CODENAME="Kestrel" ;;
+            2) CODENAME="Harrier" ;;
+            3) CODENAME="Peregrine" ;;
+            4) CODENAME="Osprey" ;;
+            5) CODENAME="Albatross" ;;
+            *) CODENAME="Kestrel" ;;
+          esac
+          echo "SRV_CODENAME=$CODENAME" >> "$GITHUB_ENV"
+          echo "Validated version $SRV_VER (codename: $CODENAME)"
+
+      - name: Checkout dispatch commit (monorepo)
+        uses: actions/checkout@v7
         with:
-          ref: ${{ github.ref_name }}
+          ref: ${{ github.sha }}
           path: repo
 
       - name: Setup Go 1.24
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "1.24"
+          cache-dependency-path: repo/portix-server-os/x86_64/serverd/go.sum
 
       - name: Setup Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: repo/portix-server-os/x86_64/ui/package-lock.json
 
       - name: Install Debian bootstrap, ISO & disk-image tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             debootstrap grub-pc-bin grub-efi-amd64-bin grub2-common xorriso mtools \
-            dosfstools e2fsprogs squashfs-tools parted xz-utils curl cpio nftables
+            dosfstools e2fsprogs squashfs-tools parted xz-utils curl cpio nftables shellcheck
+
+      - name: Lint shell scripts (LF, bash -n, sh -n)
+        run: |
+          for f in repo/portix-server-os/x86_64/scripts/*.sh; do
+            if grep -q $'\r' "$f"; then
+              echo "ERROR: CRLF detected in $f" >&2
+              exit 1
+            fi
+            bash -n "$f"
+          done
 
       - name: Build unified Swiss Graphite React UI -> serverd/internal/api/webdist
         run: |
           cd repo/portix-server-os/x86_64/ui
-          npm install --no-audit --no-fund
+          npm ci --no-audit --no-fund
           npx tsc --noEmit
           npm run build
 
@@ -58,6 +91,7 @@ jobs:
         run: |
           mkdir -p repo/portix-server-os/x86_64/out
           cd repo/portix-server-os/x86_64/serverd
+          go vet ./...
           go test -v ./...
           GOAMD64=v1 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
             go build -trimpath -ldflags="-s -w" -o ../out/portixosd .
@@ -66,18 +100,45 @@ jobs:
       - name: Build Debian 12 (bookworm) rootfs (01-build-rootfs.sh)
         run: |
           chmod +x repo/portix-server-os/x86_64/scripts/*.sh
-          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/01-build-rootfs.sh
+          sudo env VERSION="$SRV_VER" CODENAME="$SRV_CODENAME" bash repo/portix-server-os/x86_64/scripts/01-build-rootfs.sh
 
       - name: Build Mode 1 Hybrid Installer ISO (02-build-iso.sh)
         run: |
-          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/02-build-iso.sh
+          sudo env VERSION="$SRV_VER" bash repo/portix-server-os/x86_64/scripts/02-build-iso.sh
 
       - name: Build Mode 2 Portable Persistent USB .img.xz (03-build-portable-img.sh)
         run: |
-          sudo env VERSION="${{ inputs.version }}" bash repo/portix-server-os/x86_64/scripts/03-build-portable-img.sh
+          sudo env VERSION="$SRV_VER" bash repo/portix-server-os/x86_64/scripts/03-build-portable-img.sh
 
-      - name: Verify both images with Portix Studio InspectImage()
+      - name: Verify ISO (UEFI ESP + BOOTX64.EFI + grub.cfg), Portable .img.xz & Portix Studio InspectImage()
         run: |
+          REL="repo/portix-server-os/x86_64/out/release"
+          ISO="$REL/portix-os-server-x86_64-${SRV_VER}.iso"
+          IMG="$REL/portix-os-server-x86_64-portable-${SRV_VER}.img.xz"
+          test -s "$ISO"
+          test -s "$IMG"
+
+          # Verify xz stream integrity completely
+          xz -t "$IMG"
+
+          # Verify UEFI appended ESP partition contains BOOTX64.EFI and fallback grub.cfg
+          ESP_START="$(fdisk -l -o Start,Type "$ISO" 2>/dev/null | awk '/EFI/{print $1; exit}')"
+          ESP_SECTORS="$(fdisk -l -o Sectors,Type "$ISO" 2>/dev/null | awk '/EFI/{print $1; exit}')"
+          if [ -z "$ESP_START" ] || [ -z "$ESP_SECTORS" ]; then
+            echo "ERROR: could not locate EFI partition inside $ISO" >&2
+            fdisk -l "$ISO" || true
+            exit 1
+          fi
+          TMP_ESP="$(mktemp /tmp/verify-esp.XXXXXX.img)"
+          dd if="$ISO" of="$TMP_ESP" bs=512 skip="$ESP_START" count="$ESP_SECTORS" status=none
+          mdir -i "$TMP_ESP" ::/EFI/BOOT
+          mcopy -i "$TMP_ESP" ::/EFI/BOOT/BOOTX64.EFI /tmp/verify-bootx64.efi
+          test -s /tmp/verify-bootx64.efi
+          mtype -i "$TMP_ESP" ::/EFI/BOOT/grub.cfg | grep -q 'portix_installer=1'
+          rm -f "$TMP_ESP" /tmp/verify-bootx64.efi
+          echo "[OK] Verified UEFI ESP BOOTX64.EFI + grub.cfg inside $ISO"
+
+          # Portix Studio InspectImage() verification
           cd repo/portix-studio/internal/usb
           cat > verify_srv_ci_test.go <<'EOF'
           package usb
@@ -113,7 +174,7 @@ jobs:
           	}
           }
           EOF
-          SRV_VER="${{ inputs.version }}" go test -v -run TestVerifyBuiltServerImages .
+          go test -v -run TestVerifyBuiltServerImages .
           rm -f verify_srv_ci_test.go
 
       - name: Generate combined SHA256SUMS.txt
@@ -127,7 +188,7 @@ jobs:
           ls -lh
 
       - name: Upload workflow artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: portix-os-server-x86_64-${{ inputs.version }}
           path: repo/portix-server-os/x86_64/out/release/*
@@ -136,47 +197,55 @@ jobs:
         if: ${{ inputs.publish_release }}
         env:
           GH_TOKEN: ${{ github.token }}
+          IS_PRE: ${{ inputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+          REPO_SLUG: ${{ github.repository }}
         run: |
-          TAG="server-x86_64-v${{ inputs.version }}"
+          TAG="server-x86_64-v${SRV_VER}"
           REL_DIR="repo/portix-server-os/x86_64/out/release"
-          TITLE="PortixOS Server 2.0 \"Harrier\" (v${{ inputs.version }})"
+          TITLE="PortixOS Server ${SRV_CODENAME} (v${SRV_VER})"
           PRE_FLAG="--prerelease=false"
-          if [ "${{ inputs.prerelease }}" = "true" ]; then
+          if [ "$IS_PRE" = "true" ]; then
             PRE_FLAG="--prerelease=true"
           fi
           cat > /tmp/srv-notes.md <<NOTES
-          # PortixOS Server 2.0 "Harrier" (x86_64) — v${{ inputs.version }}
+          # PortixOS Server "${SRV_CODENAME}" (x86_64) — v${SRV_VER}
 
-          Stable all-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
-          Major series codename: **\`2.0 "Harrier"\`** *(birds theme: Kestrel → Harrier → Peregrine → Osprey → Albatross)*.
+          All-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
+          Major series codename: **\`${SRV_CODENAME}\`** *(birds theme: Kestrel → Harrier → Peregrine → Osprey → Albatross)*.
 
-          ## Highlights in 2.0.0 Stable ("Harrier")
-          - **Base OS:** Debian 12 (\`bookworm\`, \`systemd\`, \`glibc\`, \`apt\`, zero Snap bloat) targeting \`x86-64-v1\` (Legacy BIOS/MBR + UEFI).
-          - **Security & Auth Hardening:** Loopback setup protection (no remote takeover / proxy-header bypass), CSRF/CSWSH origin guards, server-side logout cookie revocation (\`jti\`), strict \`wrapLiveISO\` installer gating, \`0600\` SQLite & session key, Discord webhook save-time validation, DNS domain regex validation, and zero Wi-Fi PSK leakage in \`/proc/*/cmdline\` (0600 NetworkManager keyfiles).
-          - **Complete Network & Gateway Engine:** Atomic \`table inet portix_netos\` firewall (isolated from Docker), SYN/ICMP/Bogon DoS guards, Single-NIC hairpin NAT + Dual-NIC router mode with automatic NM static-IP/DHCP handoff & rollback on errors, \`SO_REUSEADDR\`/\`SO_BINDTODEVICE\` DHCP conflict probe (explicitly warns if UDP \`:68\` is busy), and live unexpired lease \`Online\` status tracking.
-          - **Real WAN Failover, Guest Quotas & Power Profiles:** Automatic metric-50 backup WAN route failover (supports \`enx*\`, \`usb*\`, \`rndis*\`, \`wwan*\`, \`wl*\` with primary-IF recovery probing), enforced Guest Captive Portal \`used_bytes\` accounting & quota expiry via \`nft\` counters, automatic \`nmcli managed yes\` release when disabling Guest AP, bidirectional \`conntrack\` flow kill, CPU \`scaling_governor\` wiring (\`eco\`/\`balanced\`/\`turbo\`) persisted at boot, and real \`cloudflared\` clock-skew/DNS wrapper (\`portix-tunnel-run\`) with live protocol detection.
-          - **Accurate Telemetry & Complete UI Controls:** Real ZRAM size, default-route primary IP, per-interface rate baseline, cached \`nft\` firewall-drop & latency telemetry, real Nginx \`root\`/PHP-FPM parsing, \`/etc/hosts\` sync on hostname change, dynamic VLAN filter/picker, Create VLAN + Add NAT Port Forward modals, editable \`+ Lease\` & Delete Device, Wi-Fi Rescan button, full systemd journal unit picker, and real screen brightness initialization.
-          - **Plymouth Boot & Installer:** Concept G + F kinetic hexagon splash with real \`systemd\` milestones, hybrid BIOS/MBR + UEFI ISO, and auto-expanding Portable Persistent USB image.
+          ## Highlights in v${SRV_VER} ("${SRV_CODENAME}")
+          - **Full Codebase Audit & Boot Fixes:** Embedded UEFI GRUB early config + 32 MiB FAT32 \`PORTIX_EFI\` with fallback \`grub.cfg\`, \`xserver-xorg-legacy\` Safe VGA kiosk support, \`Option "SWcursor" "true"\`, \`wireless-regdb\`, split \`.try-live\` vs \`.live-iso\`, atomic \`sort -V\` kernel sync, clean \`/etc/resolv.conf\` & \`/etc/machine-id\`, \`tar --xattrs\` preserving \`mtr-packet\` capabilities, and locked-by-default root SSH password policy.
+          - **Core NetOS, Firewall & Shaper Fixes:** Fixed VLAN \`dhcp-range\`/\`tag:\`, exact \`host-record=\` SafeSearch, \`address=/.../#\` A+AAAA ad-blocking + \`allow\` rules, explicit \`rfc1918\`/\`admin\` ACL selectors, \`single-nic-gw\` VLAN isolation, \`QuarantineUnknown\` allowlist, Guest AP \`ip_forward=1\` & LAN/WAN collision guard, \`prio 1/5/10\` local bypass & HTB budget floor, IPv6 accounting/blocking, and \`Safe Reset\` teardown.
+          - **API, Auth, UI & Accessibility:** Fail-closed \`HasAdminUser()\`, login rate limit & dummy bcrypt, persistent token revocation, strict Guest Portal scoping & headers, WCAG AA contrast across Light/Dark, single persistent Setup Wizard QR flow, OSK support for \`type="number"\` & \`<textarea>\`, responsive \`390×844\` Installer + \`/api/installer/reboot\`, and consistent \`Clients\`/\`Firewall\`/\`Guest AP\`/\`Settings\` controls.
+          - **Plymouth Boot Splash:** Lightweight Concept G + F \`${SRV_CODENAME}\` theme (64.8 KiB) with stacked narrow-VGA \`640×480\` layout and zero overlap.
 
           ## Downloads
-          - **\`portix-os-server-x86_64-${{ inputs.version }}.iso\`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
-          - **\`portix-os-server-x86_64-portable-${{ inputs.version }}.img.xz\`** — Portable Persistent USB (auto-expanding \`PORTIX_DATA\`)
+          - **\`portix-os-server-x86_64-${SRV_VER}.iso\`** — Hybrid Installer ISO (Legacy BIOS/MBR + UEFI)
+          - **\`portix-os-server-x86_64-portable-${SRV_VER}.img.xz\`** — Portable Persistent USB (auto-expanding \`PORTIX_DATA\`)
           - **\`SHA256SUMS.txt\`** — Verification digests
 
           ## Defaults
-          - Console: \`http://portix.local:8443\` (boots to password-free Server Status; unlock Network & Admin with the password you set in the Setup Wizard)
+          - Console: \`http://portix.local:8443\` (boots to password-free Server Status; unlock Network & Admin with the password set in the Setup Wizard)
           - Guest Captive Portal: \`http://192.168.77.1:8088\` (isolated, zero admin APIs)
-          - SSH: \`root / portixos\` (**change during install or in Settings!**)
+          - SSH: Root password is **locked by default** until set in the Graphical Installer or \`portix-seed.env\`
           NOTES
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$REL_DIR"/* --repo "${{ github.repository }}" --clobber
-            gh release edit "$TAG" --repo "${{ github.repository }}" --notes-file /tmp/srv-notes.md --title "$TITLE" "$PRE_FLAG" --latest=false
-          else
+          set +e
+          VIEW_OUT="$(gh release view "$TAG" --repo "$REPO_SLUG" 2>&1)"
+          VIEW_RC=$?
+          set -e
+          if [ "$VIEW_RC" -eq 0 ]; then
+            gh release upload "$TAG" "$REL_DIR"/* --repo "$REPO_SLUG" --clobber
+            gh release edit "$TAG" --repo "$REPO_SLUG" --notes-file /tmp/srv-notes.md --title "$TITLE" "$PRE_FLAG" --latest=false
+          elif printf '%s' "$VIEW_OUT" | grep -qi 'release not found'; then
             gh release create "$TAG" "$REL_DIR"/* \
-              --repo "${{ github.repository }}" \
-              --target main \
+              --repo "$REPO_SLUG" \
+              --target "$TARGET_SHA" \
               --title "$TITLE" \
               --notes-file /tmp/srv-notes.md \
               "$PRE_FLAG" \
               --latest=false
+          else
+            echo "ERROR checking release $TAG: $VIEW_OUT" >&2
+            exit 1
           fi

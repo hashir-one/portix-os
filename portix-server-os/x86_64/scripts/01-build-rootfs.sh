@@ -7,16 +7,24 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRV_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 OUT="$SRV_ROOT/out"
-VERSION="${VERSION:-2.0.0}"
-WORK="/tmp/portix-server-build"
+VERSION="${VERSION:-1.0.0-alpha.7}"
+CODENAME="${CODENAME:-Kestrel}"
+WORK="$(mktemp -d /tmp/portix-server-build.XXXXXX)"
+CACHE_DIR="${PORTIX_CACHE_DIR:-/var/cache/portix-server-build}"
 RF="$WORK/rootfs"
-CLOUDFLARED_URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+CLOUDFLARED_VER="2026.12.2"
+CLOUDFLARED_URL="https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VER}/cloudflared-linux-amd64"
+CLOUDFLARED_SHA256="758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2"
 
 [ -f "$OUT/portixosd" ] || { echo "ERROR: missing $OUT/portixosd (cross-compile linux/amd64 GOAMD64=v1 first)" >&2; exit 1; }
 
-mkdir -p "$OUT" "$WORK/cache"
-rm -rf "$RF"
-mkdir -p "$RF"
+mkdir -p "$OUT" "$CACHE_DIR" "$RF"
+
+cleanup_all() {
+    umount -lf "$RF/sys" "$RF/proc" "$RF/dev/pts" "$RF/dev" 2>/dev/null || true
+    rm -rf "$WORK"
+}
+trap cleanup_all EXIT
 
 echo "[1/6] Bootstrapping Debian 12 (bookworm) minbase amd64..."
 debootstrap --variant=minbase --arch=amd64 --components=main,contrib,non-free,non-free-firmware \
@@ -40,12 +48,8 @@ mount --bind /dev "$RF/dev"
 mount --bind /dev/pts "$RF/dev/pts"
 mount -t proc proc "$RF/proc"
 mount -t sysfs sysfs "$RF/sys"
-cleanup_mounts() {
-    umount -lf "$RF/sys" "$RF/proc" "$RF/dev/pts" "$RF/dev" 2>/dev/null || true
-}
-trap cleanup_mounts EXIT
 
-echo "[2/6] Installing curated Debian 12 Server, NetOS & Wayland kiosk packages..."
+echo "[2/6] Installing curated Debian 12 Server, NetOS & Xorg kiosk packages..."
 export DEBIAN_FRONTEND=noninteractive
 chroot "$RF" apt-get update -qq
 
@@ -57,23 +61,20 @@ EOF
 chmod 0755 "$RF/usr/sbin/policy-rc.d"
 
 PKGS="$(grep -vE '^\s*(#|$)' "$SRV_ROOT/configs/packages-debian.list" | tr '\n' ' ')"
+# Fail hard if any package in the curated manifest cannot be installed.
 # shellcheck disable=SC2086
-chroot "$RF" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS || {
-    echo "[warn] retrying package install individually to catch any optional/unavailable name..."
-    for p in $PKGS; do
-        chroot "$RF" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$p" >/dev/null 2>&1 || \
-            echo "[skip] unavailable pkg: $p"
-    done
-}
+chroot "$RF" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $PKGS
 
-# All kiosk packages (greetd, Xorg, openbox, chromium, dmz-cursor-theme) are native in Debian 12 bookworm.
-
-# Locale setup (UTF-8)
-sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' "$RF/etc/locale.gen" || true
-chroot "$RF" locale-gen || true
+# Locale & default keymap setup (UTF-8)
+sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' "$RF/etc/locale.gen"
+chroot "$RF" locale-gen
 echo 'LANG=en_US.UTF-8' > "$RF/etc/default/locale"
 
-echo "[3/6] Verifying critical A505 hardware firmware, kernel modules & NetOS tools..."
+# Install hardware modprobe rules BEFORE initramfs generation so rtl8192se options bake into initrd.
+mkdir -p "$RF/etc/modprobe.d"
+cp -f "$SRV_ROOT/configs/rtl8192se.conf" "$RF/etc/modprobe.d/rtl8192se.conf"
+
+echo "[3/6] Verifying critical hardware firmware, kernel modules, GRUB & binaries..."
 test -f "$RF/lib/firmware/rtlwifi/rtl8192sefw.bin" || {
     echo "ERROR: missing /lib/firmware/rtlwifi/rtl8192sefw.bin (required for Toshiba A505-S6980!)" >&2
     exit 1
@@ -91,13 +92,17 @@ for mod in rtl8192se ifb sch_htb sch_fq_codel act_mirred squashfs overlay loop; 
     echo "ERROR: kernel module missing for $KVER: $mod" >&2
     exit 1
 done
-for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium plymouth; do
+for bin in nft tc nmcli dnsmasq conntrack hostapd rfkill Xorg openbox chromium plymouth parted resize2fs mkfs.vfat mkfs.ext4 grub-install unsquashfs startx nginx dockerd sshd; do
     chroot "$RF" /bin/sh -c "command -v $bin >/dev/null 2>&1" || {
         echo "ERROR: required binary missing inside rootfs: $bin" >&2
         exit 1
     }
 done
-echo "[OK] Verified rtl8192se, ifb, sch_htb, sch_fq_codel, nft, tc, nmcli, dnsmasq, conntrack, Xorg, openbox, chromium, plymouth ($KVER)."
+for dir in /usr/lib/grub/i386-pc /usr/lib/grub/x86_64-efi; do
+    [ -d "$RF$dir" ] || { echo "ERROR: required GRUB directory missing: $dir" >&2; exit 1; }
+done
+[ -f "$RF/usr/lib/xorg/Xorg.wrap" ] || { echo "ERROR: xserver-xorg-legacy Xorg.wrap missing (required for Safe VGA / nomodeset!)" >&2; exit 1; }
+echo "[OK] Verified kernel modules ($KVER), GRUB BIOS/UEFI dirs, Xorg.wrap & all required binaries."
 
 # Install custom Swiss Precision Graphite Plymouth boot/shutdown animation theme BEFORE building initramfs!
 mkdir -p "$RF/usr/share/plymouth/themes/portix-server" "$RF/etc/initramfs-tools/conf.d" "$RF/etc/plymouth"
@@ -114,7 +119,9 @@ chroot "$RF" update-alternatives --install \
     /usr/share/plymouth/themes/portix-server/portix-server.plymouth 200
 chroot "$RF" update-alternatives --set default.plymouth \
     /usr/share/plymouth/themes/portix-server/portix-server.plymouth
-chroot "$RF" /bin/sh -c 'command -v plymouth-set-default-theme >/dev/null 2>&1 && plymouth-set-default-theme portix-server || true'
+if chroot "$RF" /bin/sh -c 'command -v plymouth-set-default-theme >/dev/null 2>&1'; then
+    chroot "$RF" plymouth-set-default-theme portix-server
+fi
 
 # Ensure initramfs includes SATA/SCSI/VMware/USB/NVMe/DRM KMS drivers for zero-flash Plymouth splash
 for mod in ahci libahci sd_mod sr_mod mptspi mptsas vmw_pvscsi nvme usb_storage uas ext4 vfat isofs squashfs overlay loop drm i915 vmwgfx virtio_gpu bochs; do
@@ -127,10 +134,14 @@ chroot "$RF" lsinitramfs "/boot/initrd.img-$KVER" | grep -q 'portix-server\.plym
 }
 echo "[OK] Verified Plymouth portix-server theme packed inside initrd.img-$KVER."
 
-echo "[4/6] Installing PortixOS Server daemon (portixosd), cloudflared & system scripts..."
+echo "[4/6] Installing PortixOS Server daemon (portixosd), pinned cloudflared & system scripts..."
 install -m 0755 "$OUT/portixosd" "$RF/usr/local/bin/portixosd"
-CF_CACHE="$WORK/cache/cloudflared-linux-amd64"
-[ -f "$CF_CACHE" ] || curl -fsSL -o "$CF_CACHE" "$CLOUDFLARED_URL"
+CF_CACHE="$CACHE_DIR/cloudflared-linux-amd64-${CLOUDFLARED_VER}"
+if [ ! -f "$CF_CACHE" ]; then
+    curl -fsSL -o "${CF_CACHE}.tmp" "$CLOUDFLARED_URL"
+    mv -f "${CF_CACHE}.tmp" "$CF_CACHE"
+fi
+echo "${CLOUDFLARED_SHA256}  ${CF_CACHE}" | sha256sum -c -
 install -m 0755 "$CF_CACHE" "$RF/usr/local/bin/cloudflared"
 
 install -m 0755 "$SCRIPT_DIR/portix-early.sh" "$RF/usr/local/bin/portix-early"
@@ -140,26 +151,30 @@ install -m 0755 "$SCRIPT_DIR/portix-install.sh" "$RF/usr/local/bin/portix-instal
 install -m 0755 "$SCRIPT_DIR/portix-boot-step.sh" "$RF/usr/local/bin/portix-boot-step"
 install -m 0755 "$SCRIPT_DIR/portix-tunnel-run.sh" "$RF/usr/local/bin/portix-tunnel-run"
 
-mkdir -p "$RF/etc/acpi/events" "$RF/etc/modprobe.d" "$RF/etc/portix" "$RF/var/lib/portix-server" \
+mkdir -p "$RF/etc/acpi/events" "$RF/etc/portix" "$RF/var/lib/portix-server" \
          "$RF/var/log/portix" "$RF/var/www" "$RF/etc/nginx/sites-enabled" "$RF/etc/docker" \
          "$RF/etc/dnsmasq.d" "$RF/etc/sysctl.d" "$RF/etc/systemd/journald.conf.d" \
-         "$RF/etc/greetd" "$RF/etc/X11/xorg.conf.d" "$RF/etc/xdg/openbox" "$RF/etc/systemd/system/docker.service.d" \
+         "$RF/etc/greetd" "$RF/etc/X11/xorg.conf.d" "$RF/etc/xdg/openbox" \
+         "$RF/etc/systemd/system/docker.service.d" "$RF/etc/systemd/system/docker.socket.d" \
          "$RF/etc/NetworkManager/conf.d" "$RF/var/backups/portixos"
+chmod 0755 "$RF/etc/portix"
 
 cp -f "$SRV_ROOT/configs/acpid-portix-lid" "$RF/etc/acpi/events/portix-lid"
-cp -f "$SRV_ROOT/configs/rtl8192se.conf" "$RF/etc/modprobe.d/rtl8192se.conf"
 
 echo "[5/6] Configuring systemd services, NetworkManager, Docker, Nginx, MariaDB, ZRAM & branding..."
-# Root default password: "portixos" (change via Graphical Installer or Settings!)
-echo "root:portixos" | chroot "$RF" chpasswd
-# Passwordless kiosk user (unprivileged Wayland session only; never root)
-chroot "$RF" sh -c 'id -u portix-ui >/dev/null 2>&1 || useradd -m -s /bin/sh -G video,input,render,audio portix-ui' || true
+# Lock root password by default (no hardcoded default password exposed on LAN!).
+# Users set a password in the Graphical Installer or portix-seed.env (which unlocks SSH password login).
+chroot "$RF" passwd -l root
+# Unprivileged kiosk user (Xorg session only; never root)
+chroot "$RF" sh -c 'id -u portix-ui >/dev/null 2>&1 || useradd -m -s /bin/sh -G video,input,render,audio portix-ui'
+# Unprivileged tunnel daemon user for cloudflared
+chroot "$RF" sh -c 'id -u portix-cf >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin portix-cf'
 
-# SSH config
+# SSH secure defaults (unlocked automatically when user sets a root password via Installer or seed)
 mkdir -p "$RF/etc/ssh/sshd_config.d"
 cat > "$RF/etc/ssh/sshd_config.d/99-portix.conf" <<'EOF'
-PermitRootLogin yes
-PasswordAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
 EOF
 
 # Identity & defaults
@@ -170,10 +185,9 @@ cat > "$RF/etc/hosts" <<'EOF'
 EOF
 echo "server" > "$RF/etc/portix/lid-policy"
 echo "75" > "$RF/etc/portix/screen-brightness"
-echo "300" > "$RF/etc/portix/idle-blank-sec"
 echo "balanced" > "$RF/etc/portix/power-mode"
 
-# Kernel modules for NetOS shaping & Core 2 Duo thermal sensors
+# Kernel modules for NetOS shaping & Core 2 Duo thermal sensors (acpi-cpufreq autoloads when needed)
 cat > "$RF/etc/modules-load.d/portix-server.conf" <<'EOF'
 ifb
 sch_htb
@@ -182,12 +196,12 @@ act_mirred
 sch_ingress
 8021q
 coretemp
-acpi-cpufreq
 EOF
 
-# Sysctl tuning (IP forwarding for GW modes, QUIC UDP buffers, BBR if available)
+# Sysctl tuning (IP forwarding for GW modes, conntrack byte accounting, QUIC UDP buffers)
 cat > "$RF/etc/sysctl.d/99-portix-server.conf" <<'EOF'
 net.ipv4.ip_forward = 1
+net.netfilter.nf_conntrack_acct = 1
 net.ipv4.ping_group_range = 0 65535
 net.core.rmem_max = 7500000
 net.core.rmem_default = 262144
@@ -262,11 +276,16 @@ enabled = true
 backend = systemd
 EOF
 
-# Xorg software cursor + A505 touchpad tap-to-click + DMZ-White default cursor
+# Rootless Xorg wrapper config for Safe VGA (nomodeset fbdev/vesa) + SWcursor for Debian 12 modesetting
+cat > "$RF/etc/X11/Xwrapper.config" <<'EOF'
+allowed_users=anybody
+needs_root_rights=yes
+EOF
+
 cat > "$RF/etc/X11/xorg.conf.d/10-portix-cursor.conf" <<'EOF'
 Section "Device"
     Identifier "PortixGPU"
-    Option "HWCursor" "false"
+    Option "SWcursor" "true"
 EndSection
 EOF
 
@@ -301,22 +320,23 @@ cat > "$RF/etc/xdg/openbox/rc.xml" <<'EOF'
 </openbox_config>
 EOF
 
-# Skip dockerd cleanly on Live Installer ISO (Linux rejects overlay2 on top of overlay root);
-# starts normally once installed to ext4 disk (where /etc/portix/.live-iso is removed).
+# Skip dockerd + docker.socket cleanly on Live Installer & Try Live ISO (overlay2 cannot sit on overlay root).
 cat > "$RF/etc/systemd/system/docker.service.d/99-portix-live.conf" <<'EOF'
 [Unit]
 ConditionPathExists=!/etc/portix/.live-iso
+ConditionPathExists=!/etc/portix/.try-live
 EOF
+cp -f "$RF/etc/systemd/system/docker.service.d/99-portix-live.conf" "$RF/etc/systemd/system/docker.socket.d/99-portix-live.conf"
 
-# Release Plymouth DRM cleanly before greetd launches Xorg (zero DRM contention / flicker)
+# Wait for Plymouth to completely release DRM before greetd launches Xorg (zero contention / flicker)
 mkdir -p "$RF/etc/systemd/system/greetd.service.d"
 cat > "$RF/etc/systemd/system/greetd.service.d/99-portix-plymouth.conf" <<'EOF'
 [Unit]
-After=systemd-user-sessions.service plymouth-quit.service portix-early.service
-Wants=plymouth-quit.service
+After=systemd-user-sessions.service plymouth-quit-wait.service portix-early.service
+Wants=plymouth-quit-wait.service
 EOF
 
-# greetd autologin straight into our Xorg + openbox + Chromium kiosk wrapper (zero heavy login manager!)
+# greetd autologin straight into our Xorg + openbox + Chromium kiosk wrapper
 cat > "$RF/etc/greetd/config.toml" <<'EOF'
 [terminal]
 vt = 1
@@ -331,8 +351,9 @@ cat > "$RF/etc/systemd/system/portix-early.service" <<'EOF'
 [Unit]
 Description=PortixOS Server first-boot seed, P2 auto-resize & kiosk token
 DefaultDependencies=no
+Conflicts=shutdown.target
 After=local-fs.target systemd-udev-settle.service
-Before=network-pre.target NetworkManager.service portixosd.service greetd.service
+Before=network-pre.target NetworkManager.service portixosd.service greetd.service shutdown.target
 
 [Service]
 Type=oneshot
@@ -344,8 +365,8 @@ WantedBy=multi-user.target
 EOF
 
 # Seed starter offline DNS adblock hosts file (one-click update in UI pulls full StevenBlack list)
-cat > "$RF/etc/portix/dns-blocklist.hosts" <<'EOF'
-# PortixOS Server 2.0 "Harrier" starter ad/tracker blocklist
+cat > "$RF/etc/portix/dns-blocklist.hosts" <<EOF
+# PortixOS Server ${VERSION} "${CODENAME}" starter ad/tracker blocklist
 0.0.0.0 doubleclick.net
 0.0.0.0 pagead2.googlesyndication.com
 0.0.0.0 adservice.google.com
@@ -357,6 +378,7 @@ cat > "$RF/etc/portix/dns-blocklist.hosts" <<'EOF'
 0.0.0.0 telemetry.microsoft.com
 0.0.0.0 vortex.data.microsoft.com
 EOF
+chmod 0644 "$RF/etc/portix/dns-blocklist.hosts"
 
 cat > "$RF/etc/systemd/system/portixosd.service" <<EOF
 [Unit]
@@ -368,7 +390,6 @@ Wants=network-online.target
 Type=simple
 ExecStart=/usr/local/bin/portixosd --listen :8443 --guest-listen :8088 --db /var/lib/portix-server/portix.db --kiosk-token-file /run/portixos-kiosk.token
 ExecStartPost=-/usr/local/bin/portix-boot-step firewall
-ExecStop=-/usr/local/bin/portix-boot-step --shutdown Stopping firewall, tunnels and portal...
 Restart=always
 RestartSec=2
 LimitNOFILE=65536
@@ -379,19 +400,59 @@ Environment=PORTIX_VERSION=${VERSION}
 WantedBy=multi-user.target
 EOF
 
-# tmpfiles.d rule guarantees /run/portix-boot-steps is writable by portix-ui for step 6 (console -> 100%)
-mkdir -p "$RF/usr/lib/tmpfiles.d"
-cat > "$RF/usr/lib/tmpfiles.d/portix-boot-steps.conf" <<'EOF'
-d /run/portix-boot-steps 0775 root portix-ui -
+# Step 6 (console -> 100%) runs as root so plymouthd IPC is never rejected by non-root portix-ui
+cat > "$RF/etc/systemd/system/portix-boot-console.service" <<'EOF'
+[Unit]
+Description=PortixOS Server Plymouth Step 6 (console health ready)
+After=portixosd.service
+Wants=portixosd.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'i=0; while [ "$i" -lt 60 ]; do curl -fsS -m 1 http://127.0.0.1:8443/api/health >/dev/null 2>&1 && break; sleep 0.4; i=$((i+1)); done; /usr/local/bin/portix-boot-step console'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
 EOF
 
-# Keep FAT32 /boot/vmlinuz and /boot/initrd.img synced after apt kernel/initramfs upgrades!
+# Shutdown/reboot Plymouth message runs ONLY on real system shutdown, never on daemon restart
+cat > "$RF/etc/systemd/system/portix-shutdown-msg.service" <<'EOF'
+[Unit]
+Description=PortixOS Server shutdown Plymouth message
+DefaultDependencies=no
+Before=shutdown.target reboot.target halt.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/portix-boot-step --shutdown Stopping firewall, tunnels and portal...
+
+[Install]
+WantedBy=halt.target reboot.target shutdown.target
+EOF
+
+# tmpfiles.d rule guarantees /run/portix-boot-steps directory exists with tight permissions
+mkdir -p "$RF/usr/lib/tmpfiles.d"
+cat > "$RF/usr/lib/tmpfiles.d/portix-boot-steps.conf" <<'EOF'
+d /run/portix-boot-steps 0755 root root -
+EOF
+
+# Keep FAT32 /boot/vmlinuz and /boot/initrd.img synced atomically to the highest installed kernel!
 mkdir -p "$RF/etc/kernel/postinst.d" "$RF/etc/initramfs/post-update.d"
 cat > "$RF/etc/kernel/postinst.d/zz-portix-boot-sync" <<'EOF'
 #!/bin/sh
-ver="${1:-}"
-[ -n "$ver" ] && [ -f "/boot/vmlinuz-${ver}" ] && cp -f "/boot/vmlinuz-${ver}" /boot/vmlinuz 2>/dev/null || true
-[ -n "$ver" ] && [ -f "/boot/initrd.img-${ver}" ] && cp -f "/boot/initrd.img-${ver}" /boot/initrd.img 2>/dev/null || true
+set -eu
+latest="$(ls /boot/vmlinuz-* 2>/dev/null | sed 's|^/boot/vmlinuz-||' | sort -V | tail -n1 || true)"
+[ -n "$latest" ] || exit 0
+if [ -f "/boot/vmlinuz-${latest}" ]; then
+    cp -f "/boot/vmlinuz-${latest}" /boot/vmlinuz.tmp
+    mv -f /boot/vmlinuz.tmp /boot/vmlinuz
+fi
+if [ -f "/boot/initrd.img-${latest}" ]; then
+    cp -f "/boot/initrd.img-${latest}" /boot/initrd.img.tmp
+    mv -f /boot/initrd.img.tmp /boot/initrd.img
+fi
+sync
 exit 0
 EOF
 chmod 0755 "$RF/etc/kernel/postinst.d/zz-portix-boot-sync"
@@ -408,11 +469,12 @@ cat > "$RF/etc/systemd/system/nginx.service.d/99-portix-bootstep.conf" <<'EOF'
 ExecStartPost=-/usr/local/bin/portix-boot-step stack
 EOF
 
+# Fail hard if any required unit fails to enable
 chroot "$RF" systemctl enable \
-    portix-early.service portixosd.service greetd.service \
+    portix-early.service portixosd.service portix-boot-console.service portix-shutdown-msg.service greetd.service \
     NetworkManager.service ssh.service avahi-daemon.service chrony.service \
     acpid.service fail2ban.service zramswap.service cron.service \
-    docker.service nginx.service mariadb.service || true
+    docker.service nginx.service mariadb.service
 
 # Disable systemd-logind automatic lid suspend so acpid + portix-lid owns server/ignore/suspend policy
 mkdir -p "$RF/etc/systemd/logind.conf.d"
@@ -423,14 +485,13 @@ HandleLidSwitchExternalPower=ignore
 HandleLidSwitchDocked=ignore
 EOF
 
-# Allow portix-ui to read ONLY the kiosk token when created (0640 root:portix-ui)
 # Disable standalone dnsmasq/hostapd (managed by portixosd) and getty@tty1 (prevents race with greetd on vt1)
 chroot "$RF" systemctl disable dnsmasq.service 2>/dev/null || true
 chroot "$RF" systemctl disable hostapd.service 2>/dev/null || true
 chroot "$RF" systemctl disable getty@tty1.service 2>/dev/null || true
-chroot "$RF" systemctl set-default graphical.target || true
+chroot "$RF" systemctl set-default graphical.target
 
-# Branding
+# Branding (preserve VERSION_CODENAME=bookworm for apt/Debian compatibility!)
 cat > "$RF/etc/motd" <<'EOF'
   ____            _   _       ___  ____     ____
  |  _ \ ___  _ __| |_(_)_  __/ _ \/ ___|   / ___|  ___ _ ____   _____ _ __
@@ -443,11 +504,12 @@ cat > "$RF/etc/motd" <<'EOF'
 
 EOF
 cat > "$RF/etc/os-release" <<EOF
-PRETTY_NAME="PortixOS Server 2.0 (Harrier)"
+PRETTY_NAME="PortixOS Server ${VERSION} (${CODENAME})"
 NAME="PortixOS Server"
-VERSION_ID="2.0"
-VERSION="2.0 (Harrier)"
-VERSION_CODENAME=harrier
+VERSION_ID="${VERSION}"
+VERSION="${VERSION} (${CODENAME})"
+VERSION_CODENAME=bookworm
+PORTIX_CODENAME=$(echo "${CODENAME}" | tr '[:upper:]' '[:lower:]')
 ID=portixos
 ID_LIKE=debian
 HOME_URL="https://hashir.one"
@@ -458,7 +520,7 @@ cat > "$RF/etc/portixos-release" <<EOF
 NAME="PortixOS Server"
 VARIANT="server-x86_64"
 BASE="Debian 12 (bookworm)"
-CODENAME="Harrier"
+CODENAME="${CODENAME}"
 VERSION="${VERSION}"
 AUTHOR="Muhammed Hashir M (Hashir)"
 WEBSITE="https://hashir.one"
@@ -470,6 +532,13 @@ rm -f "$RF/usr/sbin/policy-rc.d"
 chroot "$RF" apt-get clean
 rm -rf "$RF/var/lib/apt/lists/"* "$RF/tmp/"* "$RF/var/cache/apt/archives/"*.deb
 
+# Reset build-host DNS resolver & machine-id so every flashed system starts clean & unique
+rm -f "$RF/etc/resolv.conf"
+printf '# Managed by PortixOS NetworkManager\n' > "$RF/etc/resolv.conf"
+: > "$RF/etc/machine-id"
+rm -f "$RF/var/lib/dbus/machine-id"
+ln -sf /etc/machine-id "$RF/var/lib/dbus/machine-id"
+
 # Remove build-time SSH host keys so every flashed device generates unique keys on first boot
 rm -f "$RF"/etc/ssh/ssh_host_*
 
@@ -480,16 +549,23 @@ for forbidden in "var/lib/portix-server/portix.db" "root/.ssh/authorized_keys" "
         exit 1
     fi
 done
+if grep -q '127\.0\.0\.53' "$RF/etc/resolv.conf" 2>/dev/null; then
+    echo "LEAK AUDIT FAILED: build-host 127.0.0.53 leaked into /etc/resolv.conf" >&2
+    exit 1
+fi
+if [ -s "$RF/etc/machine-id" ]; then
+    echo "LEAK AUDIT FAILED: /etc/machine-id is non-empty" >&2
+    exit 1
+fi
 
-cleanup_mounts
-trap - EXIT
+umount -lf "$RF/sys" "$RF/proc" "$RF/dev/pts" "$RF/dev" 2>/dev/null || true
 
-echo "[6/6] Copying kernel/initrd & packing squashfs + tar.gz..."
+echo "[6/6] Copying kernel/initrd & packing squashfs + tar.gz (with xattrs/capabilities)..."
 cp -f "$RF/boot/vmlinuz-$KVER" "$OUT/vmlinuz"
 cp -f "$RF/boot/initrd.img-$KVER" "$OUT/initrd.img"
 rm -f "$OUT/filesystem.squashfs" "$OUT/portix-server-rootfs.tar.gz"
 mksquashfs "$RF" "$OUT/filesystem.squashfs" -comp xz -b 1M -noappend >/dev/null
-tar -C "$RF" -czf "$OUT/portix-server-rootfs.tar.gz" .
+tar --xattrs --xattrs-include='*' --numeric-owner -C "$RF" -czf "$OUT/portix-server-rootfs.tar.gz" .
 
 ls -lh "$OUT/vmlinuz" "$OUT/initrd.img" "$OUT/filesystem.squashfs" "$OUT/portix-server-rootfs.tar.gz"
 echo "[OK] PortixOS Server Debian 12 rootfs built cleanly!"

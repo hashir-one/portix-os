@@ -1,6 +1,8 @@
+import { useMemo } from 'react';
+
 /**
- * Minimal zero-dependency ISO/IEC 18004 Byte-mode QR Code SVG encoder (Versions 1-4, EC Level L).
- * 100% offline — zero external CDN or npm bloat. Fits URLs up to 78 chars cleanly.
+ * Minimal zero-dependency ISO/IEC 18004 Byte-mode QR Code SVG encoder (Versions 1-5, single-block, EC Level L).
+ * 100% offline — zero external CDN or npm bloat. Fits UTF-8 URLs up to 106 bytes cleanly.
  */
 
 const GF_EXP = new Uint8Array(512);
@@ -49,7 +51,6 @@ function rsEncode(data: Uint8Array, ecLen: number): Uint8Array {
 }
 
 // Single-block Version specs for EC Level L: [version, size, totalDataBytes, ecBytes, alignPos]
-// V1-V5 are strictly single-block in ISO/IEC 18004 Table 9 (supports URLs up to 106 bytes!).
 const VER_SPECS: [number, number, number, number, number[]][] = [
   [1, 21, 19, 7, []],
   [2, 25, 34, 10, [6, 18]],
@@ -58,26 +59,22 @@ const VER_SPECS: [number, number, number, number, number[]][] = [
   [5, 37, 108, 26, [6, 30]],
 ];
 
-function encodeQR(text: string): boolean[][] {
+function encodeQR(text: string): { grid: boolean[][]; tooLong: boolean } {
   const bytes = new TextEncoder().encode(text);
-  const spec = VER_SPECS.find((s) => bytes.length + 2 <= s[2]) || VER_SPECS[VER_SPECS.length - 1];
-  const [, size, dataCap, ecLen, align] = spec;
-  const maxBytes = dataCap - 2;
-  let payload = bytes;
-  if (bytes.length > maxBytes) {
-    // Truncate on UTF-8 character boundary rather than slicing mid-sequence
-    let end = maxBytes;
-    while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
-    payload = bytes.slice(0, end);
+  const maxSpec = VER_SPECS[VER_SPECS.length - 1];
+  if (bytes.length + 2 > maxSpec[2]) {
+    return { grid: [], tooLong: true };
   }
+  const spec = VER_SPECS.find((s) => bytes.length + 2 <= s[2]) || maxSpec;
+  const [, size, dataCap, ecLen, align] = spec;
 
   const bits: number[] = [];
   const push = (val: number, len: number) => {
     for (let i = len - 1; i >= 0; i--) bits.push((val >> i) & 1);
   };
-  push(0b0100, 4); // Byte mode
-  push(payload.length, 8);
-  for (const b of payload) push(b, 8);
+  push(0b0100, 4);
+  push(bytes.length, 8);
+  for (const b of bytes) push(b, 8);
   const rem = dataCap * 8 - bits.length;
   for (let i = 0; i < Math.min(4, rem); i++) bits.push(0);
   while (bits.length % 8 !== 0) bits.push(0);
@@ -127,8 +124,7 @@ function encodeQR(text: string): boolean[][] {
       }
     }
   }
-  setMod(size - 8, 8, true); // Dark module
-  // Reserve format info bits
+  setMod(size - 8, 8, true);
   for (let i = 0; i < 9; i++) {
     if (i !== 6) { used[8][i] = true; used[i][8] = true; }
   }
@@ -137,7 +133,6 @@ function encodeQR(text: string): boolean[][] {
     used[size - 1 - i][8] = true;
   }
 
-  // Place data bits in upward/downward zig-zag columns
   let bitIdx = 0;
   let up = true;
   for (let col = size - 1; col > 0; col -= 2) {
@@ -149,14 +144,12 @@ function encodeQR(text: string): boolean[][] {
         if (used[r][c]) continue;
         const bit = bitIdx < full.length * 8 ? ((full[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) === 1 : false;
         bitIdx++;
-        // Mask pattern 0: (r + c) % 2 === 0
         grid[r][c] = (r + c) % 2 === 0 ? !bit : bit;
       }
     }
     up = !up;
   }
 
-  // Write format info for EC=L (01) + Mask=0 (000) -> BCH masked value 0x77C4
   const fmt = 0x77c4;
   for (let i = 0; i < 15; i++) {
     const bit = ((fmt >> i) & 1) === 1;
@@ -168,20 +161,36 @@ function encodeQR(text: string): boolean[][] {
     else if (i < 9) grid[8][15 - i] = bit;
     else grid[8][14 - i] = bit;
   }
-  return grid;
+  return { grid, tooLong: false };
 }
 
 export function QRCode({ value, size = 148 }: { value: string; size?: number }) {
-  const matrix = encodeQR(value || 'http://portix.local:8443');
-  const quiet = 4; // Strict ISO/IEC 18004 minimum quiet zone
-  const dim = matrix.length + quiet * 2;
-  const paths: string[] = [];
-  for (let r = 0; r < matrix.length; r++) {
-    for (let c = 0; c < matrix.length; c++) {
-      if (matrix[r][c]) {
-        paths.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
+  const effectiveValue = value || 'http://portix.local:8443';
+  const { grid: matrix, tooLong, dim, pathD } = useMemo(() => {
+    const enc = encodeQR(effectiveValue);
+    const quiet = 4;
+    const d = enc.grid.length + quiet * 2;
+    const paths: string[] = [];
+    for (let r = 0; r < enc.grid.length; r++) {
+      for (let c = 0; c < enc.grid.length; c++) {
+        if (enc.grid[r][c]) paths.push(`M${c + quiet},${r + quiet}h1v1h-1z`);
       }
     }
+    return { grid: enc.grid, tooLong: enc.tooLong, dim: d, pathD: paths.join('') };
+  }, [effectiveValue]);
+
+  if (tooLong || matrix.length === 0) {
+    return (
+      <div
+        style={{ width: size, height: size }}
+        className="flex flex-col items-center justify-center rounded-[6px] border border-warn/40 bg-warn/10 p-3 text-center font-mono text-[10px] text-warn"
+        role="img"
+        aria-label={`URL too long for QR code: ${effectiveValue}`}
+      >
+        <span>URL exceeds 106 bytes</span>
+        <span className="mt-1 text-muted">Copy the link instead.</span>
+      </div>
+    );
   }
   return (
     <svg
@@ -189,12 +198,12 @@ export function QRCode({ value, size = 148 }: { value: string; size?: number }) 
       height={size}
       viewBox={`0 0 ${dim} ${dim}`}
       shapeRendering="crispEdges"
-      className="rounded-[6px] bg-white"
+      className="rounded-[6px] bg-white ring-1 ring-line"
       role="img"
-      aria-label={`QR code for ${value}`}
+      aria-label={`QR code for ${effectiveValue}`}
     >
       <rect width={dim} height={dim} fill="#FFFFFF" />
-      <path d={paths.join('')} fill="#0C0D0F" />
+      <path d={pathD} fill="#0C0D0F" />
     </svg>
   );
 }

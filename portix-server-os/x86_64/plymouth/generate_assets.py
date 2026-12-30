@@ -2,7 +2,7 @@
 """Generate ultra-lightweight Concept G (Boot) + Concept F (Shutdown) Plymouth assets.
 
 PortixOS Server 1.0 "Kestrel" — Swiss Precision Graphite (#0C0D0F), zero neon slop,
-real 6-stage hexagon-side progress locked 1:1 with systemd milestones (< 200 KiB total).
+real 6-stage hexagon-side progress locked 1:1 with systemd milestones.
 """
 
 from __future__ import annotations
@@ -76,13 +76,13 @@ def build_hex_stage(done_sides: int, active_side: bool = False) -> Image.Image:
     # Completed sides locked crisp white
     for i in range(min(6, done_sides)):
         thick_seg(d, pts[i], pts[(i + 1) % 6], int(5.8 * SS), (*WHITE, 255))
-    # Active side in cobalt #3B82F6 (draws 72% across current side for kinetic feel)
+    # Active side in cobalt #3B82F6 (draws 72% across current side)
     if active_side and 0 <= done_sides < 6:
         p0, p1 = pts[done_sides], pts[(done_sides + 1) % 6]
         mid = (p0[0] + (p1[0] - p0[0]) * 0.72, p0[1] + (p1[1] - p0[1]) * 0.72)
         thick_seg(d, p0, mid, int(5.8 * SS), (*COBALT, 255))
 
-    # Crisp inner `>` chevron (cursor `_` is composited separately so it calmly breathes/blinks!)
+    # Crisp inner `>` chevron
     thick_seg(d, (cx - 23 * SS, cy - 22 * SS), (cx + 2 * SS, cy), int(5.6 * SS), (*WHITE, 255))
     thick_seg(d, (cx + 2 * SS, cy), (cx - 23 * SS, cy + 22 * SS), int(5.6 * SS), (*WHITE, 255))
     return img.resize((HEX_SZ, HEX_SZ), resample=Image.Resampling.LANCZOS)
@@ -139,35 +139,30 @@ def build_pill(w: int, h: int, col: Tuple[int, int, int]) -> Image.Image:
     return img.resize((w, h), resample=Image.Resampling.LANCZOS)
 
 
-def render_preview(out_path: Path, stage_done: int, mode: str) -> None:
-    w, h = 1280, 720
+def render_preview(out_path: Path, stage_done: int, mode: str, w: int = 1366, h: int = 768) -> None:
     canvas = Image.new("RGBA", (w, h), (*BG, 255))
     d = ImageDraw.Draw(canvas)
-    fm = find_font(13, mono=True)
+    fm = find_font(12 if w < 860 else 13, mono=True)
+    cx = w // 2
     if mode == "shutdown":
         mh = Image.open(OUT_DIR / "mono-hex.png")
         pb = Image.open(OUT_DIR / "mono-bar-bg.png")
         pf = Image.open(OUT_DIR / "mono-bar-fill.png")
-        cx, cy = w // 2, int(h * 0.44)
+        cy = int(h * 0.43)
         canvas.alpha_composite(mh, (cx - mh.width // 2, cy - mh.height // 2))
-        bx, by = cx - pb.width // 2, cy + 112
+        bx, by = cx - pb.width // 2, cy + 108
         canvas.alpha_composite(pb, (bx, by))
         fw = max(4, int(pb.width * 0.45))
         canvas.alpha_composite(pf.crop((0, 0, fw, pf.height)), (bx, by))
         lbl = "Shutting down Kestrel safely..."
         lb = d.textbbox((0, 0), lbl, font=fm)
-        d.text((cx - (lb[2] - lb[0]) // 2, by + 22), lbl, fill=(*MUTED, 255), font=fm)
+        d.text((cx - (lb[2] - lb[0]) // 2, by + 20), lbl, fill=(*MUTED, 255), font=fm)
     else:
         idx = min(6, stage_done)
-        fname = f"hex-stage-{idx}.png" if idx == 6 else f"hex-active-{idx}.png"
+        fname = "hex-stage-6.png" if idx == 6 else f"hex-active-{idx}.png"
         hx = Image.open(OUT_DIR / fname)
         cur = Image.open(OUT_DIR / ("cursor-white.png" if idx == 6 else "cursor-cobalt.png"))
         hdr = Image.open(OUT_DIR / "header.png")
-        hcx, hcy = int(w * 0.36), int(h * 0.47)
-        canvas.alpha_composite(hx, (hcx - hx.width // 2, hcy - hx.height // 2))
-        canvas.alpha_composite(cur, (hcx + 2, hcy + 15))
-        rx, ry_top = int(w * 0.51), hcy - 102
-        canvas.alpha_composite(hdr, (rx, ry_top - 52))
         labels = [
             "Kernel & storage",
             "Early config & swap",
@@ -176,7 +171,29 @@ def render_preview(out_path: Path, stage_done: int, mode: str) -> None:
             "Docker, Nginx & DB",
             "Console & tunnels",
         ]
-        ry = ry_top + 28
+
+        if w < 860:
+            # Stacked vertical layout mirrors portix-server.script (zero overlap at 640x480!)
+            hsz = 116
+            hx_s = hx.resize((hsz, hsz), resample=Image.Resampling.LANCZOS)
+            cur_s = cur.resize((19, 8), resample=Image.Resampling.LANCZOS)
+            hcx, hcy = cx, 80
+            canvas.alpha_composite(hx_s, (hcx - hsz // 2, hcy - hsz // 2))
+            canvas.alpha_composite(cur_s, (hcx + 1, hcy + 9))
+            hw, hh = hdr.width, hdr.height
+            canvas.alpha_composite(hdr, (cx - hw // 2, 150))
+            rx = cx - 122
+            ry = 228
+            step_gap = 29
+        else:
+            hcx, hcy = int(w * 0.36), int(h * 0.47)
+            canvas.alpha_composite(hx, (hcx - hx.width // 2, hcy - hx.height // 2))
+            canvas.alpha_composite(cur, (hcx + 2, hcy + 15))
+            rx, ry_top = int(w * 0.51), hcy - 102
+            canvas.alpha_composite(hdr, (rx, ry_top - 52))
+            ry = ry_top + 28
+            step_gap = 32
+
         for k, lbl in enumerate(labels):
             if k < stage_done:
                 dot = Image.open(OUT_DIR / "dot-done.png")
@@ -189,23 +206,24 @@ def render_preview(out_path: Path, stage_done: int, mode: str) -> None:
                 nc, tc = (62, 66, 76), WAIT_TXT
             canvas.alpha_composite(dot, (rx, ry + 1))
             d.text((rx + 24, ry), f"0{k+1}", fill=(*nc, 255), font=fm)
-            d.text((rx + 58, ry), lbl, fill=(*tc, 255), font=fm)
-            ry += 32
+            d.text((rx + 56, ry), lbl, fill=(*tc, 255), font=fm)
+            ry += step_gap
+
         pct = int(round((stage_done / 6.0) * 100))
         foot = f"{pct}%   ·   ESC FOR VERBOSE LOG"
-        fb = d.textbbox((0, 0), foot, font=find_font(10, mono=True))
-        d.text((w // 2 - (fb[2] - fb[0]) // 2, h - 42), foot, fill=(*MUTED, 255), font=find_font(10, mono=True))
+        ff = find_font(10, mono=True)
+        fb = d.textbbox((0, 0), foot, font=ff)
+        d.text((cx - (fb[2] - fb[0]) // 2, h - 34), foot, fill=(*MUTED, 255), font=ff)
     canvas.convert("RGB").save(out_path, format="PNG")
 
 
 def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    # Remove old 2.71 MiB neon sprites cleanly
     for p in OUT_DIR.glob("*.png"):
         p.unlink()
 
-    for k in range(7):
-        save_png(build_hex_stage(k, active_side=False), OUT_DIR / f"hex-stage-{k}.png")
+    # Only generate assets actually referenced by portix-server.script (drops unused hex-stage-0..5.png!)
+    save_png(build_hex_stage(6, active_side=False), OUT_DIR / "hex-stage-6.png")
     for k in range(6):
         save_png(build_hex_stage(k, active_side=True), OUT_DIR / f"hex-active-{k}.png")
 
@@ -226,10 +244,9 @@ def main() -> None:
     if len(sys.argv) > 1:
         pd = Path(sys.argv[1])
         pd.mkdir(parents=True, exist_ok=True)
-        render_preview(pd / "kestrel_boot_33.png", 2, "boot")
-        render_preview(pd / "kestrel_boot_67.png", 4, "boot")
-        render_preview(pd / "kestrel_boot_100.png", 6, "boot")
-        render_preview(pd / "kestrel_shutdown.png", 3, "shutdown")
+        render_preview(pd / "kestrel_boot_640x480.png", 3, "boot", 640, 480)
+        render_preview(pd / "kestrel_boot_1366x768.png", 4, "boot", 1366, 768)
+        render_preview(pd / "kestrel_shutdown_640x480.png", 3, "shutdown", 640, 480)
         print(f"Rendered Kestrel previews into {pd}")
 
 

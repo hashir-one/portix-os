@@ -10,13 +10,14 @@ udev
 kmod
 sudo
 locales
+console-setup
+kbd
 tzdata
 ca-certificates
 curl
 wget
 jq
 gnupg
-apt-transport-https
 cron
 chrony
 logrotate
@@ -39,7 +40,7 @@ rsync
 git
 iputils-ping
 mtr-tiny
-dnsutils
+bind9-dnsutils
 tcpdump
 lsof
 procps
@@ -75,6 +76,7 @@ firmware-atheros
 # Networking, multi-Wi-Fi failover, firewall, switch, VLAN & traffic shaping
 network-manager
 wpasupplicant
+wireless-regdb
 wireless-tools
 iw
 rfkill
@@ -95,13 +97,12 @@ openssh-client
 
 # Minimal Xorg kiosk desktop (zero GNOME/KDE/Snap bloat; guaranteed cursor & fullscreen on VMware/A505/UEFI)
 plymouth
-plymouth-themes
 plymouth-label
 greetd
 xserver-xorg-core
+xserver-xorg-legacy
 xserver-xorg-input-libinput
 xserver-xorg-video-vmware
-xserver-xorg-video-intel
 xserver-xorg-video-fbdev
 xserver-xorg-video-vesa
 xinit

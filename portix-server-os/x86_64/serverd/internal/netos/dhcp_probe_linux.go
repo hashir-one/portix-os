@@ -8,26 +8,24 @@ import (
 	"syscall"
 )
 
-func bindPacketConnToDevice(raw syscall.RawConn, iface string) error {
-	var bindErr error
-	err := raw.Control(func(fd uintptr) {
-		bindErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface)
-	})
-	if err != nil {
-		return err
-	}
-	return bindErr
-}
-
 func listenDHCPPacketConn(iface string) (net.PacketConn, error) {
 	lc := net.ListenConfig{
 		Control: func(_, _ string, rc syscall.RawConn) error {
 			var optErr error
-			_ = rc.Control(func(fd uintptr) {
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
+			ctrlErr := rc.Control(func(fd uintptr) {
+				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+					optErr = err
+					return
+				}
+				if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1); err != nil {
+					optErr = err
+					return
+				}
 				optErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, iface)
 			})
+			if ctrlErr != nil {
+				return ctrlErr
+			}
 			return optErr
 		},
 	}

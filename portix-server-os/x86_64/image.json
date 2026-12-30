@@ -2,12 +2,15 @@
   "id": "server-x86_64",
   "name": "PortixOS Server",
   "subtitle": "x86_64 • All-in-One Server, Firewall & Bandwidth Controller (Debian 12 LTS • BIOS/MBR + UEFI)",
+  "version": "1.0.0-alpha.7",
+  "codename": "Kestrel",
   "base_os": "Debian 12 (bookworm)",
   "arch": "x86_64",
   "goamd64": "v1",
   "boot_modes": ["legacy-bios-mbr", "uefi-x64"],
-  "display": "Xorg (SWCursor) + openbox + Chromium kiosk",
+  "display": "Xorg (SWcursor + legacy Safe VGA) + openbox + Chromium kiosk",
   "panel_port": 8443,
+  "guest_portal_port": 8088,
   "maintainer": "Muhammed Hashir M (https://hashir.one)",
   "repo": "https://github.com/hashir-one/portix-os"
 }

@@ -2,12 +2,14 @@ package netos
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/hashir-one/portix-os/portix-server-os/x86_64/serverd/internal/store"
@@ -43,7 +45,7 @@ func isVirtualNIC(name string) bool {
 	return false
 }
 
-// defaultRouteInfo parses /proc/net/route on Linux to return (iface, gatewayIP).
+// defaultRouteInfo parses /proc/net/route on Linux picking the active (RTF_UP) lowest-metric default route.
 func defaultRouteInfo() (string, string) {
 	if runtime.GOOS != "linux" {
 		return "", ""
@@ -55,23 +57,37 @@ func defaultRouteInfo() (string, string) {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	_ = sc.Scan() // header
+	bestIF, bestGW := "", ""
+	bestMetric := int(^uint(0) >> 1)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
-		if len(fields) < 3 || fields[1] != "00000000" {
+		if len(fields) < 7 || fields[1] != "00000000" {
 			continue
 		}
-		iface := fields[0]
+		flags, ferr := strconv.ParseUint(fields[3], 16, 32)
+		if ferr == nil && (flags&0x1) == 0 { // RTF_UP
+			continue
+		}
+		metric, merr := strconv.Atoi(fields[6])
+		if merr != nil {
+			metric = 0
+		}
+		if metric >= bestMetric && bestIF != "" {
+			continue
+		}
+		gw := ""
 		gwHex := fields[2]
 		if len(gwHex) == 8 && gwHex != "00000000" {
 			var b [4]byte
-			_, err := fmt.Sscanf(gwHex, "%02x%02x%02x%02x", &b[3], &b[2], &b[1], &b[0])
-			if err == nil {
-				return iface, net.IPv4(b[0], b[1], b[2], b[3]).String()
+			if _, err := fmt.Sscanf(gwHex, "%02x%02x%02x%02x", &b[3], &b[2], &b[1], &b[0]); err == nil {
+				gw = net.IPv4(b[0], b[1], b[2], b[3]).String()
 			}
 		}
-		return iface, ""
+		bestIF = fields[0]
+		bestGW = gw
+		bestMetric = metric
 	}
-	return "", ""
+	return bestIF, bestGW
 }
 
 // DetectPhysicalNICs returns real physical NICs with live IP/CIDR/gateway and inferred DHCP ranges.
@@ -105,11 +121,8 @@ func DetectPhysicalNICs(wanIF, lanIF string, demo bool) []NICCandidate {
 	}
 	out := make([]NICCandidate, 0, len(ifaces))
 	for _, ifc := range ifaces {
-		if isVirtualNIC(ifc.Name) || (ifc.Flags&net.FlagLoopback) != 0 {
+		if isVirtualNIC(ifc.Name) || (ifc.Flags&net.FlagLoopback) != 0 || strings.Contains(ifc.Name, ".") || !IsSafeIFace(ifc.Name) {
 			continue
-		}
-		if strings.Contains(ifc.Name, ".") {
-			continue // skip VLAN sub-interfaces from physical list
 		}
 		ipStr, cidrStr := "", ""
 		if addrs, err := ifc.Addrs(); err == nil {
@@ -189,27 +202,30 @@ func roleFor(name, wanIF, lanIF string) string {
 func inferSubnet(ipStr, cidrStr, gw string) (sugCIDR, dhcpStart, dhcpEnd string) {
 	calcPool := func(ipn *net.IPNet) (string, string) {
 		ones, bits := ipn.Mask.Size()
-		if bits != 32 || ones >= 31 {
+		if bits != 32 || ones < 1 || ones >= 31 {
 			return "", ""
 		}
 		net4 := ipn.IP.To4()
 		if net4 == nil {
 			return "", ""
 		}
-		size := uint32(1) << uint32(32-ones)
-		startOff := uint32(100)
-		endOff := uint32(220)
+		size := uint64(1) << uint64(32-ones)
+		startOff := uint64(100)
+		endOff := uint64(220)
 		if size <= 256 {
 			if size >= 240 {
-				startOff, endOff = 100, min(uint32(220), size-2)
+				startOff, endOff = 100, min(uint64(220), size-2)
 			} else if size >= 16 {
 				startOff, endOff = size/4, size-2
 			} else {
 				startOff, endOff = 2, size-2
 			}
 		}
-		addOff := func(base net.IP, off uint32) string {
-			v := uint32(base[0])<<24 | uint32(base[1])<<16 | uint32(base[2])<<8 | uint32(base[3])
+		if startOff >= endOff || endOff >= size {
+			return "", ""
+		}
+		addOff := func(base net.IP, off uint64) string {
+			v := uint64(base[0])<<24 | uint64(base[1])<<16 | uint64(base[2])<<8 | uint64(base[3])
 			v += off
 			return net.IPv4(byte(v>>24), byte(v>>16), byte(v>>8), byte(v)).String()
 		}
@@ -227,7 +243,7 @@ func inferSubnet(ipStr, cidrStr, gw string) (sugCIDR, dhcpStart, dhcpEnd string)
 					return sugCIDR, s, e
 				}
 			}
-			return sugCIDR, fmt.Sprintf("%d.%d.%d.100", ip[0], ip[1], ip[2]), fmt.Sprintf("%d.%d.%d.220", ip[0], ip[1], ip[2])
+			return sugCIDR, "", ""
 		}
 	}
 	if gw != "" {
@@ -262,7 +278,7 @@ func ApplyInferredSubnet(cfg *store.Config, demo bool) {
 	}
 }
 
-// ValidateModeConfig validates interface names, uniqueness in dual-nic-gw, CIDR, and DHCP bounds.
+// ValidateModeConfig validates interface names, uniqueness in dual-nic-gw, CIDR, IPv4, gateway, lease, and DHCP bounds.
 func ValidateModeConfig(cfg store.Config, demo bool) error {
 	if cfg.Mode != "host" && cfg.Mode != "single-nic-gw" && cfg.Mode != "dual-nic-gw" {
 		return fmt.Errorf("invalid gateway mode: %s", cfg.Mode)
@@ -270,10 +286,10 @@ func ValidateModeConfig(cfg store.Config, demo bool) error {
 	if cfg.Mode == "host" {
 		return nil
 	}
-	if !safeIFaceRe.MatchString(cfg.WANIFace) {
+	if !IsSafeIFace(cfg.WANIFace) {
 		return fmt.Errorf("invalid WAN interface name: %q", cfg.WANIFace)
 	}
-	if !safeIFaceRe.MatchString(cfg.LANIFace) {
+	if !IsSafeIFace(cfg.LANIFace) {
 		return fmt.Errorf("invalid LAN interface name: %q", cfg.LANIFace)
 	}
 	if cfg.Mode == "dual-nic-gw" && cfg.WANIFace == cfg.LANIFace {
@@ -287,26 +303,47 @@ func ValidateModeConfig(cfg store.Config, demo bool) error {
 			return fmt.Errorf("LAN interface %q does not exist on this system", cfg.LANIFace)
 		}
 	}
+	if cfg.DHCPLease != "" && !IsSafeLease(cfg.DHCPLease) {
+		return fmt.Errorf("invalid DHCP lease duration: %q", cfg.DHCPLease)
+	}
+	if cfg.UpstreamGW != "" {
+		if gw := net.ParseIP(strings.TrimSpace(cfg.UpstreamGW)).To4(); gw == nil {
+			return fmt.Errorf("invalid upstream gateway IPv4: %q", cfg.UpstreamGW)
+		}
+	}
 	if cfg.LANCIDR != "" {
 		ip, ipn, err := net.ParseCIDR(cfg.LANCIDR)
 		if err != nil || ip.To4() == nil {
 			return fmt.Errorf("invalid LAN IP/CIDR: %q (expected e.g. 192.168.1.2/24)", cfg.LANCIDR)
 		}
+		if cfg.LANIP != "" {
+			if lip := net.ParseIP(cfg.LANIP).To4(); lip == nil || !ipn.Contains(lip) {
+				return fmt.Errorf("LAN IP %q is outside LAN subnet %s", cfg.LANIP, ipn.String())
+			}
+		}
+		var s4, e4 net.IP
 		if cfg.DHCPStart != "" {
-			if s := net.ParseIP(cfg.DHCPStart); s == nil || !ipn.Contains(s) {
+			s4 = net.ParseIP(cfg.DHCPStart).To4()
+			if s4 == nil || !ipn.Contains(s4) {
 				return fmt.Errorf("DHCP start %q is outside LAN subnet %s", cfg.DHCPStart, ipn.String())
 			}
 		}
 		if cfg.DHCPEnd != "" {
-			if e := net.ParseIP(cfg.DHCPEnd); e == nil || !ipn.Contains(e) {
+			e4 = net.ParseIP(cfg.DHCPEnd).To4()
+			if e4 == nil || !ipn.Contains(e4) {
 				return fmt.Errorf("DHCP end %q is outside LAN subnet %s", cfg.DHCPEnd, ipn.String())
 			}
 		}
+		if s4 != nil && e4 != nil && bytes.Compare(s4, e4) > 0 {
+			return fmt.Errorf("DHCP start %s must be <= DHCP end %s", s4.String(), e4.String())
+		}
+	} else if cfg.DHCPStart != "" || cfg.DHCPEnd != "" {
+		return fmt.Errorf("LAN IP/CIDR is required when configuring DHCP pool")
 	}
 	return nil
 }
 
-// AutoFixConfigNICs replaces stale default "eth0" entries with the primary detected physical NIC.
+// AutoFixConfigNICs replaces stale default "eth0" entries with detected physical NICs without collapsing dual-NIC WAN==LAN.
 func AutoFixConfigNICs(st *store.Store, demo bool) {
 	if demo {
 		return
@@ -325,8 +362,31 @@ func AutoFixConfigNICs(st *store.Store, demo bool) {
 		changed = true
 	}
 	if _, err := net.InterfaceByName(cfg.LANIFace); err != nil {
-		cfg.LANIFace = nics[0].Name
+		pick := nics[0].Name
+		if cfg.Mode == "dual-nic-gw" {
+			for _, n := range nics {
+				if n.Name != cfg.WANIFace {
+					pick = n.Name
+					break
+				}
+			}
+		}
+		cfg.LANIFace = pick
 		changed = true
+	}
+	if cfg.Mode == "dual-nic-gw" && cfg.WANIFace == cfg.LANIFace {
+		if len(nics) >= 2 {
+			for _, n := range nics {
+				if n.Name != cfg.WANIFace {
+					cfg.LANIFace = n.Name
+					changed = true
+					break
+				}
+			}
+		} else {
+			cfg.Mode = "host"
+			changed = true
+		}
 	}
 	if changed {
 		ApplyInferredSubnet(&cfg, false)

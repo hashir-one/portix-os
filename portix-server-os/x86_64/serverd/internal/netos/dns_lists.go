@@ -2,10 +2,12 @@ package netos
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"sort"
@@ -27,7 +29,58 @@ var appCategoryDomains = map[string][]string{
 var (
 	adblockPauseMu    sync.Mutex
 	adblockPauseUntil int64
+	adblockUpdateMu   sync.Mutex
+	blockedSSRFNets   = func() []netip.Prefix {
+		raw := []string{
+			"0.0.0.0/8",
+			"10.0.0.0/8",
+			"100.64.0.0/10",
+			"127.0.0.0/8",
+			"169.254.0.0/16",
+			"172.16.0.0/12",
+			"192.0.0.0/24",
+			"192.0.2.0/24",
+			"192.168.0.0/16",
+			"198.18.0.0/15",
+			"198.51.100.0/24",
+			"203.0.113.0/24",
+			"224.0.0.0/4",
+			"240.0.0.0/4",
+			"::/128",
+			"::1/128",
+			"64:ff9b::/96",
+			"2001::/32",
+			"2002::/16",
+			"fc00::/7",
+			"fe80::/10",
+			"ff00::/8",
+		}
+		out := make([]netip.Prefix, 0, len(raw))
+		for _, s := range raw {
+			if p, err := netip.ParsePrefix(s); err == nil {
+				out = append(out, p)
+			}
+		}
+		return out
+	}()
 )
+
+func isBlockedSSRFIp(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return true
+	}
+	for _, p := range blockedSSRFNets {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
 
 func PauseAdblock(minutes int) int64 {
 	adblockPauseMu.Lock()
@@ -100,7 +153,12 @@ func GetAdblockStatus(enabled bool, demo bool) AdblockStatus {
 		return st
 	}
 	st.UpdatedAt = info.ModTime().Unix()
-	raw, err := os.ReadFile(adblockHostsPath)
+	f, err := os.Open(adblockHostsPath)
+	if err != nil {
+		return st
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 8<<20))
 	if err != nil {
 		return st
 	}
@@ -115,11 +173,13 @@ func GetAdblockStatus(enabled bool, demo bool) AdblockStatus {
 	return st
 }
 
-// UpdateAdblockList fetches a clean StevenBlack-style hosts file safely (bounded to 8 MB).
+// UpdateAdblockList fetches a clean StevenBlack-style hosts file safely (bounded to 8 MiB, strict SSRF protection).
 func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 	if demo {
 		return 15420, nil
 	}
+	adblockUpdateMu.Lock()
+	defer adblockUpdateMu.Unlock()
 	if strings.TrimSpace(sourceURL) == "" {
 		sourceURL = adblockDefaultURL
 	}
@@ -127,8 +187,9 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return 0, fmt.Errorf("adblock list URL must use https://")
 	}
-	// Block private/loopback/link-local targets (SSRF guard)
 	tr := &http.Transport{
+		TLSHandshakeTimeout:   8 * time.Second,
+		ResponseHeaderTimeout: 10 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, serr := net.SplitHostPort(addr)
 			if serr != nil {
@@ -138,21 +199,34 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 			if lerr != nil || len(ips) == 0 {
 				return nil, fmt.Errorf("failed resolving host")
 			}
+			allowed := make([]net.IPAddr, 0, len(ips))
 			for _, ip := range ips {
-				if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified() {
-					return nil, fmt.Errorf("blocked private adblock source address")
+				if isBlockedSSRFIp(ip.IP) {
+					return nil, fmt.Errorf("blocked non-public adblock source address")
 				}
+				allowed = append(allowed, ip)
 			}
 			d := &net.Dialer{Timeout: 8 * time.Second}
-			return d.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+			var lastErr error
+			for _, ip := range allowed {
+				conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
+				if derr == nil {
+					return conn, nil
+				}
+				lastErr = derr
+			}
+			return nil, lastErr
 		},
 	}
 	client := &http.Client{
 		Timeout:   20 * time.Second,
 		Transport: tr,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 3 || req.URL.Scheme != "https" {
-				return http.ErrUseLastResponse
+			if len(via) >= 3 {
+				return errors.New("too many redirects")
+			}
+			if req.URL.Scheme != "https" || req.URL.Hostname() == "" || req.URL.User != nil {
+				return errors.New("redirect target must be a clean https:// URL")
 			}
 			return nil
 		},
@@ -165,12 +239,17 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 	if resp.StatusCode != 200 {
 		return 0, fmt.Errorf("download failed: HTTP %d", resp.StatusCode)
 	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const maxListBytes = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxListBytes+1))
 	if err != nil {
 		return 0, err
 	}
+	if len(raw) > maxListBytes {
+		return 0, fmt.Errorf("adblock list exceeds 8 MiB limit")
+	}
 	var out strings.Builder
 	out.WriteString("# PortixOS Server Adblock Blocklist (auto-sanitized)\n")
+	seenDom := map[string]bool{}
 	count := 0
 	for _, ln := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(ln)
@@ -178,9 +257,10 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 			continue
 		}
 		dom := strings.ToLower(strings.TrimSpace(f[1]))
-		if dom == "localhost" || dom == "0.0.0.0" || !safeDomainRe.MatchString(dom) {
+		if isReservedLocalDomain(dom) || dom == "0.0.0.0" || !IsSafeDomain(dom) || seenDom[dom] {
 			continue
 		}
+		seenDom[dom] = true
 		out.WriteString("0.0.0.0 ")
 		out.WriteString(dom)
 		out.WriteByte('\n')
@@ -189,11 +269,24 @@ func UpdateAdblockList(sourceURL string, demo bool) (int, error) {
 	if count == 0 {
 		return 0, fmt.Errorf("no valid block entries found in list")
 	}
-	_ = os.MkdirAll("/etc/portix", 0750)
-	if err := os.WriteFile(adblockHostsPath+".tmp", []byte(out.String()), 0644); err != nil {
+	_ = os.MkdirAll("/etc/portix", 0755)
+	tmp, err := os.CreateTemp("/etc/portix", ".dns-blocklist-*.tmp")
+	if err != nil {
 		return 0, err
 	}
-	if err := os.Rename(adblockHostsPath+".tmp", adblockHostsPath); err != nil {
+	tmpPath := tmp.Name()
+	if _, err := tmp.WriteString(out.String()); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	_ = tmp.Chmod(0644)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return 0, err
+	}
+	if err := os.Rename(tmpPath, adblockHostsPath); err != nil {
+		_ = os.Remove(tmpPath)
 		return 0, err
 	}
 	return count, nil

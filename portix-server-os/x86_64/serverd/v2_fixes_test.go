@@ -137,8 +137,8 @@ func TestV2ApplyDeltasDetailedWarnAndCrossed(t *testing.T) {
 }
 
 func TestV2ValidationAndReleaseCodename(t *testing.T) {
-	if netos.ReleaseCodename != "Harrier" {
-		t.Fatalf("expected codename Harrier for 2.0, got %s", netos.ReleaseCodename)
+	if netos.ReleaseCodename != "Kestrel" {
+		t.Fatalf("expected codename Kestrel for 1.0.0-alpha.7, got %s", netos.ReleaseCodename)
 	}
 	if netos.IsSafeDomain("bad domain.com") || netos.IsSafeDomain("*.example.com") || netos.IsSafeDomain(".bad") {
 		t.Fatalf("unsafe domains must be rejected")
@@ -169,7 +169,13 @@ func TestV2ValidationAndReleaseCodename(t *testing.T) {
 	loginReq := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewBufferString(`{"username":"admin","password":"secretpass"}`))
 	loginRec := httptest.NewRecorder()
 	h.ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected login 200, got %d (%s)", loginRec.Code, loginRec.Body.String())
+	}
 	ck := loginRec.Result().Cookies()
+	if len(ck) == 0 {
+		t.Fatalf("expected session cookie after login")
+	}
 
 	doPost := func(method, path, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))

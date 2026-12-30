@@ -12,7 +12,7 @@ export default {
         canvas: 'var(--bg-canvas)',
         rail: 'var(--bg-rail)',
         card: 'var(--bg-card)',
-        elevated: 'var(--bg-elevated)',
+        elevated: 'rgb(var(--bg-elevated-rgb) / <alpha-value>)',
         line: 'var(--border-hairline)',
         linesub: 'var(--border-subtle)',
         ink: 'var(--text-primary)',

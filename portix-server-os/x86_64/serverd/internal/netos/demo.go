@@ -27,9 +27,10 @@ func DemoHostMetrics(version string) HostMetrics {
 		BatteryPct:    96,
 		BatteryHealth: 86,
 		LidPolicy:     "server",
-		PowerMode:     "balanced",
-		PrimaryIP:     "192.168.1.2",
-		PrimaryIFace:  "ens33",
+		PowerMode:        "balanced",
+		ScreenBrightness: 75,
+		PrimaryIP:        "192.168.1.2",
+		PrimaryIFace:     "eth0",
 		DownMbps:      42.8,
 		UpMbps:        11.4,
 		LatencyMs:     14.2,
@@ -42,7 +43,7 @@ func DemoInterfaces() []IFaceStat {
 	return []IFaceStat{
 		{Name: "eth0", Role: "LAN", Up: true, IP: "192.168.1.2", MAC: "00:26:B6:44:1A:08", Speed: "100Mb/s", Duplex: "Full", Driver: "r8169", RxBytes: 18421004400, TxBytes: 6214002100},
 		{Name: "eth1", Role: "WAN", Up: false, IP: "", MAC: "50:C7:BF:11:9A:02", Speed: "Not Connected", Duplex: "—", Driver: "r8152"},
-		{Name: "wlan0", Role: "WIFI", Up: true, IP: "", MAC: "70:1A:04:88:2B:11", Speed: "Standby Failover", Duplex: "Half", Driver: "rtl8192se"},
+		{Name: "wlan0", Role: "WIFI", Up: true, IP: "192.168.43.88", MAC: "70:1A:04:88:2B:11", Speed: "Standby Failover", Duplex: "Half", Driver: "rtl8192se"},
 		{Name: "docker0", Role: "BRIDGE", Up: true, IP: "172.17.0.1", MAC: "02:42:AC:11:00:01", Speed: "10000Mb/s", Duplex: "Full", Driver: "bridge"},
 		{Name: "ifb0", Role: "SHAPING", Up: true, IP: "", MAC: "", Speed: "FQ-CoDel Virtual", Duplex: "Full", Driver: "ifb"},
 	}

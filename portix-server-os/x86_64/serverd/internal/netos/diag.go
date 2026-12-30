@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var safeTargetRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,127}$`)
+var safeTargetRe = regexp.MustCompile(`^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9][a-zA-Z0-9.:_-]{0,252})$`)
 
 // RunDiag executes an allowlisted network diagnostic command safely (zero shell/arg injection, bounded timeout).
 func RunDiag(tool, target string, demo bool) (string, error) {
@@ -21,34 +21,40 @@ func RunDiag(tool, target string, demo bool) (string, error) {
 	if demo {
 		return fmt.Sprintf("[demo] %s %s\nReply from %s: time=14.2 ms TTL=58 (0%% loss)\nAvg RTT: 14.2 ms • Path healthy.", tool, target, target), nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	switch tool {
 	case "ping":
-		out, err := exec.CommandContext(ctx, "ping", "-c", "4", "-W", "2", "--", target).CombinedOutput()
+		clean := strings.Trim(target, "[]")
+		out, err := exec.CommandContext(ctx, "ping", "-c", "4", "-W", "2", "--", clean).CombinedOutput()
 		return string(out), err
 	case "mtr":
-		out, err := exec.CommandContext(ctx, "mtr", "--report", "--report-cycles", "4", "--", target).CombinedOutput()
+		clean := strings.Trim(target, "[]")
+		out, err := exec.CommandContext(ctx, "mtr", "--no-dns", "--report", "--report-cycles", "4", "--", clean).CombinedOutput()
 		return string(out), err
 	case "dns":
-		out, err := exec.CommandContext(ctx, "dig", "+short", "+time=3", "+tries=1", "--", target).CombinedOutput()
+		clean := strings.Trim(target, "[]")
+		out, err := exec.CommandContext(ctx, "dig", "+short", "+time=3", "+tries=1", "--", clean).CombinedOutput()
 		return string(out), err
 	case "port":
-		if !strings.Contains(target, ":") {
-			target = target + ":443"
+		dialTarget := target
+		if ip := net.ParseIP(strings.Trim(target, "[]")); ip != nil {
+			dialTarget = net.JoinHostPort(ip.String(), "443")
+		} else if _, _, err := net.SplitHostPort(target); err != nil {
+			dialTarget = net.JoinHostPort(strings.Trim(target, "[]"), "443")
 		}
-		conn, err := net.DialTimeout("tcp", target, 3*time.Second)
+		conn, err := net.DialTimeout("tcp", dialTarget, 3*time.Second)
 		if err != nil {
-			return fmt.Sprintf("TCP %s: CLOSED / FILTERED (%v)", target, err), nil
+			return fmt.Sprintf("TCP %s: CLOSED / FILTERED (%v)", dialTarget, err), nil
 		}
 		_ = conn.Close()
-		return fmt.Sprintf("TCP %s: OPEN", target), nil
+		return fmt.Sprintf("TCP %s: OPEN", dialTarget), nil
 	default:
 		return "", fmt.Errorf("unknown diagnostic tool")
 	}
 }
 
-// TailJournal reads systemd journal lines for a given unit (or system).
+// TailJournal reads systemd journal lines for a given unit (or system) with bounded timeout.
 func TailJournal(unit string, demo bool) []string {
 	if demo {
 		return []string{
@@ -60,12 +66,18 @@ func TailJournal(unit string, demo bool) []string {
 		}
 	}
 	args := []string{"-n", "80", "--no-pager", "-o", "short"}
-	if unit != "" && unit != "system" && safeNameRe.MatchString(unit) {
+	if unit != "" && unit != "system" && safeNameRe.MatchString(unit) && !strings.HasPrefix(unit, "-") {
 		args = append(args, "-u", unit)
 	}
-	out, err := exec.Command("journalctl", args...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "journalctl", args...).Output()
 	if err != nil {
 		return []string{"journalctl unavailable: " + err.Error()}
 	}
-	return strings.Split(strings.TrimSpace(string(out)), "\n")
+	trimmed := strings.TrimSpace(string(out))
+	if trimmed == "" {
+		return []string{}
+	}
+	return strings.Split(trimmed, "\n")
 }

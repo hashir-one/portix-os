@@ -21,12 +21,13 @@ type DHCPProbeResult struct {
 
 // RevertGuard holds an active 60s auto-revert rollback timer after risky gateway/ACL commits.
 type RevertGuard struct {
-	mu          sync.Mutex
-	active      bool
-	revisionID  int64
-	expiresAt   int64
-	timer       *time.Timer
-	onRevert    func(revID int64)
+	mu         sync.Mutex
+	active     bool
+	gen        uint64
+	revisionID int64
+	expiresAt  int64
+	timer      *time.Timer
+	onRevert   func(revID int64)
 }
 
 func NewRevertGuard(onRevert func(revID int64)) *RevertGuard {
@@ -34,17 +35,22 @@ func NewRevertGuard(onRevert func(revID int64)) *RevertGuard {
 }
 
 func (g *RevertGuard) Arm(revID int64, secs int) {
+	if secs <= 0 {
+		secs = 60
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.timer != nil {
 		g.timer.Stop()
 	}
+	g.gen++
+	gen := g.gen
 	g.active = true
 	g.revisionID = revID
 	g.expiresAt = time.Now().Add(time.Duration(secs) * time.Second).Unix()
 	g.timer = time.AfterFunc(time.Duration(secs)*time.Second, func() {
 		g.mu.Lock()
-		if !g.active {
+		if !g.active || g.gen != gen {
 			g.mu.Unlock()
 			return
 		}
@@ -63,6 +69,7 @@ func (g *RevertGuard) Confirm() bool {
 	if !g.active {
 		return false
 	}
+	g.gen++
 	if g.timer != nil {
 		g.timer.Stop()
 	}
@@ -92,73 +99,21 @@ func ProbeDHCPConflict(iface string, demo bool) DHCPProbeResult {
 			Detail:   "No competing DHCP server detected on " + iface + " (2.5s broadcast scan — ready for Single-NIC GW).",
 		}
 	}
-	if !safeIFaceRe.MatchString(iface) {
-		return DHCPProbeResult{IFace: iface, Detail: "Invalid interface name."}
+	if !IsSafeIFace(iface) {
+		return DHCPProbeResult{IFace: iface, ProbeUnavailable: true, Detail: "Invalid interface name."}
 	}
 	return probeDHCPBroadcast(iface)
 }
 
-// ApplyFullBundle applies VLANs, sysctls, atomic nftables, tc/ifb shaping, and dnsmasq atomically.
-func ApplyFullBundle(b store.ConfigBundle, demo bool) error {
-	cfg := b.Config
-	if err := ValidateModeConfig(cfg, demo); err != nil {
-		return err
-	}
-	if err := ValidateAndApplyNft(RenderNftRuleset(b, time.Now()), demo); err != nil {
-		return err
-	}
-	if !demo {
-		if cfg.Mode == "single-nic-gw" || cfg.Mode == "dual-nic-gw" {
-			_ = exec.Command("sysctl", "-w", "net.ipv4.ip_forward=1").Run()
-			if cfg.Mode == "single-nic-gw" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				_ = exec.Command("sysctl", "-w",
-					"net.ipv4.conf.all.send_redirects=0",
-					"net.ipv4.conf."+cfg.LANIFace+".send_redirects=0",
-				).Run()
-			}
-			applyVLANs(b.VLANs)
-			if cfg.Mode == "single-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, cfg.UpstreamGW, cfg.DNSUpstream, false)
-			}
-			if cfg.Mode == "dual-nic-gw" && cfg.LANCIDR != "" && safeIFaceRe.MatchString(cfg.LANIFace) {
-				_ = PersistStaticIPviaNM(cfg.LANIFace, cfg.LANCIDR, "", nil, false)
-			}
-		} else if safeIFaceRe.MatchString(cfg.LANIFace) {
-			// Leave static host-mode IPs intact unless explicitly transitioning out of gateway mode
-		}
-	}
-	if err := ApplyTrafficShaping(cfg, b.Devices, demo); err != nil {
-		return fmt.Errorf("shaper: %w", err)
-	}
-	if err := ApplyDnsmasq(b, demo); err != nil {
-		return fmt.Errorf("dnsmasq: %w", err)
-	}
-	return nil
-}
-
-func ifaceHasIPv4(iface, targetIP string) bool {
-	ifc, err := net.InterfaceByName(iface)
-	if err != nil {
-		return false
-	}
-	addrs, err := ifc.Addrs()
-	if err != nil {
-		return false
-	}
-	for _, a := range addrs {
-		if ipn, ok := a.(*net.IPNet); ok && ipn.IP.To4() != nil && ipn.IP.To4().String() == targetIP {
-			return true
-		}
-	}
-	return false
-}
-
 func applyVLANs(vlans []store.VLAN) {
 	for _, v := range vlans {
-		if v.ID <= 1 || !safeIFaceRe.MatchString(v.Parent) {
+		if v.ID <= 1 || v.ID > 4094 || !IsSafeIFace(v.Parent) {
 			continue
 		}
 		name := fmt.Sprintf("%s.%d", v.Parent, v.ID)
+		if len(name) > 15 {
+			continue
+		}
 		if !v.Enabled {
 			_ = exec.Command("ip", "link", "del", name).Run()
 			continue
@@ -169,6 +124,7 @@ func applyVLANs(vlans []store.VLAN) {
 			if gw := vlanGatewayIP(v.CIDR); gw != "" {
 				if _, ipn, err := net.ParseCIDR(v.CIDR); err == nil {
 					ones, _ := ipn.Mask.Size()
+					_ = exec.Command("ip", "addr", "flush", "dev", name).Run()
 					_ = exec.Command("ip", "addr", "replace", fmt.Sprintf("%s/%d", gw, ones), "dev", name).Run()
 				}
 			}
@@ -180,36 +136,54 @@ func applyVLANs(vlans []store.VLAN) {
 // ComputeConfigDiff builds a concise human-readable line diff between two JSON config bundles.
 func ComputeConfigDiff(oldB, newB store.ConfigBundle) []string {
 	var diff []string
-	if oldB.Config.Mode != newB.Config.Mode {
-		diff = append(diff, fmt.Sprintf("~ mode: %s -> %s", oldB.Config.Mode, newB.Config.Mode))
+	oc, nc := oldB.Config, newB.Config
+	if oc.Mode != nc.Mode {
+		diff = append(diff, fmt.Sprintf("~ mode: %s -> %s", oc.Mode, nc.Mode))
 	}
-	if oldB.Config.GlobalDLMbps != newB.Config.GlobalDLMbps || oldB.Config.GlobalULMbps != newB.Config.GlobalULMbps {
-		diff = append(diff, fmt.Sprintf("~ global cap: %d/%d Mbps -> %d/%d Mbps", oldB.Config.GlobalDLMbps, oldB.Config.GlobalULMbps, newB.Config.GlobalDLMbps, newB.Config.GlobalULMbps))
+	if oc.WANIFace != nc.WANIFace || oc.LANIFace != nc.LANIFace {
+		diff = append(diff, fmt.Sprintf("~ interfaces: wan=%s lan=%s -> wan=%s lan=%s", oc.WANIFace, oc.LANIFace, nc.WANIFace, nc.LANIFace))
 	}
-	if oldB.Config.QuarantineUnknown != newB.Config.QuarantineUnknown {
-		diff = append(diff, fmt.Sprintf("~ quarantine_unknown: %v -> %v", oldB.Config.QuarantineUnknown, newB.Config.QuarantineUnknown))
+	if oc.LANCIDR != nc.LANCIDR || oc.LANIP != nc.LANIP || oc.UpstreamGW != nc.UpstreamGW {
+		diff = append(diff, fmt.Sprintf("~ addressing: %s (gw %s) -> %s (gw %s)", oc.LANCIDR, oc.UpstreamGW, nc.LANCIDR, nc.UpstreamGW))
 	}
-	if oldB.Config.DNSAdblock != newB.Config.DNSAdblock {
-		diff = append(diff, fmt.Sprintf("~ dns_adblock: %v -> %v", oldB.Config.DNSAdblock, newB.Config.DNSAdblock))
+	if oc.DHCPStart != nc.DHCPStart || oc.DHCPEnd != nc.DHCPEnd || oc.DHCPLease != nc.DHCPLease {
+		diff = append(diff, fmt.Sprintf("~ dhcp: %s-%s (%s) -> %s-%s (%s)", oc.DHCPStart, oc.DHCPEnd, oc.DHCPLease, nc.DHCPStart, nc.DHCPEnd, nc.DHCPLease))
 	}
-	if oldB.Config.SYNFloodGuard != newB.Config.SYNFloodGuard ||
-		oldB.Config.ICMPRateLimit != newB.Config.ICMPRateLimit ||
-		oldB.Config.BogonFilter != newB.Config.BogonFilter {
+	if fmt.Sprint(oc.DNSUpstream) != fmt.Sprint(nc.DNSUpstream) {
+		diff = append(diff, fmt.Sprintf("~ dns_upstream: %v -> %v", oc.DNSUpstream, nc.DNSUpstream))
+	}
+	if oc.GlobalDLMbps != nc.GlobalDLMbps || oc.GlobalULMbps != nc.GlobalULMbps || oc.SQMEnabled != nc.SQMEnabled {
+		diff = append(diff, fmt.Sprintf("~ global cap: %d/%d Mbps (sqm=%v) -> %d/%d Mbps (sqm=%v)", oc.GlobalDLMbps, oc.GlobalULMbps, oc.SQMEnabled, nc.GlobalDLMbps, nc.GlobalULMbps, nc.SQMEnabled))
+	}
+	if oc.QuarantineUnknown != nc.QuarantineUnknown {
+		diff = append(diff, fmt.Sprintf("~ quarantine_unknown: %v -> %v", oc.QuarantineUnknown, nc.QuarantineUnknown))
+	}
+	if oc.DNSAdblock != nc.DNSAdblock {
+		diff = append(diff, fmt.Sprintf("~ dns_adblock: %v -> %v", oc.DNSAdblock, nc.DNSAdblock))
+	}
+	if oc.SYNFloodGuard != nc.SYNFloodGuard || oc.ICMPRateLimit != nc.ICMPRateLimit || oc.BogonFilter != nc.BogonFilter {
 		diff = append(diff, fmt.Sprintf("~ dos guards: syn=%v icmp=%v bogon=%v -> syn=%v icmp=%v bogon=%v",
-			oldB.Config.SYNFloodGuard, oldB.Config.ICMPRateLimit, oldB.Config.BogonFilter,
-			newB.Config.SYNFloodGuard, newB.Config.ICMPRateLimit, newB.Config.BogonFilter))
+			oc.SYNFloodGuard, oc.ICMPRateLimit, oc.BogonFilter,
+			nc.SYNFloodGuard, nc.ICMPRateLimit, nc.BogonFilter))
 	}
-	if oldB.Config.SafeSearch != newB.Config.SafeSearch {
-		diff = append(diff, fmt.Sprintf("~ safe_search: %v -> %v", oldB.Config.SafeSearch, newB.Config.SafeSearch))
+	if oc.SafeSearch != nc.SafeSearch {
+		diff = append(diff, fmt.Sprintf("~ safe_search: %v -> %v", oc.SafeSearch, nc.SafeSearch))
 	}
-	if fmt.Sprint(oldB.Config.AppBlocks) != fmt.Sprint(newB.Config.AppBlocks) {
-		diff = append(diff, fmt.Sprintf("~ app_blocks: %v -> %v", oldB.Config.AppBlocks, newB.Config.AppBlocks))
+	if fmt.Sprint(oc.AppBlocks) != fmt.Sprint(nc.AppBlocks) {
+		diff = append(diff, fmt.Sprintf("~ app_blocks: %v -> %v", oc.AppBlocks, nc.AppBlocks))
+	}
+	if oldB.GuestConfig != newB.GuestConfig {
+		diff = append(diff, fmt.Sprintf("~ guest_ap: enabled=%v ssid=%q -> enabled=%v ssid=%q", oldB.GuestConfig.Enabled, oldB.GuestConfig.SSID, newB.GuestConfig.Enabled, newB.GuestConfig.SSID))
 	}
 	if len(oldB.Devices) != len(newB.Devices) {
 		diff = append(diff, fmt.Sprintf("~ devices count: %d -> %d", len(oldB.Devices), len(newB.Devices)))
+	} else if fmt.Sprint(oldB.Devices) != fmt.Sprint(newB.Devices) {
+		diff = append(diff, "~ devices policy modified")
 	}
 	if len(oldB.VLANs) != len(newB.VLANs) {
 		diff = append(diff, fmt.Sprintf("~ vlans count: %d -> %d", len(oldB.VLANs), len(newB.VLANs)))
+	} else if fmt.Sprint(oldB.VLANs) != fmt.Sprint(newB.VLANs) {
+		diff = append(diff, "~ vlans modified")
 	}
 	if len(oldB.ACLRules) != len(newB.ACLRules) {
 		diff = append(diff, fmt.Sprintf("~ acl_rules count: %d -> %d", len(oldB.ACLRules), len(newB.ACLRules)))

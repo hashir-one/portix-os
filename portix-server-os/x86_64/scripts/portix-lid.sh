@@ -4,7 +4,12 @@
 set -u
 
 POLICY="$(cat /etc/portix/lid-policy 2>/dev/null || echo server)"
-SAVED_BL="$(cat /etc/portix/screen-brightness 2>/dev/null || echo 75)"
+RAW_BL="$(cat /etc/portix/screen-brightness 2>/dev/null || echo 75)"
+case "$RAW_BL" in
+    ''|*[!0-9]*) SAVED_BL=75 ;;
+    *) SAVED_BL="$RAW_BL" ;;
+esac
+[ "$SAVED_BL" -gt 100 ] && SAVED_BL=100
 
 set_backlight() {
     pct="$1"
@@ -15,7 +20,10 @@ set_backlight() {
             echo "$pwr" > "$bl/bl_power" 2>/dev/null || true
         fi
         if [ -w "$bl/brightness" ] && [ -r "$bl/max_brightness" ]; then
-            mx="$(cat "$bl/max_brightness" 2>/dev/null || echo 100)"
+            mx="$(cat "$bl/max_brightness" 2>/dev/null || echo 0)"
+            case "$mx" in
+                ''|*[!0-9]*|0) continue ;;
+            esac
             val=$(( mx * pct / 100 ))
             [ "$pct" -gt 0 ] && [ "$val" -lt 1 ] && val=1
             echo "$val" > "$bl/brightness" 2>/dev/null || true

@@ -11,7 +11,7 @@ cx = Math.Int(screen_w / 2);
 mode = Plymouth.GetMode();
 
 is_exit = 0;
-if (mode == "shutdown" || mode == "reboot") {
+if (mode == "shutdown" || mode == "reboot" || mode == "halt") {
     is_exit = 1;
 }
 
@@ -42,6 +42,7 @@ if (is_exit == 1) {
 
     exit_lbl_txt = "Shutting down Kestrel safely...";
     if (mode == "reboot") { exit_lbl_txt = "Restarting Kestrel..."; }
+    else if (mode == "halt") { exit_lbl_txt = "Halting Kestrel safely..."; }
     exit_lbl = Sprite(Image.Text(exit_lbl_txt, 0.42, 0.45, 0.50, 1.0, "DejaVu Sans Mono 10"));
     exit_lbl.SetX(cx - Math.Int(exit_lbl.GetImage().GetWidth() / 2));
     exit_lbl.SetY(by + 20);
@@ -66,12 +67,7 @@ if (is_exit == 1) {
     Plymouth.SetMessageFunction(exit_msg);
 } else {
     // Concept G: 6-side Kinetic Hexagon locked 1:1 to 6 real systemd boot stages
-    for (i = 0; i <= 6; i++) {
-        hex_done[i] = Image("hex-stage-" + i + ".png");
-    }
-    for (i = 0; i < 6; i++) {
-        hex_active[i] = Image("hex-active-" + i + ".png");
-    }
+    hex_done_6 = Image("hex-stage-6.png");
     cur_cobalt = Image("cursor-cobalt.png");
     cur_white = Image("cursor-white.png");
     dot_done = Image("dot-done.png");
@@ -79,10 +75,44 @@ if (is_exit == 1) {
     dot_wait = Image("dot-wait.png");
     hdr_img = Image("header.png");
 
-    hcx = Math.Int(screen_w * 0.36);
-    hcy = Math.Int(screen_h * 0.47);
-    if (screen_w < 920) {
-        hcx = Math.Int(screen_w * 0.30);
+    // Stacked vertical layout for narrow VGA modes (< 860px, e.g. 640x480 / 800x600) -> ZERO overlap!
+    stacked = 0;
+    if (screen_w < 860) {
+        stacked = 1;
+        hex_done_6 = hex_done_6.Scale(116, 116);
+        for (i = 0; i < 6; i++) {
+            hex_active[i] = Image("hex-active-" + i + ".png").Scale(116, 116);
+        }
+        cur_cobalt = cur_cobalt.Scale(19, 8);
+        cur_white = cur_white.Scale(19, 8);
+        if (screen_w < 420) {
+            hdr_img = hdr_img.Scale(300, 49);
+        }
+        hcx = cx;
+        hcy = 80;
+        hdr_x = cx - Math.Int(hdr_img.GetWidth() / 2);
+        hdr_y = 150;
+        rx = cx - 122;
+        if (rx < 16) { rx = 16; }
+        list_y = 228;
+        step_gap = 29;
+        foot_y = screen_h - 34;
+    } else {
+        for (i = 0; i < 6; i++) {
+            hex_active[i] = Image("hex-active-" + i + ".png");
+        }
+        hcx = Math.Int(screen_w * 0.36);
+        hcy = Math.Int(screen_h * 0.47);
+        rx = Math.Int(screen_w * 0.51);
+        if (rx + hdr_img.GetWidth() > screen_w - 20) {
+            rx = screen_w - hdr_img.GetWidth() - 20;
+        }
+        ry_top = hcy - 102;
+        hdr_x = rx;
+        hdr_y = ry_top - 52;
+        list_y = ry_top + 28;
+        step_gap = 32;
+        foot_y = screen_h - 42;
     }
 
     hex_sprite = Sprite(hex_active[0]);
@@ -91,23 +121,18 @@ if (is_exit == 1) {
     hex_sprite.SetZ(20);
 
     cur_sprite = Sprite(cur_cobalt);
-    cur_sprite.SetX(hcx + 2);
-    cur_sprite.SetY(hcy + 15);
+    if (stacked == 1) {
+        cur_sprite.SetX(hcx + 1);
+        cur_sprite.SetY(hcy + 9);
+    } else {
+        cur_sprite.SetX(hcx + 2);
+        cur_sprite.SetY(hcy + 15);
+    }
     cur_sprite.SetZ(25);
 
-    rx = Math.Int(screen_w * 0.51);
-    if (screen_w < 920) {
-        rx = Math.Int(screen_w * 0.44);
-    }
-    if (rx + hdr_img.GetWidth() > screen_w - 20) {
-        rx = screen_w - hdr_img.GetWidth() - 20;
-    }
-    if (rx < 16) { rx = 16; }
-    ry_top = hcy - 102;
-
     hdr_sprite = Sprite(hdr_img);
-    hdr_sprite.SetX(rx);
-    hdr_sprite.SetY(ry_top - 52);
+    hdr_sprite.SetX(hdr_x);
+    hdr_sprite.SetY(hdr_y);
     hdr_sprite.SetZ(15);
 
     step_names[0] = "Kernel & storage";
@@ -118,7 +143,7 @@ if (is_exit == 1) {
     step_names[5] = "Console & tunnels";
 
     for (k = 0; k < 6; k++) {
-        ry = ry_top + 28 + k * 32;
+        ry = list_y + k * step_gap;
         dot_s[k] = Sprite(dot_wait);
         dot_s[k].SetX(rx);
         dot_s[k].SetY(ry + 1);
@@ -130,7 +155,7 @@ if (is_exit == 1) {
         num_s[k].SetZ(15);
 
         lbl_s[k] = Sprite(Image.Text(step_names[k], 0.29, 0.31, 0.35, 1.0, "DejaVu Sans Mono 10"));
-        lbl_s[k].SetX(rx + 58);
+        lbl_s[k].SetX(rx + 56);
         lbl_s[k].SetY(ry);
         lbl_s[k].SetZ(15);
     }
@@ -148,7 +173,7 @@ if (is_exit == 1) {
         cur_done = done_n;
 
         if (done_n >= 6) {
-            hex_sprite.SetImage(hex_done[6]);
+            hex_sprite.SetImage(hex_done_6);
             cur_sprite.SetImage(cur_white);
         } else {
             hex_sprite.SetImage(hex_active[done_n]);
@@ -175,14 +200,13 @@ if (is_exit == 1) {
         fimg = Image.Text(pct + "%   ·   ESC FOR VERBOSE LOG", 0.42, 0.45, 0.50, 1.0, "DejaVu Sans Mono 9");
         foot_sprite.SetImage(fimg);
         foot_sprite.SetX(cx - Math.Int(fimg.GetWidth() / 2));
-        foot_sprite.SetY(screen_h - 42);
+        foot_sprite.SetY(foot_y);
     }
 
     render_stage(0);
 
     fun boot_refresh() {
         tick++;
-        // Calm 0.8s terminal cursor blink — zero fake progress motion!
         if (cur_done >= 6) {
             cur_sprite.SetOpacity(1);
         } else {
@@ -196,8 +220,7 @@ if (is_exit == 1) {
     }
     Plymouth.SetRefreshFunction(boot_refresh);
 
-    // Driven strictly by real systemd milestones (portix-boot-step -> display-message STEP:N & update --status=STEP:N)
-    // ZERO fake wall-clock timer!
+    // Driven strictly by real systemd milestones (portix-boot-step -> update --status=STEP:N)
     fun boot_msg_cb(text) {
         if (text == "STEP:1") { render_stage(1); }
         else if (text == "STEP:2") { render_stage(2); }

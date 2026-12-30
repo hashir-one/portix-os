@@ -1,6 +1,7 @@
 package netos
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -41,6 +42,7 @@ func OnlineMACs(leasePath string, now time.Time) map[string]bool {
 
 // SyncDnsmasqLeases reads dnsmasq.leases and upserts discovered LAN clients into SQLite
 // WITHOUT overwriting user-configured names, static IPs, speed caps, quotas, or trust flags.
+// Respects cfg.QuarantineUnknown, avoids duplicate IP collisions, and aborts safely on DB read errors.
 func SyncDnsmasqLeases(st *store.Store, leasePath string, demo bool) (bool, []store.Device) {
 	if demo {
 		return false, nil
@@ -52,45 +54,96 @@ func SyncDnsmasqLeases(st *store.Store, leasePath string, demo bool) (bool, []st
 	if err != nil {
 		return false, nil
 	}
-	parsed := ParseDnsmasqLeases(string(raw))
+	nowTime := time.Now()
+	vlans, _ := st.ListVLANs()
+	parsed := ParseDnsmasqLeasesAt(string(raw), nowTime, vlans)
 	if len(parsed) == 0 {
 		return false, nil
 	}
-	existing, _ := st.ListDevices()
-	byMAC := make(map[string]store.Device, len(existing))
-	for _, d := range existing {
-		byMAC[strings.ToLower(d.MAC)] = d
+	cfg, cerr := st.GetConfig()
+	if cerr != nil {
+		return false, nil
 	}
-	now := time.Now().Unix()
+	existing, lerr := st.ListDevices()
+	if lerr != nil {
+		// CRITICAL: never treat a DB read error as empty device list (would overwrite user policies!).
+		return false, nil
+	}
+	byMAC := make(map[string]store.Device, len(existing))
+	byIP := make(map[string][]string, len(existing))
+	for _, d := range existing {
+		m := strings.ToLower(d.MAC)
+		byMAC[m] = d
+		if d.IP != "" {
+			byIP[d.IP] = append(byIP[d.IP], m)
+		}
+	}
+	now := nowTime.Unix()
 	changed := false
 	var newDevices []store.Device
 	for _, lease := range parsed {
 		mac := strings.ToLower(lease.MAC)
+		// Clear stale dynamic IP ownership from other non-static devices so duplicate IPs never double-count or block the wrong host!
+		for _, otherMAC := range byIP[lease.IP] {
+			if otherMAC == mac {
+				continue
+			}
+			if other, ok := byMAC[otherMAC]; ok && !other.StaticIP && other.IP == lease.IP {
+				other.IP = ""
+				_ = st.UpsertDevice(other)
+				byMAC[otherMAC] = other
+				changed = true
+			}
+		}
 		if cur, ok := byMAC[mac]; ok {
-			if cur.IP != lease.IP || (cur.Hostname == "" && lease.Hostname != "") {
+			needSave := false
+			if cur.IP != lease.IP {
 				cur.IP = lease.IP
-				if cur.Hostname == "" {
-					cur.Hostname = lease.Hostname
-				}
-				if cur.Name == "" {
-					cur.Name = lease.Hostname
-				}
+				needSave = true
+			}
+			if cur.Hostname == "" && lease.Hostname != "" {
+				cur.Hostname = lease.Hostname
+				needSave = true
+			}
+			if cur.Name == "" && lease.Hostname != "" {
+				cur.Name = lease.Hostname
+				needSave = true
+			}
+			if cur.VLANID == 0 || (lease.VLANID > 1 && cur.VLANID != lease.VLANID) {
+				cur.VLANID = lease.VLANID
+				needSave = true
+			}
+			if !cur.Online || now-cur.LastSeen > 60 {
 				cur.LastSeen = now
 				cur.Online = true
 				_ = st.UpsertDevice(cur)
+				byMAC[mac] = cur
+			}
+			if needSave {
+				cur.LastSeen = now
+				cur.Online = true
+				_ = st.UpsertDevice(cur)
+				byMAC[mac] = cur
 				changed = true
 			}
+			byIP[lease.IP] = []string{mac}
+			continue
+		}
+		if st.IsDeletedMAC(mac) {
+			// Do not resurrect explicitly deleted devices while their old lease sits on disk.
 			continue
 		}
 		lease.LastSeen = now
 		lease.Online = true
-		lease.Trusted = true
+		lease.Trusted = !cfg.QuarantineUnknown
 		lease.QoSTier = "normal"
 		lease.QuotaAction = "throttle_1m"
 		if lease.Name == "" {
 			lease.Name = lease.Hostname
 		}
 		if err := st.UpsertDevice(lease); err == nil {
+			byMAC[mac] = lease
+			byIP[lease.IP] = []string{mac}
 			changed = true
 			newDevices = append(newDevices, lease)
 		}
@@ -121,7 +174,7 @@ func ParseNftAcctJSON(raw []byte) map[string][2]int64 {
 				Comment string `json:"comment"`
 				Expr    []struct {
 					Counter *struct {
-						Bytes int64 `json:"bytes"`
+						Bytes uint64 `json:"bytes"`
 					} `json:"counter"`
 				} `json:"expr"`
 			} `json:"rule"`
@@ -149,18 +202,22 @@ func ParseNftAcctJSON(raw []byte) map[string][2]int64 {
 		if len(mac) == 12 {
 			mac = mac[0:2] + ":" + mac[2:4] + ":" + mac[4:6] + ":" + mac[6:8] + ":" + mac[8:10] + ":" + mac[10:12]
 		}
-		var bytes int64
+		var bytes uint64
 		for _, ex := range entry.Rule.Expr {
 			if ex.Counter != nil {
 				bytes = ex.Counter.Bytes
 				break
 			}
 		}
+		const maxInt64 = uint64(^uint64(0) >> 1)
+		if bytes > maxInt64 {
+			bytes = maxInt64
+		}
 		pair := res[mac]
 		if isRx {
-			pair[0] += bytes
+			pair[0] += int64(bytes)
 		} else {
-			pair[1] += bytes
+			pair[1] += int64(bytes)
 		}
 		res[mac] = pair
 	}
@@ -176,7 +233,7 @@ func ParseNftGuestAcctJSON(raw []byte) map[int64]int64 {
 				Comment string `json:"comment"`
 				Expr    []struct {
 					Counter *struct {
-						Bytes int64 `json:"bytes"`
+						Bytes uint64 `json:"bytes"`
 					} `json:"counter"`
 				} `json:"expr"`
 			} `json:"rule"`
@@ -203,9 +260,14 @@ func ParseNftGuestAcctJSON(raw []byte) map[int64]int64 {
 		if err != nil || id <= 0 {
 			continue
 		}
+		const maxInt64 = uint64(^uint64(0) >> 1)
 		for _, ex := range entry.Rule.Expr {
 			if ex.Counter != nil {
-				res[id] += ex.Counter.Bytes
+				b := ex.Counter.Bytes
+				if b > maxInt64 {
+					b = maxInt64
+				}
+				res[id] += int64(b)
 				break
 			}
 		}
@@ -219,28 +281,32 @@ func (ct *CounterTracker) ApplyDeltas(st *store.Store, snap map[string][2]int64,
 	return crossed
 }
 
-// ApplyDeltasDetailed updates SQLite quotas and returns both hard-limit transitions (throttled/blocked)
-// and soft 80% warning transitions separately so policy reload only runs when enforcement changes.
+// ApplyDeltasDetailed updates SQLite quotas and returns true quota hard-limit transitions and 80% warnings.
 func (ct *CounterTracker) ApplyDeltasDetailed(st *store.Store, snap map[string][2]int64, now time.Time) (quotaCrossed, quotaWarned []store.Device) {
 	ct.mu.Lock()
 	defer ct.mu.Unlock()
-	devs, _ := st.ListDevices()
+	devs, err := st.ListDevices()
+	if err != nil {
+		return nil, nil
+	}
 	prevStates := map[string]string{}
 	for _, d := range devs {
 		prevStates[strings.ToLower(d.MAC)] = d.QuotaState
 	}
+	activeMACs := map[string]bool{}
 	for mac, cur := range snap {
+		activeMACs[mac] = true
 		old, seen := ct.prev[mac]
 		ct.prev[mac] = cur
 		if !seen {
-			// Seed baseline on first read after daemon start so existing kernel counters aren't double-counted!
+			// Fresh baseline avoids double-counting pre-existing kernel counters on daemon restart.
 			continue
 		}
 		var rxD, txD int64
 		if cur[0] >= old[0] {
 			rxD = cur[0] - old[0]
 		} else {
-			rxD = cur[0] // counter reset after nft reload
+			rxD = cur[0]
 		}
 		if cur[1] >= old[1] {
 			txD = cur[1] - old[1]
@@ -251,17 +317,32 @@ func (ct *CounterTracker) ApplyDeltasDetailed(st *store.Store, snap map[string][
 			_ = st.AddQuotaBytes(mac, rxD, txD, now)
 		}
 	}
+	for mac := range ct.prev {
+		if !activeMACs[mac] {
+			delete(ct.prev, mac)
+		}
+	}
 	if len(snap) > 0 {
-		updated, _ := st.ListDevices()
+		updated, err := st.ListDevices()
+		if err != nil {
+			return nil, nil
+		}
 		for _, d := range updated {
+			if d.Blocked || d.IsAdmin || d.PauseUntil > now.Unix() {
+				continue // avoid mislabeling manual blocks/pauses as quota exhaustion!
+			}
 			m := strings.ToLower(d.MAC)
 			prev, ok := prevStates[m]
 			if !ok || prev == d.QuotaState {
 				continue
 			}
-			if d.QuotaState == "throttled" || d.QuotaState == "blocked" {
+			// Recompute quota state using same `now` snapshot to prevent midnight drift.
+			qs := store.ComputeQuotaState(d, now)
+			if qs == "throttled" || qs == "blocked" {
+				d.QuotaState = qs
 				quotaCrossed = append(quotaCrossed, d)
-			} else if d.QuotaState == "warn" && prev == "ok" {
+			} else if qs == "warn" && prev == "ok" {
+				d.QuotaState = qs
 				quotaWarned = append(quotaWarned, d)
 			}
 		}
@@ -307,7 +388,9 @@ func (ct *CounterTracker) SampleDetailed(st *store.Store, demo bool) (crossed, w
 	if demo {
 		return nil, nil
 	}
-	out, err := exec.Command("nft", "-j", "list", "chain", "inet", "portix_netos", "acct").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "nft", "-j", "list", "chain", "inet", "portix_netos", "acct").Output()
 	if err != nil {
 		return nil, nil
 	}

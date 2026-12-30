@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=PortixOS Server
-Description=Minimal Concept G/F Harrier boot & shutdown splash with real systemd progress for PortixOS Server by Hashir (hashir.one)
+Description=Minimal Concept G/F Kestrel boot & shutdown splash with real systemd progress for PortixOS Server by Hashir (hashir.one)
 ModuleName=script
 
 [script]

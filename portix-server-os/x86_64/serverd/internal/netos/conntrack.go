@@ -1,11 +1,14 @@
 package netos
 
 import (
+	"context"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type ConntrackFlow struct {
@@ -17,7 +20,7 @@ type ConntrackFlow struct {
 	Bytes int64  `json:"bytes"`
 }
 
-// ParseConntrackLines parses `/proc/net/nf_conntrack` filtering for a specific client IP.
+// ParseConntrackLines parses `/proc/net/nf_conntrack` filtering for a specific client IP (original + reply tuples).
 func ParseConntrackLines(raw, clientIP string) []ConntrackFlow {
 	out := make([]ConntrackFlow, 0)
 	for _, ln := range strings.Split(raw, "\n") {
@@ -27,19 +30,38 @@ func ParseConntrackLines(raw, clientIP string) []ConntrackFlow {
 		}
 		var fl ConntrackFlow
 		fl.Proto = f[2]
-		// /proc/net/nf_conntrack: f[0]=ipv4 f[1]=2 f[2]=tcp f[3]=6 f[4]=ttl f[5]=ESTABLISHED (or src=... for UDP)
-		if len(f) > 5 && !strings.Contains(f[5], "=") && !strings.HasPrefix(f[5], "[") {
+		if fl.Proto == "tcp" && len(f) > 5 && !strings.Contains(f[5], "=") && !strings.HasPrefix(f[5], "[") {
 			fl.State = f[5]
-		} else if len(f) > 4 && !strings.Contains(f[4], "=") && !strings.HasPrefix(f[4], "[") && fl.Proto != "tcp" {
-			fl.State = f[4]
+		} else {
+			for _, tok := range f {
+				switch tok {
+				case "[ASSURED]":
+					fl.State = "ASSURED"
+				case "[UNREPLIED]":
+					fl.State = "UNREPLIED"
+				}
+			}
 		}
 		seenSrc := false
+		matched := clientIP == ""
 		for _, tok := range f {
-			if strings.HasPrefix(tok, "src=") && !seenSrc {
-				fl.Src = strings.TrimPrefix(tok, "src=")
-				seenSrc = true
-			} else if strings.HasPrefix(tok, "dst=") && fl.Dst == "" {
-				fl.Dst = strings.TrimPrefix(tok, "dst=")
+			if strings.HasPrefix(tok, "src=") {
+				v := strings.TrimPrefix(tok, "src=")
+				if !seenSrc {
+					fl.Src = v
+					seenSrc = true
+				}
+				if v == clientIP {
+					matched = true
+				}
+			} else if strings.HasPrefix(tok, "dst=") {
+				v := strings.TrimPrefix(tok, "dst=")
+				if fl.Dst == "" {
+					fl.Dst = v
+				}
+				if v == clientIP {
+					matched = true
+				}
 			} else if strings.HasPrefix(tok, "dport=") && fl.DPort == 0 {
 				fl.DPort, _ = strconv.Atoi(strings.TrimPrefix(tok, "dport="))
 			} else if strings.HasPrefix(tok, "bytes=") {
@@ -47,7 +69,7 @@ func ParseConntrackLines(raw, clientIP string) []ConntrackFlow {
 				fl.Bytes += b
 			}
 		}
-		if clientIP == "" || fl.Src == clientIP || fl.Dst == clientIP {
+		if matched {
 			out = append(out, fl)
 			if len(out) >= 80 {
 				break
@@ -79,13 +101,31 @@ func KillFlow(srcIP, dstIP string, demo bool) error {
 	if demo {
 		return nil
 	}
-	if net.ParseIP(srcIP) == nil || net.ParseIP(dstIP) == nil {
-		return nil
+	s := net.ParseIP(strings.TrimSpace(srcIP))
+	d := net.ParseIP(strings.TrimSpace(dstIP))
+	if s == nil || d == nil {
+		return fmt.Errorf("invalid source or destination IP")
 	}
-	err1 := exec.Command("conntrack", "-D", "-s", srcIP, "-d", dstIP).Run()
-	err2 := exec.Command("conntrack", "-D", "-s", dstIP, "-d", srcIP).Run()
+	fam := "ipv6"
+	if s.To4() != nil && d.To4() != nil {
+		fam = "ipv4"
+	} else if (s.To4() != nil) != (d.To4() != nil) {
+		return fmt.Errorf("mismatched IP address families")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	out1, err1 := exec.CommandContext(ctx, "conntrack", "-f", fam, "-D", "-s", s.String(), "-d", d.String()).CombinedOutput()
+	out2, err2 := exec.CommandContext(ctx, "conntrack", "-f", fam, "-D", "-s", d.String(), "-d", s.String()).CombinedOutput()
+	// Also delete reply-tuple matches for DNAT/SNAT flows
+	_ = exec.CommandContext(ctx, "conntrack", "-f", fam, "-D", "-r", d.String(), "-q", s.String()).Run()
+	_ = exec.CommandContext(ctx, "conntrack", "-f", fam, "-D", "-r", s.String(), "-q", d.String()).Run()
 	if err1 != nil && err2 != nil {
-		return err1
+		msg1 := strings.ToLower(string(out1))
+		msg2 := strings.ToLower(string(out2))
+		if strings.Contains(msg1, "0 flow entries") && strings.Contains(msg2, "0 flow entries") {
+			return nil
+		}
+		return fmt.Errorf("conntrack kill failed: %s", strings.TrimSpace(string(out1)))
 	}
 	return nil
 }
