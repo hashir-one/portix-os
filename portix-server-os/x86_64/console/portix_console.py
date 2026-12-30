@@ -628,6 +628,8 @@ def run_gui(args: argparse.Namespace) -> int:
             self.grid: List[List[bool]] = []
             self.too_long = False
             self.set_size_request(size, size)
+            self.set_halign(Gtk.Align.START)
+            self.set_valign(Gtk.Align.START)
             self.connect("draw", self._draw)
             self.set_value(self.value)
 
@@ -826,10 +828,14 @@ def run_gui(args: argparse.Namespace) -> int:
                 self.set_default_size(1200, 720)
                 disp_w, disp_h = 1200, 720
             else:
-                scr = Gdk.Screen.get_default()
-                if scr is not None:
-                    disp_w = scr.get_width() or 1024
-                    disp_h = scr.get_height() or 768
+                dpy = Gdk.Display.get_default()
+                mon = None
+                if dpy is not None:
+                    mon = dpy.get_primary_monitor() or (dpy.get_monitor(0) if dpy.get_n_monitors() > 0 else None)
+                if mon is not None:
+                    geo = mon.get_geometry()
+                    disp_w = geo.width or 1024
+                    disp_h = geo.height or 768
                 self.fullscreen()
             self.compact = disp_w < 860
             add_cls(self, "canvas-bg")
@@ -1108,7 +1114,7 @@ def run_gui(args: argparse.Namespace) -> int:
             s2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
             s2.pack_start(make_label("Default Mode, Profile & Lid Care", "title"), False, False, 0)
             self.gw_btns: Dict[str, Gtk.Button] = {}
-            hb_gw = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb_gw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if self.compact else Gtk.Orientation.HORIZONTAL, spacing=8)
             hb_gw.set_homogeneous(True)
             for m, lbl in [("host", "Host Only\n(Safe default)"), ("single-nic-gw", "Single-NIC GW\n(1 port DHCP)"), ("dual-nic-gw", "Dual-NIC GW\n(WAN + LAN)")]:
                 b = Gtk.Button(label=lbl)
@@ -1118,7 +1124,7 @@ def run_gui(args: argparse.Namespace) -> int:
             s2.pack_start(hb_gw, False, False, 0)
 
             self.prof_btns: Dict[str, Gtk.Button] = {}
-            hb_pr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb_pr = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if self.compact else Gtk.Orientation.HORIZONTAL, spacing=8)
             hb_pr.set_homogeneous(True)
             for p, lbl in [("full", "Full Hosting + NetOS\n(Docker, Nginx, PHP, DB)"), ("minimal", "Minimal Gateway\n(Firewall, SSH & Panel)")]:
                 b = Gtk.Button(label=lbl)
@@ -1128,7 +1134,7 @@ def run_gui(args: argparse.Namespace) -> int:
             s2.pack_start(hb_pr, False, False, 0)
 
             self.lid_btns: Dict[str, Gtk.Button] = {}
-            hb_ld = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb_ld = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if self.compact else Gtk.Orientation.HORIZONTAL, spacing=8)
             hb_ld.set_homogeneous(True)
             for ld, lbl in [("server", "Lid: Server (LCD Off)"), ("ignore", "Lid: Ignore"), ("suspend", "Lid: Suspend")]:
                 b = Gtk.Button(label=lbl)
@@ -1152,7 +1158,7 @@ def run_gui(args: argparse.Namespace) -> int:
             s3.pack_start(self.inst_disk_err, False, False, 0)
             self.inst_disks_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             s3.pack_start(self.inst_disks_box, False, False, 0)
-            hb_sc = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            hb_sc = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if self.compact else Gtk.Orientation.HORIZONTAL, spacing=8)
             hb_sc.set_homogeneous(True)
             self.scheme_btns: Dict[str, Gtk.Button] = {}
             for sc, lbl in [("mbr", "MBR (Legacy BIOS / A505)"), ("gpt", "GPT (UEFI + bios_grub)")]:
