@@ -67,8 +67,9 @@ jobs:
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
                 python3 python3-gi python3-gi-cairo gir1.2-gtk-3.0 fonts-liberation fonts-dejavu-core \
                 openbox xvfb x11-utils x11-xserver-utils imagemagick dbus-x11 libxml2-utils ca-certificates curl
-              python3 -m py_compile /src/console/portix_console.py /src/console/test_portix_console.py
-              python3 -m unittest discover -s /src/console -v
+              cp -r /src/console /tmp/console
+              python3 -m py_compile /tmp/console/portix_console.py /tmp/console/test_portix_console.py
+              python3 -m unittest discover -s /tmp/console -v
 
               # Validate openbox rc.xml extracted directly from 01-build-rootfs.sh
               awk "/cat > \"\\\$RF\\/etc\\/xdg\\/openbox\\/rc.xml\"/{f=1;next} /^EOF$/{if(f){exit}} f" /src/scripts/01-build-rootfs.sh > /tmp/rc.xml
@@ -94,7 +95,7 @@ jobs:
                   xprop -root _NET_SUPPORTING_WM_CHECK >/dev/null 2>&1 && break
                   sleep 0.1
                 done
-                G_MESSAGES_DEBUG=all python3 -u /src/console/portix_console.py --mode "$MODE" --api-url http://127.0.0.1:8443 >/out/console-${MODE}.log 2>&1 &
+                G_MESSAGES_DEBUG=all python3 -u /tmp/console/portix_console.py --mode "$MODE" --api-url http://127.0.0.1:8443 >/out/console-${MODE}.log 2>&1 &
                 CPID=$!
                 sleep 3.5
                 echo "=== MODE=$MODE console alive? ==="
