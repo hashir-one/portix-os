@@ -148,6 +148,9 @@ type DiagRow struct {
 type SysInfo struct {
 	Hostname        string
 	Kernel          string
+	OSVersion       string
+	OTAAvailable    bool
+	OTALatest       string
 	Uptime          string
 	LoadAvg         string
 	CPUPct          float64
@@ -165,6 +168,18 @@ type SysInfo struct {
 	SwapTotMB       int
 	DiskUsedGB      float64
 	DiskTotGB       float64
+	SDEnabled       bool
+	SDPresent       bool
+	SDMounted       bool
+	SDDegraded      bool
+	SDRawAvail      bool
+	SDState         string
+	SDLabel         string
+	SDFSType        string
+	SDUsedGB        float64
+	SDTotGB         float64
+	SDRawGB         float64
+	SDActiveTargets int
 	BatPct          int
 	BatStatus       string
 	BatVoltV        float64
@@ -277,6 +292,7 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		si.Kernel = strings.TrimSpace(string(b))
 	}
+	si.OSVersion, si.OTAAvailable, si.OTALatest = ReadFastOTAInfo()
 	if b, err := os.ReadFile("/proc/uptime"); err == nil {
 		fields := strings.Fields(string(b))
 		if len(fields) > 0 {
@@ -329,6 +345,19 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 		si.DiskTotGB = total / (1 << 30)
 		si.DiskUsedGB = (total - free) / (1 << 30)
 	}
+	fst := ReadFastStorageTelemetry()
+	si.SDEnabled = fst.Enabled
+	si.SDPresent = fst.Present
+	si.SDMounted = fst.Mounted
+	si.SDDegraded = fst.Degraded
+	si.SDRawAvail = fst.RawAvail
+	si.SDState = fst.State
+	si.SDLabel = fst.Label
+	si.SDFSType = fst.FSType
+	si.SDUsedGB = fst.UsedGB
+	si.SDTotGB = fst.TotGB
+	si.SDRawGB = fst.RawGB
+	si.SDActiveTargets = fst.ActiveTargets
 	if b, err := os.ReadFile("/sys/class/power_supply/battery/capacity"); err == nil {
 		si.BatPct, _ = strconv.Atoi(strings.TrimSpace(string(b)))
 	}

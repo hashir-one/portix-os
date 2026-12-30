@@ -16,8 +16,19 @@ done
 STAMP="$(date +%Y%m%d-%H%M%S)"
 DIR="/var/backups/portixos/${STAMP}"
 BACKUP_LOG="/var/log/portixos-backup.log"
-mkdir -p "$DIR" /var/log
-chmod 700 /var/backups/portixos "$DIR"
+BACKUP_LOCK="/run/portixos-backup.lock"
+mkdir -p /var/log /run
+if [ -x /usr/local/bin/portixos-storage ] && /usr/local/bin/portixos-storage is-protected backups; then
+  echo "$(date -Iseconds) backup SKIPPED: backups target is SD card but drive is not mounted" >> "$BACKUP_LOG"
+  exit 1
+fi
+if ! mkdir "$BACKUP_LOCK" 2>/dev/null; then
+  echo "$(date -Iseconds) backup SKIPPED: another backup is already running" >> "$BACKUP_LOG"
+  exit 1
+fi
+trap 'rmdir "$BACKUP_LOCK" 2>/dev/null || true' EXIT INT TERM
+mkdir -p "$DIR"
+chmod 700 /var/backups/portixos "$DIR" 2>/dev/null || true
 
 HAS_SQLITE=0
 HAS_MARIADB=0
@@ -54,7 +65,7 @@ fi
 # 3. Configs & PortixOS prefs (never stores rotated logs/dbs)
 tar -czf "$DIR/configs.tar.gz" \
   /etc/portix/config.json /etc/portix/portix-*.yml /etc/portix/tunnel-*-creds.json \
-  /etc/portix/wpa_supplicant.conf /etc/portix/battery-care.conf /etc/portix/.ui-prefs \
+  /etc/portix/wpa_supplicant.conf /etc/portix/battery-care.conf /etc/portix/storage.conf /etc/portix/.ui-prefs \
   /etc/nginx/sites-enabled /etc/docker/daemon.json /etc/my.cnf.d/portixos.cnf \
   /etc/local.d /etc/sysctl.d/99-portix.conf 2>/dev/null || true
 

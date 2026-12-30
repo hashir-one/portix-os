@@ -81,6 +81,11 @@ rc-service sshd stop >/dev/null 2>&1 || true
 stage 96 "Syncing filesystems..."
 sync
 sync
+if [ -x /usr/local/bin/portixos-storage ]; then
+    stage 97 "Unmounting data drive..."
+    /usr/local/bin/portixos-storage umount-shutdown >>"$LOG" 2>&1 || true
+    sync
+fi
 
 stage 100 "$DONE_TEXT"
 

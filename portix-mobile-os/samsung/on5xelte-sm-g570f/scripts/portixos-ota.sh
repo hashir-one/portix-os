@@ -1,0 +1,716 @@
+#!/bin/sh
+# PortixOS Signed In-Place OTA Updater (Zero Reflash / Zero Wipe)
+# Pure POSIX sh (BusyBox ash + Alpine curl/tar/openssl compatible)
+# Installed at: /usr/local/bin/portixos-ota
+#
+# Config  : /etc/portix/ota.conf
+# Pubkey  : /etc/portix/ota-pubkey.pem   (Ed25519; private key stays offline!)
+# State   : /etc/portix/ota-state        (persisted last check/apply result for HUD)
+# Cache   : /var/cache/portixos-ota
+# Rollback: /var/lib/portixos-ota/rollback
+# Log     : /var/log/portix/ota.log
+#
+# Never touches: /etc/portix/* user configs/DBs/keys, /var/www, /var/lib/mysql,
+#                /var/backups/portixos, /var/lib/docker, /var/lib/containerd*,
+#                /mnt/portix-data, /efs, /root/.ssh, BOOT, RECOVERY.
+#
+# Subcommands:
+#   status [--json]
+#   check [--json]
+#   apply [--version vX.Y.Z] [--bundle <local.tar.gz> --manifest <manifest.json> [--sig <manifest.json.sig>]] [--yes] [--allow-unsigned]
+#   rollback [--yes]
+#   channel <stable|beta>
+#   help
+
+set -eu
+
+CONF="${PORTIX_OTA_CONF:-/etc/portix/ota.conf}"
+RELEASE_FILE="${PORTIX_OTA_RELEASE:-/etc/portixos-release}"
+STATE_FILE="${PORTIX_OTA_STATE:-/etc/portix/ota-state}"
+PUBKEY_FILE="${PORTIX_OTA_PUBKEY:-/etc/portix/ota-pubkey.pem}"
+CACHE_DIR="${PORTIX_OTA_CACHE:-/var/cache/portixos-ota}"
+ROLLBACK_BASE="${PORTIX_OTA_ROLLBACK:-/var/lib/portixos-ota/rollback}"
+LOCK_DIR="${PORTIX_OTA_LOCK:-/run/portixos-ota.lock}"
+LOG_FILE="${PORTIX_OTA_LOG:-/var/log/portix/ota.log}"
+ROOT_PREFIX="${PORTIX_OTA_ROOT:-}"   # Empty on real device; temp dir in sandbox tests
+DEFAULT_REPO="hashir-one/portix-os"
+VARIANT_WANT="mobile-on5xelte"
+MIN_FREE_KB=262144  # 256 MiB free required before staging
+
+log_msg() {
+    mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    printf '%s %s\n' "$(date -Iseconds 2>/dev/null || date)" "$1" >> "$LOG_FILE" 2>/dev/null || true
+}
+
+say() {
+    printf '%s\n' "$1"
+    log_msg "$1"
+}
+
+die() {
+    printf 'ERROR: %s\n' "$1" >&2
+    log_msg "ERROR: $1"
+    exit 1
+}
+
+is_uint() {
+    case "${1:-}" in
+        ''|*[!0-9]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+json_escape() {
+    printf '%s' "${1:-}" | tr '\r\n\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+acquire_lock() {
+    mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        die "Another OTA operation is already running ($LOCK_DIR)."
+    fi
+    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true' EXIT INT TERM
+}
+
+release_lock() {
+    rmdir "$LOCK_DIR" 2>/dev/null || true
+    trap - EXIT INT TERM
+}
+
+load_conf() {
+    OTA_REPO="$DEFAULT_REPO"
+    OTA_CHANNEL="stable"
+    OTA_AUTO_CHECK="1"
+    OTA_REQUIRE_SIG="1"
+    OTA_MANIFEST_URL=""
+    [ -r "$CONF" ] || return 0
+    while IFS='=' read -r _k _v; do
+        case "$_k" in ''|'#'*) continue ;; esac
+        _k="$(printf '%s' "$_k" | tr -d ' \t\r')"
+        _v="$(printf '%s' "$_v" | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        case "$_k" in
+            OTA_REPO)         [ -n "$_v" ] && OTA_REPO="$_v" ;;
+            OTA_CHANNEL)      case "$_v" in stable|beta) OTA_CHANNEL="$_v" ;; esac ;;
+            OTA_AUTO_CHECK)   case "$_v" in 0|1) OTA_AUTO_CHECK="$_v" ;; esac ;;
+            OTA_REQUIRE_SIG)  case "$_v" in 0|1) OTA_REQUIRE_SIG="$_v" ;; esac ;;
+            OTA_MANIFEST_URL) OTA_MANIFEST_URL="$_v" ;;
+        esac
+    done < "$CONF"
+}
+
+save_conf() {
+    mkdir -p "$(dirname "$CONF")"
+    _tmp="${CONF}.tmp.$$"
+    cat > "$_tmp" <<EOF
+# PortixOS OTA Configuration (managed by portixos-ota)
+OTA_REPO=${OTA_REPO}
+OTA_CHANNEL=${OTA_CHANNEL}
+OTA_AUTO_CHECK=${OTA_AUTO_CHECK}
+OTA_REQUIRE_SIG=${OTA_REQUIRE_SIG}
+OTA_MANIFEST_URL=${OTA_MANIFEST_URL}
+EOF
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$CONF"
+}
+
+read_current_version() {
+    _ver="v1.0.3"
+    _rf="$RELEASE_FILE"
+    if [ -n "$ROOT_PREFIX" ] && [ -r "${ROOT_PREFIX}/etc/portixos-release" ]; then
+        _rf="${ROOT_PREFIX}/etc/portixos-release"
+    fi
+    if [ -r "$_rf" ]; then
+        _v="$(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' "$_rf" 2>/dev/null || true)"
+        [ -n "$_v" ] && _ver="$_v"
+    fi
+    printf '%s' "$_ver"
+}
+
+read_state_kv() {
+    _key="$1"
+    _def="${2:-}"
+    [ -r "$STATE_FILE" ] || { printf '%s' "$_def"; return 0; }
+    _val="$(awk -F= -v k="$_key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$STATE_FILE" 2>/dev/null || true)"
+    [ -n "$_val" ] && printf '%s' "$_val" || printf '%s' "$_def"
+}
+
+write_state() {
+    mkdir -p "$(dirname "$STATE_FILE")" 2>/dev/null || true
+    _tmp="${STATE_FILE}.tmp.$$"
+    cat > "$_tmp" <<EOF
+CURRENT=${CUR_VER}
+LATEST=${LAT_VER}
+AVAILABLE=${UPD_AVAIL}
+BUNDLE_URL=${BUNDLE_URL}
+SHA256=${BUNDLE_SHA}
+NOTES=${UPD_NOTES}
+CHANNEL=${OTA_CHANNEL}
+CHECKED_AT=$(date -Iseconds 2>/dev/null || date)
+EOF
+    chmod 0644 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$STATE_FILE"
+}
+
+# Normalize v1.2.3 -> "1 2 3" and compare: returns 0 if $1 > $2
+ver_gt() {
+    _a="$(printf '%s' "$1" | sed 's/^v//; s/-.*$//')"
+    _b="$(printf '%s' "$2" | sed 's/^v//; s/-.*$//')"
+    _a1="$(printf '%s' "$_a" | cut -d. -f1)"; _a2="$(printf '%s' "$_a" | cut -d. -f2)"; _a3="$(printf '%s' "$_a" | cut -d. -f3)"
+    _b1="$(printf '%s' "$_b" | cut -d. -f1)"; _b2="$(printf '%s' "$_b" | cut -d. -f2)"; _b3="$(printf '%s' "$_b" | cut -d. -f3)"
+    is_uint "${_a1:-}" || _a1=0; is_uint "${_a2:-}" || _a2=0; is_uint "${_a3:-}" || _a3=0
+    is_uint "${_b1:-}" || _b1=0; is_uint "${_b2:-}" || _b2=0; is_uint "${_b3:-}" || _b3=0
+    [ "$_a1" -gt "$_b1" ] && return 0
+    [ "$_a1" -lt "$_b1" ] && return 1
+    [ "$_a2" -gt "$_b2" ] && return 0
+    [ "$_a2" -lt "$_b2" ] && return 1
+    [ "$_a3" -gt "$_b3" ] && return 0
+    return 1
+}
+
+# Extract top-level JSON string value cleanly (works with python3 if working, else sed)
+json_str() {
+    _file="$1"
+    _key="$2"
+    _out=""
+    if command -v python3 >/dev/null 2>&1; then
+        if _out="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); v=d.get(sys.argv[2],""); print("" if v is None else v)' "$_file" "$_key" 2>/dev/null)"; then
+            printf '%s' "$_out"
+            return 0
+        fi
+    fi
+    sed -n "s/.*\"${_key}\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$_file" | head -n 1
+}
+
+free_kb_root() {
+    _target="${ROOT_PREFIX:-/}"
+    [ -e "$_target" ] || _target="/"
+    _v="$(df -Pk "$_target" 2>/dev/null | awk 'NR==2 { idx=NF-2; if (idx>=1) print $idx }' || echo 0)"
+    is_uint "$_v" && printf '%s' "$_v" || printf '0'
+}
+
+has_rollback() {
+    [ -f "${ROLLBACK_BASE}/latest/meta.txt" ]
+}
+
+rollback_ver() {
+    [ -r "${ROLLBACK_BASE}/latest/meta.txt" ] || return 0
+    awk -F= '/^PREV_VERSION=/{ print $2; exit }' "${ROLLBACK_BASE}/latest/meta.txt" 2>/dev/null || true
+}
+
+# Strict allowlist: OTA bundles may ONLY overwrite OS binaries, init scripts, release file & post-install hook
+is_allowed_relpath() {
+    _rp="$1"
+    # Reject traversal, absolute paths, leading ./../, and protected user paths
+    case "$_rp" in
+        ''|/*|*..*|*\\*) return 1 ;;
+        etc/portix/*|var/www*|var/lib/mysql*|var/backups*|var/lib/docker*|var/lib/containerd*|var/lib/portix*|mnt/*|efs/*|root/.ssh*|etc/ssh/ssh_host_*|etc/nginx/sites-enabled*)
+            return 1 ;;
+        usr/local/bin/portixos-*|usr/local/bin/portix|usr/local/bin/containerd-fuse-overlayfs-grpc|usr/local/bin/fuse-overlayfs)
+            return 0 ;;
+        etc/init.d/portixos-*|etc/init.d/containerd-fuse-overlayfs)
+            return 0 ;;
+        etc/local.d/00-portixos-init.start|etc/local.d/01-portixos-stack.start|etc/local.d/02-portixos-firewall.start)
+            return 0 ;;
+        etc/udhcpc/post-bound/99-portixos-dns|etc/udhcpc/post-renew/99-portixos-dns)
+            return 0 ;;
+        etc/periodic/daily/portixos-backup|etc/periodic/daily/portixos-ota-check|etc/periodic/15min/portixos-thermal)
+            return 0 ;;
+        etc/portixos-release|post-install.sh)
+            return 0 ;;
+        *)
+            return 1 ;;
+    esac
+}
+
+verify_signature() {
+    _manifest="$1"
+    _sig="$2"
+    _allow_unsigned="$3"
+
+    if [ "$_allow_unsigned" -eq 1 ]; then
+        log_msg "WARN: Signature check bypassed via --allow-unsigned"
+        return 0
+    fi
+    if [ ! -r "$PUBKEY_FILE" ]; then
+        if [ "$OTA_REQUIRE_SIG" = "1" ]; then
+            die "Pinned OTA public key missing ($PUBKEY_FILE). Refusing unsigned update."
+        fi
+        log_msg "WARN: No pinned pubkey ($PUBKEY_FILE) and OTA_REQUIRE_SIG=0 — verifying SHA-256 only"
+        return 0
+    fi
+    [ -r "$_sig" ] || die "Signature file missing ($_sig). Refusing unsigned update."
+    command -v openssl >/dev/null 2>&1 || die "openssl is required to verify Ed25519 OTA signature."
+    if ! openssl pkeyutl -verify -pubin -inkey "$PUBKEY_FILE" -rawin -in "$_manifest" -sigfile "$_sig" >/dev/null 2>&1; then
+        die "Ed25519 signature verification FAILED for $_manifest!"
+    fi
+    say "Signature verified (Ed25519 OK)."
+}
+
+verify_sha256() {
+    _file="$1"
+    _want="$(printf '%s' "$2" | tr 'A-F' 'a-f')"
+    [ -n "$_want" ] || die "Manifest missing sha256 checksum."
+    _got="$(sha256sum "$_file" | awk '{print $1}' | tr 'A-F' 'a-f')"
+    [ "$_got" = "$_want" ] || die "SHA-256 mismatch (expected=$_want got=$_got)."
+    say "SHA-256 verified OK ($_got)."
+}
+
+fetch_manifest_remote() {
+    _out_manifest="$1"
+    _out_sig="$2"
+    mkdir -p "$CACHE_DIR"
+
+    _murl="$OTA_MANIFEST_URL"
+    _surl=""
+    if [ -z "$_murl" ]; then
+        if [ "$OTA_CHANNEL" = "beta" ]; then
+            _api="https://api.github.com/repos/${OTA_REPO}/releases?per_page=10"
+            _rel_json="${CACHE_DIR}/releases.json"
+            curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_rel_json" "$_api" || return 1
+            if command -v python3 >/dev/null 2>&1; then
+                _murl="$(python3 -c '
+import json, sys
+for r in json.load(open(sys.argv[1])):
+    for a in r.get("assets", []):
+        if a.get("name") == "ota-manifest.json":
+            print(a.get("browser_download_url", ""))
+            raise SystemExit(0)
+' "$_rel_json" 2>/dev/null || true)"
+                _surl="$(python3 -c '
+import json, sys
+for r in json.load(open(sys.argv[1])):
+    for a in r.get("assets", []):
+        if a.get("name") == "ota-manifest.json.sig":
+            print(a.get("browser_download_url", ""))
+            raise SystemExit(0)
+' "$_rel_json" 2>/dev/null || true)"
+            fi
+            [ -n "$_murl" ] || _murl="$(grep -o 'https://[^"]*ota-manifest\.json' "$_rel_json" | head -n 1 || true)"
+            [ -n "$_surl" ] || _surl="$(grep -o 'https://[^"]*ota-manifest\.json\.sig' "$_rel_json" | head -n 1 || true)"
+        else
+            _api="https://api.github.com/repos/${OTA_REPO}/releases/latest"
+            _rel_json="${CACHE_DIR}/release-latest.json"
+            curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_rel_json" "$_api" || return 1
+            if command -v python3 >/dev/null 2>&1; then
+                _murl="$(python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+for a in r.get("assets", []):
+    if a.get("name") == "ota-manifest.json":
+        print(a.get("browser_download_url", ""))
+        break
+' "$_rel_json" 2>/dev/null || true)"
+                _surl="$(python3 -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+for a in r.get("assets", []):
+    if a.get("name") == "ota-manifest.json.sig":
+        print(a.get("browser_download_url", ""))
+        break
+' "$_rel_json" 2>/dev/null || true)"
+            fi
+            [ -n "$_murl" ] || _murl="$(grep -o 'https://[^"]*ota-manifest\.json' "$_rel_json" | head -n 1 || true)"
+            [ -n "$_surl" ] || _surl="$(grep -o 'https://[^"]*ota-manifest\.json\.sig' "$_rel_json" | head -n 1 || true)"
+        fi
+    else
+        _surl="${_murl}.sig"
+    fi
+
+    [ -n "$_murl" ] || return 2
+    curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_out_manifest" "$_murl" || return 1
+    if [ -n "$_surl" ]; then
+        curl -fsSL -H "User-Agent: portixos-ota" --max-time 15 -o "$_out_sig" "$_surl" 2>/dev/null || rm -f "$_out_sig"
+    fi
+    return 0
+}
+
+cmd_status() {
+    _json=0
+    [ "${1:-}" = "--json" ] && _json=1
+
+    CUR_VER="$(read_current_version)"
+    LAT_VER="$(read_state_kv LATEST "$CUR_VER")"
+    UPD_AVAIL="$(read_state_kv AVAILABLE 0)"
+    UPD_NOTES="$(read_state_kv NOTES "")"
+    CHECKED_AT="$(read_state_kv CHECKED_AT "")"
+    _rb=0; _rb_ver=""
+    if has_rollback; then
+        _rb=1
+        _rb_ver="$(rollback_ver)"
+    fi
+    _sig_pin=0
+    [ -r "$PUBKEY_FILE" ] && _sig_pin=1
+
+    if [ "$_json" -eq 1 ]; then
+        printf '{"version":"%s","latest":"%s","available":%s,"channel":"%s","repo":"%s","notes":"%s","checked_at":"%s","has_rollback":%s,"rollback_version":"%s","sig_pinned":%s}\n' \
+            "$(json_escape "$CUR_VER")" "$(json_escape "$LAT_VER")" \
+            "$([ "$UPD_AVAIL" = "1" ] && printf true || printf false)" \
+            "$(json_escape "$OTA_CHANNEL")" "$(json_escape "$OTA_REPO")" \
+            "$(json_escape "$UPD_NOTES")" "$(json_escape "$CHECKED_AT")" \
+            "$([ "$_rb" -eq 1 ] && printf true || printf false)" \
+            "$(json_escape "$_rb_ver")" \
+            "$([ "$_sig_pin" -eq 1 ] && printf true || printf false)"
+    else
+        printf '=== PortixOS OTA Status ===\n'
+        printf 'Installed   : %s\n' "$CUR_VER"
+        printf 'Latest      : %s (%s)\n' "$LAT_VER" "$([ "$UPD_AVAIL" = "1" ] && printf 'UPDATE AVAILABLE' || printf 'up to date')"
+        printf 'Channel     : %s (%s)\n' "$OTA_CHANNEL" "$OTA_REPO"
+        printf 'Sig Verify  : %s\n' "$([ "$_sig_pin" -eq 1 ] && printf 'Ed25519 pinned' || printf 'no pubkey pinned')"
+        printf 'Rollback    : %s\n' "$([ "$_rb" -eq 1 ] && printf "available (%s)" "$_rb_ver" || printf 'none')"
+        [ -n "$CHECKED_AT" ] && printf 'Last Check  : %s\n' "$CHECKED_AT"
+    fi
+}
+
+cmd_check() {
+    _json=0
+    [ "${1:-}" = "--json" ] && _json=1
+
+    CUR_VER="$(read_current_version)"
+    mkdir -p "$CACHE_DIR"
+    _mf="${CACHE_DIR}/ota-manifest.json"
+    _sf="${CACHE_DIR}/ota-manifest.json.sig"
+    rm -f "$_mf" "$_sf"
+
+    set +e
+    fetch_manifest_remote "$_mf" "$_sf"
+    _rc=$?
+    set -e
+    if [ "$_rc" -eq 2 ]; then
+        LAT_VER="$CUR_VER"; UPD_AVAIL="0"; BUNDLE_URL=""; BUNDLE_SHA=""; UPD_NOTES="No OTA release published yet"
+        write_state
+        cmd_status $([ "$_json" -eq 1 ] && printf '%s' '--json')
+        return 0
+    elif [ "$_rc" -ne 0 ]; then
+        die "Could not reach GitHub Releases ($OTA_REPO)."
+    fi
+
+    _variant="$(json_str "$_mf" variant)"
+    [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch (got=$_variant want=$VARIANT_WANT)."
+
+    LAT_VER="$(json_str "$_mf" version)"
+    BUNDLE_URL="$(json_str "$_mf" url)"
+    BUNDLE_SHA="$(json_str "$_mf" sha256)"
+    UPD_NOTES="$(json_str "$_mf" notes | tr '\r\n' '  ' | cut -c1-240)"
+    UPD_AVAIL="0"
+    if [ -n "$LAT_VER" ] && ver_gt "$LAT_VER" "$CUR_VER"; then
+        UPD_AVAIL="1"
+    fi
+    write_state
+    cmd_status $([ "$_json" -eq 1 ] && printf '%s' '--json')
+}
+
+restore_from_rollback() {
+    _rbdir="$1"
+    [ -d "$_rbdir/files" ] || return 1
+    say "Rolling back files from $_rbdir..."
+    while IFS= read -r _rel; do
+        [ -n "$_rel" ] || continue
+        _dst="${ROOT_PREFIX}/${_rel}"
+        if [ -e "$_rbdir/files/$_rel" ]; then
+            mkdir -p "$(dirname "$_dst")"
+            cp -a "$_rbdir/files/$_rel" "$_dst"
+        elif [ -e "$_dst" ]; then
+            rm -f "$_dst"
+        fi
+    done < "$_rbdir/manifest-paths.txt"
+    sync
+    return 0
+}
+
+restart_updated_services() {
+    [ -z "$ROOT_PREFIX" ] || return 0
+    _ui_changed="$1"
+    _panel_changed="$2"
+
+    if [ "$_panel_changed" -eq 1 ] && command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/portix ]; then
+        say "Restarting Portix panel..."
+        rc-service portix restart >/dev/null 2>&1 || return 1
+        sleep 2
+        rc-service portix status >/dev/null 2>&1 || return 1
+    fi
+
+    if [ "$_ui_changed" -eq 1 ] && [ -x /usr/local/bin/portixos-ui ] && [ -c /dev/fb0 ]; then
+        say "Restarting PortixOS HUD..."
+        _old="$(pidof portixos-ui 2>/dev/null || true)"
+        if [ -n "$_old" ]; then
+            kill $_old 2>/dev/null || true
+            sleep 1
+        fi
+        nohup /usr/local/bin/portixos-ui --mode hud >>/var/log/portixos-ui.log 2>&1 </dev/null &
+        echo $! > /run/portixos-ui.pid
+        sleep 1
+        pidof portixos-ui >/dev/null 2>&1 || return 1
+    fi
+    return 0
+}
+
+expected_mode() {
+    case "$1" in
+        etc/portixos-release) printf '0644' ;;
+        *) printf '0755' ;;
+    esac
+}
+
+cmd_apply() {
+    _bundle=""
+    _manifest=""
+    _sig=""
+    _confirmed=0
+    _allow_unsigned=0
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bundle)         shift; _bundle="${1:-}" ;;
+            --manifest)       shift; _manifest="${1:-}" ;;
+            --sig)            shift; _sig="${1:-}" ;;
+            --yes)            _confirmed=1 ;;
+            --allow-unsigned) _allow_unsigned=1 ;;
+            --version)        shift ;; # Reserved for future pinned version selection
+            *) die "Unknown option: $1" ;;
+        esac
+        shift
+    done
+
+    acquire_lock
+    mkdir -p "$CACHE_DIR" "$ROLLBACK_BASE"
+
+    _free_kb="$(free_kb_root)"
+    if [ "$_free_kb" -lt "$MIN_FREE_KB" ]; then
+        die "Need at least ${MIN_FREE_KB} KB free on / before updating (have ${_free_kb} KB)."
+    fi
+
+    CUR_VER="$(read_current_version)"
+
+    # Remote fetch mode if no local --bundle provided
+    if [ -z "$_bundle" ]; then
+        _manifest="${CACHE_DIR}/ota-manifest.json"
+        _sig="${CACHE_DIR}/ota-manifest.json.sig"
+        fetch_manifest_remote "$_manifest" "$_sig" || die "Failed to fetch OTA manifest from $OTA_REPO."
+        verify_signature "$_manifest" "$_sig" "$_allow_unsigned"
+        _variant="$(json_str "$_manifest" variant)"
+        [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
+        LAT_VER="$(json_str "$_manifest" version)"
+        BUNDLE_URL="$(json_str "$_manifest" url)"
+        BUNDLE_SHA="$(json_str "$_manifest" sha256)"
+        UPD_NOTES="$(json_str "$_manifest" notes | tr '\r\n' '  ' | cut -c1-240)"
+        [ -n "$BUNDLE_URL" ] || die "Manifest missing bundle URL."
+        if ! ver_gt "$LAT_VER" "$CUR_VER" && [ "$_confirmed" -ne 1 ]; then
+            say "Already on latest version ($CUR_VER)."
+            release_lock
+            return 0
+        fi
+        _bundle="${CACHE_DIR}/bundle-${LAT_VER}.tar.gz"
+        say "Downloading $LAT_VER from $BUNDLE_URL..."
+        curl -fsSL -H "User-Agent: portixos-ota" --max-time 180 -o "$_bundle" "$BUNDLE_URL" || die "Bundle download failed."
+    else
+        [ -r "$_bundle" ] || die "Bundle not readable: $_bundle"
+        [ -r "$_manifest" ] || die "Local --bundle requires --manifest."
+        verify_signature "$_manifest" "${_sig:-${_manifest}.sig}" "$_allow_unsigned"
+        _variant="$(json_str "$_manifest" variant)"
+        [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch: $_variant"
+        LAT_VER="$(json_str "$_manifest" version)"
+        BUNDLE_URL="local"
+        BUNDLE_SHA="$(json_str "$_manifest" sha256)"
+        UPD_NOTES="$(json_str "$_manifest" notes | tr '\r\n' '  ' | cut -c1-240)"
+    fi
+
+    verify_sha256 "$_bundle" "$BUNDLE_SHA"
+
+    # Pre-extract tarball member check (reject absolute paths & traversal before extracting)
+    _tar_list="$(tar -tzf "$_bundle" 2>/dev/null || true)"
+    [ -n "$_tar_list" ] || die "Failed to list OTA bundle contents."
+    _bad_tar="$(printf '%s\n' "$_tar_list" | while IFS= read -r _e; do
+        _norm="${_e#./}"
+        _norm="${_norm%/}"
+        [ -z "$_norm" ] && continue
+        case "$_norm" in
+            /*|*..*|*\\*) printf '%s\n' "$_e"; break ;;
+        esac
+    done)"
+    [ -z "$_bad_tar" ] || die "SECURITY BLOCK: Unsafe tarball path in OTA bundle: $_bad_tar"
+
+    # Extract into staging and strictly validate EVERY single archive member path
+    _stage="${CACHE_DIR}/stage.$$"
+    rm -rf "$_stage"
+    mkdir -p "$_stage"
+    tar -C "$_stage" -xzf "$_bundle" || { rm -rf "$_stage"; die "Failed to extract OTA bundle."; }
+
+    # Reject symlinks, FIFOs, sockets, or device nodes anywhere inside staging
+    _nonreg="$(find "$_stage" -mindepth 1 ! -type d ! -type f | head -n 1 || true)"
+    if [ -n "$_nonreg" ]; then
+        rm -rf "$_stage"
+        die "SECURITY BLOCK: Non-regular file/symlink not allowed in OTA bundle: ${_nonreg#${_stage}/}"
+    fi
+
+    _list_file="${CACHE_DIR}/list.$$"
+    find "$_stage" -mindepth 1 -type f | sed "s|^${_stage}/||" | sort > "$_list_file"
+    if [ ! -s "$_list_file" ]; then
+        rm -rf "$_stage" "$_list_file"
+        die "OTA bundle is empty."
+    fi
+
+    while IFS= read -r _rel; do
+        is_allowed_relpath "$_rel" || {
+            rm -rf "$_stage" "$_list_file"
+            die "SECURITY BLOCK: Disallowed path in OTA bundle: $_rel"
+        }
+        # Pre-flight POSIX shell syntax validation for scripts before touching live system
+        case "$_rel" in
+            *.sh|*.initd|etc/init.d/*|etc/local.d/*|usr/local/bin/portixos-storage|usr/local/bin/portixos-ota|usr/local/bin/portixos-backup|usr/local/bin/portixos-shutdown|usr/local/bin/portixos-powerd|usr/local/bin/portixos-firewall|usr/local/bin/portixos-stack|usr/local/bin/portixos-tunnel-run|usr/local/bin/portixos-status|usr/local/bin/fuse-overlayfs)
+                sh -n "$_stage/$_rel" || {
+                    rm -rf "$_stage" "$_list_file"
+                    die "Syntax check failed for staged script: $_rel"
+                }
+                ;;
+        esac
+    done < "$_list_file"
+
+    # Snapshot rollback backup of every target path (new or existing)
+    _rbnew="${ROLLBACK_BASE}/latest.new.$$"
+    rm -rf "$_rbnew"
+    mkdir -p "$_rbnew/files"
+    : > "$_rbnew/manifest-paths.txt"
+    printf 'PREV_VERSION=%s\nNEW_VERSION=%s\nCREATED_AT=%s\n' "$CUR_VER" "$LAT_VER" "$(date -Iseconds 2>/dev/null || date)" > "$_rbnew/meta.txt"
+
+    _ui_changed=0
+    _panel_changed=0
+    while IFS= read -r _rel; do
+        [ "$_rel" = "post-install.sh" ] && continue
+        printf '%s\n' "$_rel" >> "$_rbnew/manifest-paths.txt"
+        _dst="${ROOT_PREFIX}/${_rel}"
+        if [ -f "$_dst" ]; then
+            mkdir -p "$_rbnew/files/$(dirname "$_rel")"
+            cp -a "$_dst" "$_rbnew/files/$_rel"
+        fi
+        [ "$_rel" = "usr/local/bin/portixos-ui" ] && _ui_changed=1
+        [ "$_rel" = "usr/local/bin/portix" ] && _panel_changed=1
+    done < "$_list_file"
+
+    # Swap files atomically per path
+    say "Applying OTA update ${CUR_VER} -> ${LAT_VER}..."
+    while IFS= read -r _rel; do
+        [ "$_rel" = "post-install.sh" ] && continue
+        _dst="${ROOT_PREFIX}/${_rel}"
+        mkdir -p "$(dirname "$_dst")"
+        _tmp="${_dst}.ota.$$"
+        cp -a "$_stage/$_rel" "$_tmp" || {
+            rm -f "$_tmp"
+            restore_from_rollback "$_rbnew" || true
+            rm -rf "$_stage" "$_rbnew" "$_list_file"
+            die "Failed staging $_rel — rolled back."
+        }
+        [ -z "$ROOT_PREFIX" ] && chown 0:0 "$_tmp" 2>/dev/null || true
+        chmod "$(expected_mode "$_rel")" "$_tmp" || {
+            rm -f "$_tmp"
+            restore_from_rollback "$_rbnew" || true
+            rm -rf "$_stage" "$_rbnew" "$_list_file"
+            die "Failed setting permissions on $_rel — rolled back."
+        }
+        mv -f "$_tmp" "$_dst" || {
+            rm -f "$_tmp"
+            restore_from_rollback "$_rbnew" || true
+            rm -rf "$_stage" "$_rbnew" "$_list_file"
+            die "Failed installing $_rel — rolled back."
+        }
+    done < "$_list_file"
+    sync
+
+    # Optional idempotent post-install hook (only on live device when ROOT_PREFIX empty)
+    if [ -z "$ROOT_PREFIX" ] && [ -f "$_stage/post-install.sh" ]; then
+        say "Running post-install migrations..."
+        chmod 0755 "$_stage/post-install.sh"
+        if ! sh "$_stage/post-install.sh" >>"$LOG_FILE" 2>&1; then
+            log_msg "ERROR: post-install.sh failed — rolling back"
+            restore_from_rollback "$_rbnew" || true
+            rm -rf "$_stage" "$_rbnew" "$_list_file"
+            die "post-install.sh failed — rolled back to $CUR_VER."
+        fi
+    fi
+
+    # Ignore SIGHUP so restarting portixos-ui when invoked from the UI cannot abort state commit
+    trap '' HUP
+
+    # Commit rollback snapshot and updated state BEFORE restarting portixos-ui
+    rm -rf "${ROLLBACK_BASE}/latest.prev"
+    [ -d "${ROLLBACK_BASE}/latest" ] && mv "${ROLLBACK_BASE}/latest" "${ROLLBACK_BASE}/latest.prev"
+    mv "$_rbnew" "${ROLLBACK_BASE}/latest"
+    rm -rf "${ROLLBACK_BASE}/latest.prev" "$_stage" "$_list_file"
+
+    CUR_VER="$(read_current_version)"
+    UPD_AVAIL="0"
+    write_state
+
+    if ! restart_updated_services "$_ui_changed" "$_panel_changed"; then
+        log_msg "ERROR: Service health check failed after OTA — rolling back"
+        restore_from_rollback "${ROLLBACK_BASE}/latest" || true
+        restart_updated_services "$_ui_changed" "$_panel_changed" || true
+        CUR_VER="$(read_current_version)"
+        write_state
+        die "Post-update service health check failed — rolled back to $CUR_VER."
+    fi
+
+    release_lock
+    say "OK: Updated cleanly to $CUR_VER (rollback kept at ${ROLLBACK_BASE}/latest)."
+}
+
+cmd_rollback() {
+    has_rollback || die "No rollback snapshot available."
+    acquire_lock
+    _prev="$(rollback_ver)"
+    _rb_ui=0
+    _rb_panel=0
+    grep -qx 'usr/local/bin/portixos-ui' "${ROLLBACK_BASE}/latest/manifest-paths.txt" 2>/dev/null && _rb_ui=1
+    grep -qx 'usr/local/bin/portix' "${ROLLBACK_BASE}/latest/manifest-paths.txt" 2>/dev/null && _rb_panel=1
+    restore_from_rollback "${ROLLBACK_BASE}/latest" || die "Rollback copy failed."
+    trap '' HUP
+    CUR_VER="$(read_current_version)"
+    LAT_VER="$(read_state_kv LATEST "$CUR_VER")"
+    UPD_AVAIL="0"
+    BUNDLE_URL=""
+    BUNDLE_SHA=""
+    UPD_NOTES="Rolled back to ${_prev:-$CUR_VER}"
+    write_state
+    restart_updated_services "$_rb_ui" "$_rb_panel" || true
+    release_lock
+    say "OK: Rolled back to ${_prev:-$CUR_VER}."
+}
+
+cmd_channel() {
+    _ch="${1:-}"
+    case "$_ch" in
+        stable|beta)
+            OTA_CHANNEL="$_ch"
+            save_conf
+            say "OK: OTA channel set to $_ch."
+            ;;
+        *) die "Usage: portixos-ota channel <stable|beta>" ;;
+    esac
+}
+
+cmd_help() {
+    cat <<'EOF'
+Usage: portixos-ota <command> [args]
+
+Commands:
+  status [--json]                     Show installed/latest version, channel, rollback state
+  check [--json]                      Check GitHub Releases for a newer signed OTA update
+  apply [--yes] [--allow-unsigned]    Download, verify (Ed25519 + SHA-256), and install atomically
+        [--bundle <tar.gz> --manifest <json> [--sig <sig>]]
+  rollback                            Restore previous OS binaries/scripts snapshot
+  channel <stable|beta>               Switch release channel
+EOF
+}
+
+load_conf
+
+ACTION="${1:-status}"
+[ $# -gt 0 ] && shift
+
+case "$ACTION" in
+    status)         cmd_status "$@" ;;
+    check)          cmd_check "$@" ;;
+    apply)          cmd_apply "$@" ;;
+    rollback)       cmd_rollback ;;
+    channel)        cmd_channel "$@" ;;
+    -h|--help|help) cmd_help ;;
+    *) die "Unknown command: $ACTION (run 'portixos-ota help')" ;;
+esac

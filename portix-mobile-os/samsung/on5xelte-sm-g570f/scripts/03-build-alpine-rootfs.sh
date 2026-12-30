@@ -8,9 +8,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 WORK="/root/portix-os"
 OUT_WIN="$MODEL_ROOT/out"
+VERSION="${VERSION:-v1.1.1}"
 ALPINE_VER="${ALPINE_VER:-3.21}"
 ALPINE_POINT="${ALPINE_POINT:-3.21.3}"
 MINI_URL="https://dl-cdn.alpinelinux.org/alpine/v${ALPINE_VER}/releases/aarch64/alpine-minirootfs-${ALPINE_POINT}-aarch64.tar.gz"
+FUSE_SNAP_VER="2.1.7"
+FUSE_SNAP_URL="https://github.com/containerd/fuse-overlayfs-snapshotter/releases/download/v${FUSE_SNAP_VER}/containerd-fuse-overlayfs-${FUSE_SNAP_VER}-linux-arm64.tar.gz"
+FUSE_SNAP_SHA256="94ed6c2c3bece42e0c789ea056565b64fe487de4644121ee0dfb8acd8ef9369c"
 
 mkdir -p "$WORK/cache" "$OUT_WIN"
 rm -rf "$WORK/rootfs" "$WORK/initrd"
@@ -78,6 +82,9 @@ chroot "$WORK/rootfs" $CHROOT_EMU /bin/sh -ec '
     curl \
     bash \
     e2fsprogs \
+    sfdisk \
+    openssl \
+    fuse-overlayfs \
     tzdata \
     util-linux \
     htop \
@@ -106,7 +113,7 @@ chroot "$WORK/rootfs" $CHROOT_EMU /bin/sh -ec '
 
   # Create rootfs marker & standard dirs
   touch /.portixos-root
-  mkdir -p /etc/portix /var/log/portix /var/lib/portix/apps /var/www /efs /system/etc/wifi /run/openrc
+  mkdir -p /etc/portix /var/log/portix /var/lib/portix/apps /var/www /mnt/portix-data /efs /system/etc/wifi /run/openrc
   echo "portixos" > /etc/hostname
 
   # Configure default root password (CHANGE ON FIRST LOGIN!)
@@ -155,7 +162,23 @@ if [ -f "$OUT_WIN/portixos-ui" ]; then
   install -m 0755 "$OUT_WIN/portixos-ui" "$WORK/rootfs/usr/local/bin/portixos-ui"
 fi
 install -m 0755 "$OUT_WIN/cloudflared" "$WORK/rootfs/usr/local/bin/cloudflared"
-mkdir -p "$WORK/rootfs/etc/portix/workers" "$WORK/rootfs/var/log/portix" "$WORK/rootfs/var/backups/portixos"
+
+# Official containerd-fuse-overlayfs proxy snapshotter (enables real CoW Docker layers on Linux 3.18.140+)
+FUSE_SNAP_TGZ="$WORK/cache/containerd-fuse-overlayfs-${FUSE_SNAP_VER}-linux-arm64.tar.gz"
+if [ ! -f "$FUSE_SNAP_TGZ" ]; then
+  echo "  Downloading containerd-fuse-overlayfs v${FUSE_SNAP_VER} (linux/arm64)..."
+  curl -fL --retry 3 -o "$FUSE_SNAP_TGZ" "$FUSE_SNAP_URL"
+fi
+echo "${FUSE_SNAP_SHA256}  ${FUSE_SNAP_TGZ}" | sha256sum -c -
+rm -rf "$WORK/fuse-snap" && mkdir -p "$WORK/fuse-snap"
+tar -C "$WORK/fuse-snap" -xzf "$FUSE_SNAP_TGZ"
+install -m 0755 "$WORK/fuse-snap/containerd-fuse-overlayfs-grpc" "$WORK/rootfs/usr/local/bin/containerd-fuse-overlayfs-grpc"
+install -m 0755 "$SCRIPT_DIR/fuse-overlayfs-wrapper.sh" "$WORK/rootfs/usr/local/bin/fuse-overlayfs"
+rm -rf "$WORK/fuse-snap"
+
+mkdir -p "$WORK/rootfs/etc/portix/workers" "$WORK/rootfs/var/log/portix" "$WORK/rootfs/var/backups/portixos" \
+         "$WORK/rootfs/var/lib/containerd" "$WORK/rootfs/var/lib/containerd-fuse-overlayfs" \
+         "$WORK/rootfs/var/cache/portixos-ota" "$WORK/rootfs/var/lib/portixos-ota/rollback"
 
 # Default Portix config (bound to 0.0.0.0:8443; iptables restricts public ingress to lo & usb0/wlan0 LAN until tunnels configured)
 cat > "$WORK/rootfs/etc/portix/config.json" <<'EOF'
@@ -322,6 +345,8 @@ cat > "$WORK/rootfs/etc/local.d/01-portixos-stack.start" <<'EOF'
 mkdir -p /var/run/php /run/nginx /var/log/nginx
 chown www-data:www-data /var/run/php 2>/dev/null || true
 chmod 0775 /var/run/php
+# Backwards-compat symlink for legacy PHP 8.2 nginx configs
+[ -S /var/run/php/php8.3-fpm.sock ] && ln -sf /var/run/php/php8.3-fpm.sock /var/run/php/php8.2-fpm.sock || true
 EOF
 chmod 0755 "$WORK/rootfs/etc/local.d/01-portixos-stack.start"
 
@@ -340,22 +365,56 @@ fi
 # MariaDB tuned for 1.8 GB RAM & localhost-only binding
 mkdir -p "$WORK/rootfs/etc/my.cnf.d"
 cat > "$WORK/rootfs/etc/my.cnf.d/portixos.cnf" <<'EOF'
-[mysqld]
+[mariadbd]
 bind-address = 127.0.0.1
 innodb_buffer_pool_size = 64M
 max_connections = 40
+performance_schema = OFF
 EOF
 
-# Docker daemon config (vfs driver compatible with 3.18.140 kernel + bounded logs)
-mkdir -p "$WORK/rootfs/etc/docker"
+# Docker + containerd + fuse-overlayfs proxy snapshotter (real CoW layers on Linux 3.18.140+)
+mkdir -p "$WORK/rootfs/etc/docker" "$WORK/rootfs/etc/containerd"
 cat > "$WORK/rootfs/etc/docker/daemon.json" <<'EOF'
 {
-  "storage-driver": "vfs",
+  "storage-driver": "fuse-overlayfs",
+  "features": { "containerd-snapshotter": true },
+  "containerd": "/run/containerd/containerd.sock",
   "iptables": true,
   "log-driver": "json-file",
   "log-opts": { "max-size": "10m", "max-file": "2" }
 }
 EOF
+install -m 0755 "$SCRIPT_DIR/containerd-fuse-overlayfs.initd" "$WORK/rootfs/etc/init.d/containerd-fuse-overlayfs"
+if [ ! -f "$WORK/rootfs/etc/containerd/config.toml" ]; then
+  cat > "$WORK/rootfs/etc/containerd/config.toml" <<'EOF'
+version = 2
+
+[proxy_plugins]
+  [proxy_plugins.'fuse-overlayfs']
+    type = 'snapshot'
+    address = '/run/containerd-fuse-overlayfs.sock'
+EOF
+elif ! grep -q "proxy_plugins\.'fuse-overlayfs'" "$WORK/rootfs/etc/containerd/config.toml"; then
+  cat >> "$WORK/rootfs/etc/containerd/config.toml" <<'EOF'
+
+[proxy_plugins]
+  [proxy_plugins.'fuse-overlayfs']
+    type = 'snapshot'
+    address = '/run/containerd-fuse-overlayfs.sock'
+EOF
+fi
+if [ -f "$WORK/rootfs/etc/init.d/containerd" ] && ! grep -q "containerd-fuse-overlayfs" "$WORK/rootfs/etc/init.d/containerd"; then
+  sed -i 's/need sysfs cgroups/need sysfs cgroups containerd-fuse-overlayfs/' "$WORK/rootfs/etc/init.d/containerd"
+fi
+for _svc in containerd docker; do
+  if [ -f "$WORK/rootfs/etc/init.d/$_svc" ] && ! grep -q '^export PATH="/usr/local/bin:\${PATH}"' "$WORK/rootfs/etc/init.d/$_svc"; then
+    sed -i '/^export PATH=/d' "$WORK/rootfs/etc/init.d/$_svc"
+    sed -i '2i export PATH="/usr/local/bin:${PATH}"' "$WORK/rootfs/etc/init.d/$_svc"
+  fi
+done
+if [ -f "$WORK/rootfs/etc/init.d/docker" ] && ! grep -q "containerd" "$WORK/rootfs/etc/init.d/docker"; then
+  sed -i 's/need sysfs cgroups net/need sysfs cgroups net containerd/' "$WORK/rootfs/etc/init.d/docker"
+fi
 
 # fail2ban SSH protection (protects USB rescue subnet from accidental lockout)
 mkdir -p "$WORK/rootfs/etc/fail2ban/jail.d"
@@ -382,13 +441,18 @@ fi
 chmod 0640 "$WORK/rootfs/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
 chown root:www-data "$WORK/rootfs/etc/phpmyadmin/config.inc.php" 2>/dev/null || true
 
-# Daily automated backup cron script
+# Daily automated backup & OTA check cron scripts
 mkdir -p "$WORK/rootfs/etc/periodic/daily"
 cat > "$WORK/rootfs/etc/periodic/daily/portixos-backup" <<'EOF'
 #!/bin/sh
 /usr/local/bin/portixos-backup
 EOF
 chmod 0755 "$WORK/rootfs/etc/periodic/daily/portixos-backup"
+cat > "$WORK/rootfs/etc/periodic/daily/portixos-ota-check" <<'EOF'
+#!/bin/sh
+/usr/local/bin/portixos-ota check >/dev/null 2>&1 || true
+EOF
+chmod 0755 "$WORK/rootfs/etc/periodic/daily/portixos-ota-check"
 
 # Early-boot hardware/cgroups/zram/RNDIS/Wi-Fi/bootanim + graceful shutdown/reboot sequence
 cp -f "$SCRIPT_DIR/portixos-early.initd" "$WORK/rootfs/etc/init.d/portixos-early"
@@ -407,6 +471,7 @@ net.ipv4.ip_forward = 1
 net.core.rmem_max = 7500000
 net.core.rmem_default = 262144
 net.core.wmem_max = 7500000
+vm.page-cluster = 0
 EOF
 cat > "$WORK/rootfs/etc/logrotate.d/portixos" <<'EOF'
 /var/log/portix/*.log /var/log/nginx/*.log /var/log/php83/*.log /var/log/php84/*.log /var/log/portixos*.log {
@@ -432,6 +497,22 @@ if [ -f "$WORK/rootfs/etc/php83/php-fpm.d/www.conf" ]; then
 fi
 cp -f "$SCRIPT_DIR/portixos-backup.sh" "$WORK/rootfs/usr/local/bin/portixos-backup"
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-backup"
+cp -f "$SCRIPT_DIR/portixos-storage.sh" "$WORK/rootfs/usr/local/bin/portixos-storage"
+chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-storage"
+cp -f "$SCRIPT_DIR/portixos-ota.sh" "$WORK/rootfs/usr/local/bin/portixos-ota"
+chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-ota"
+cat > "$WORK/rootfs/etc/portix/ota.conf" <<'EOF'
+# PortixOS OTA Configuration (managed by portixos-ota)
+OTA_REPO=hashir-one/portix-os
+OTA_CHANNEL=stable
+OTA_AUTO_CHECK=1
+OTA_REQUIRE_SIG=1
+OTA_MANIFEST_URL=
+EOF
+if [ -f "$SCRIPT_DIR/ota-pubkey.pem" ]; then
+  install -m 0644 "$SCRIPT_DIR/ota-pubkey.pem" "$WORK/rootfs/etc/portix/ota-pubkey.pem"
+fi
+mkdir -p "$WORK/rootfs/mnt/portix-data"
 if [ -f "$SCRIPT_DIR/portixos-firewall.sh" ]; then
   cp -f "$SCRIPT_DIR/portixos-firewall.sh" "$WORK/rootfs/usr/local/bin/portixos-firewall"
   chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-firewall"
@@ -447,10 +528,12 @@ ln -sf /etc/init.d/killprocs "$WORK/rootfs/etc/runlevels/shutdown/killprocs"
 ln -sf /etc/init.d/savecache "$WORK/rootfs/etc/runlevels/shutdown/savecache"
 ln -sf /etc/init.d/mount-ro "$WORK/rootfs/etc/runlevels/shutdown/mount-ro"
 
-# Enable Portix & Cloudflare tunnel OpenRC services at default runlevel
+# Enable Portix, containerd-fuse-overlayfs & Cloudflare tunnel OpenRC services at default runlevel
 ln -sf /etc/init.d/portix "$WORK/rootfs/etc/runlevels/default/portix"
 ln -sf /etc/init.d/portix-panel-tunnel "$WORK/rootfs/etc/runlevels/default/portix-panel-tunnel"
 ln -sf /etc/init.d/portix-apps-tunnel "$WORK/rootfs/etc/runlevels/default/portix-apps-tunnel"
+[ -x "$WORK/rootfs/etc/init.d/containerd-fuse-overlayfs" ] && ln -sf /etc/init.d/containerd-fuse-overlayfs "$WORK/rootfs/etc/runlevels/default/containerd-fuse-overlayfs"
+[ -x "$WORK/rootfs/etc/init.d/containerd" ] && ln -sf /etc/init.d/containerd "$WORK/rootfs/etc/runlevels/default/containerd"
 
 # Helpful status CLI
 cat > "$WORK/rootfs/etc/motd" <<'EOF'
@@ -465,9 +548,11 @@ cat > "$WORK/rootfs/etc/motd" <<'EOF'
  Web: https://hashir.one  |  GitHub: https://github.com/hashir-one/portix-os
 
 EOF
-cat > "$WORK/rootfs/etc/portixos-release" <<'EOF'
+cat > "$WORK/rootfs/etc/portixos-release" <<EOF
 NAME="PortixOS"
+VERSION="${VERSION}"
 VARIANT="mobile-on5xelte"
+CHANNEL="stable"
 AUTHOR="Muhammed Hashir M (Hashir)"
 ROLE="Cloud, AI & Systems Engineer"
 WEBSITE="https://hashir.one"
@@ -477,20 +562,33 @@ EOF
 cat > "$WORK/rootfs/usr/local/bin/portixos-status" <<'EOF'
 #!/bin/sh
 echo "=== PortixOS (SM-G570F / on5xelte) — by Muhammed Hashir M (hashir.one) ==="
+if [ -r /etc/portixos-release ]; then
+  echo "Version: $(awk -F= '/^VERSION=/{ gsub(/"/, "", $2); print $2; exit }' /etc/portixos-release)"
+fi
 echo "Kernel : $(uname -r) ($(uname -m))"
 echo "Uptime : $(uptime)"
 echo "Memory :"
 free -h
 echo "Disk   :"
 df -h /
+if mountpoint -q /mnt/portix-data 2>/dev/null; then
+  df -h /mnt/portix-data | tail -n 1
+fi
+[ -x /usr/local/bin/portixos-storage ] && /usr/local/bin/portixos-storage status | sed -n '/^State/p; /^Categories/,$p'
+if [ -x /usr/local/bin/portixos-ota ]; then
+  echo "OTA    : $(/usr/local/bin/portixos-ota status 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g')"
+fi
 if [ -d /sys/class/power_supply/battery ]; then
   echo "Battery: $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% | $(cat /sys/class/power_supply/battery/status 2>/dev/null) | temp=$(cat /sys/class/power_supply/battery/temp 2>/dev/null) (0.1C)"
 fi
 echo "Network:"
 ip -4 -brief addr show 2>/dev/null || ip -4 addr show | grep inet
 echo "Services:"
-for s in sshd portix portix-panel-tunnel portix-apps-tunnel docker; do
-  printf "  %-22s %s\n" "$s" "$(systemctl is-active "$s" 2>/dev/null || echo inactive)"
+for s in sshd nginx php-fpm83 mariadb portix portix-panel-tunnel portix-apps-tunnel containerd-fuse-overlayfs containerd docker; do
+  if [ -x "/etc/init.d/$s" ]; then
+    st="$(rc-service "$s" status 2>/dev/null | awk -F: '{gsub(/^ +/,"",$2); print $2}' | head -n 1)"
+    printf "  %-26s %s\n" "$s" "${st:-unknown}"
+  fi
 done
 EOF
 chmod 0755 "$WORK/rootfs/usr/local/bin/portixos-status"

@@ -23,16 +23,30 @@ start() {
     [ -d /sys/kernel/debug ] && (mountpoint -q /sys/kernel/debug || mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null || true)
 
     # Ensure runtime dirs exist BEFORE default runlevel services start!
-    mkdir -p /var/run/php /run/nginx /var/log/nginx /run/mysqld /var/lib/mysql /etc/portix/workers /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp
+    mkdir -p /var/run/php /run/nginx /var/log/nginx /run/mysqld /var/lib/mysql /etc/portix/workers /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp /var/lib/containerd /var/lib/containerd-fuse-overlayfs /var/cache/portixos-ota /var/lib/portixos-ota/rollback
     chown www-data:www-data /var/run/php /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
     chmod 0775 /var/run/php
     chmod 0770 /var/lib/phpmyadmin/tmp /usr/share/webapps/phpmyadmin/tmp 2>/dev/null || true
-    chown mysql:mysql /run/mysqld /var/lib/mysql 2>/dev/null || true
+    chown mysql:mysql /run/mysqld 2>/dev/null || true
+
+    # Mount UUID-pinned external data drive & bind-mounts BEFORE MariaDB setup or default services!
+    if [ -x /usr/local/bin/portixos-storage ]; then
+        stage 15 "Mounting external data drive..."
+        /usr/local/bin/portixos-storage mount-boot || true
+    fi
+
+    if ! ( [ -x /usr/local/bin/portixos-storage ] && /usr/local/bin/portixos-storage is-protected mysql ); then
+        chown mysql:mysql /var/lib/mysql 2>/dev/null || true
+    fi
 
     # First-boot MariaDB system tables init (so public release tarballs never ship stale DB UUIDs)
     if [ -x /etc/init.d/mariadb ] && [ ! -d /var/lib/mysql/mysql ]; then
-        stage 18 "Initializing MariaDB system tables..."
-        /etc/init.d/mariadb setup || true
+        if [ -x /usr/local/bin/portixos-storage ] && /usr/local/bin/portixos-storage is-protected mysql; then
+            echo "[portixos-early] WARN: Skipping mariadb setup — /var/lib/mysql routed to missing SD drive"
+        else
+            stage 18 "Initializing MariaDB system tables..."
+            /etc/init.d/mariadb setup || true
+        fi
     fi
 
     # First-boot random phpMyAdmin blowfish_secret (never hardcoded in public release)
@@ -61,12 +75,16 @@ start() {
         done
     fi
 
-    stage 44 "Activating 1 GiB zram swap (LZO)..."
+    stage 44 "Activating 1 GiB multi-core zram (LZO)..."
     if [ -b /dev/zram0 ] && ! grep -q zram0 /proc/swaps 2>/dev/null; then
+        _ncpu="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 1)"
+        case "$_ncpu" in ''|*[!0-9]*|0) _ncpu=1 ;; esac
+        [ -w /sys/block/zram0/max_comp_streams ] && echo "$_ncpu" > /sys/block/zram0/max_comp_streams 2>/dev/null || true
         echo lzo > /sys/block/zram0/comp_algorithm 2>/dev/null || true
         echo 1073741824 > /sys/block/zram0/disksize 2>/dev/null || true
         mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null || true
     fi
+    sysctl -w vm.page-cluster=0 >/dev/null 2>&1 || true
 
     stage 60 "Bringing up USB-Ethernet gadget (rndis0)..."
     if [ -d /sys/class/android_usb/android0 ]; then

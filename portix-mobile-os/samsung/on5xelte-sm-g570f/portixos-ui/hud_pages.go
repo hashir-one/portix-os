@@ -181,39 +181,44 @@ func (a *App) ensureHUDStaticBg(alertMode int) {
 
 	// CPU & RAM card shells + static labels
 	pairW := (w - 82) / 2
-	pairH := 204
+	pairH := 196
 	DrawGlassCard(bg, 32, yOff, pairW, pairH, 28, ogCardFill, ogCardBorder)
-	DrawText(bg, 58, yOff+42, "CPU", 16, true, ColMuted)
+	DrawText(bg, 58, yOff+40, "CPU", 16, true, ColMuted)
 
 	rx := 32 + pairW + 18
 	DrawGlassCard(bg, rx, yOff, pairW, pairH, 28, ogCardFill, ogCardBorder)
-	DrawText(bg, rx+26, yOff+42, "RAM", 16, true, ColMuted)
+	DrawText(bg, rx+26, yOff+40, "RAM", 16, true, ColMuted)
 
-	// ZRAM | STORAGE strip
-	sy := yOff + pairH + 20
-	DrawGlassCard(bg, 32, sy, w-64, 112, 26, ogCardFill, ogCardBorder)
-	DrawText(bg, 58, sy+38, "ZRAM SWAP", 15, true, ColMuted)
-	FillRoundRect(bg, w/2, sy+22, 1, 68, 0, ogDivider)
-	DrawText(bg, w/2+24, sy+38, "STORAGE", 15, true, ColMuted)
+	// ZRAM | INTERNAL strip
+	sy := yOff + pairH + 16
+	DrawGlassCard(bg, 32, sy, w-64, 102, 24, ogCardFill, ogCardBorder)
+	DrawText(bg, 58, sy+34, "ZRAM SWAP", 15, true, ColMuted)
+	FillRoundRect(bg, w/2, sy+20, 1, 62, 0, ogDivider)
+	DrawText(bg, w/2+24, sy+34, "INTERNAL /", 15, true, ColMuted)
+
+	// Dedicated SD CARD strip shell
+	sdy := sy + 118
+	DrawGlassCard(bg, 32, sdy, w-64, 84, 22, ogAccentFill, ogAccentBd)
+	DrawText(bg, 58, sdy+33, "SD CARD", 15, true, ColMuted)
 
 	// Gateway Topology card shell + static labels + dividers
-	gy := sy + 132
-	gh := 248
+	gy := sdy + 100
+	gh := 236
 	DrawGlassCard(bg, 32, gy, w-64, gh, 28, ogAccentFill, ogAccentBd)
-	DrawText(bg, 58, gy+42, "WAN", 15, true, ColMuted)
-	DrawText(bg, w-86, gy+42, "J5", 15, true, bootCyan)
+	DrawText(bg, 58, gy+40, "WAN", 15, true, ColMuted)
+	DrawText(bg, w-86, gy+40, "J5", 15, true, bootCyan)
 	rowLabels := []string{"Panel", "SSH", "LAN / USB"}
 	for i, lbl := range rowLabels {
-		ry := gy + 104 + i*52
+		ry := gy + 98 + i*48
 		DrawText(bg, 58, ry, lbl, 18, false, ColMuted)
 		if i < len(rowLabels)-1 {
-			FillRoundRect(bg, 58, ry+18, w-116, 1, 0, ogDivider)
+			FillRoundRect(bg, 58, ry+17, w-116, 1, 0, ogDivider)
 		}
 	}
 
 	// 3-chip footer shells + static labels
-	fy := gy + gh + 20
-	if fy+90 < h-136 {
+	fy := gy + gh + 16
+	if fy+88 < h-124 {
 		cw := (w - 88) / 3
 		DrawGlassCard(bg, 32, fy, cw, 88, 22, ogCardFill, ogCardBorder)
 		DrawTextCenter(bg, 32+cw/2, fy+66, "PHP 8.3", 14, true, ColDim)
@@ -316,7 +321,9 @@ func (a *App) drawHUD() {
 	now := time.Now()
 
 	alertMode := 0
-	if !si.SvcAppsTunnel || !si.SvcPanelTunnel {
+	if si.SDDegraded {
+		alertMode = 3
+	} else if !si.SvcAppsTunnel || !si.SvcPanelTunnel {
 		alertMode = 1
 	} else if si.TempC >= 46 {
 		alertMode = 2
@@ -432,11 +439,21 @@ func (a *App) drawHUD() {
 		ar := Rect{32, yOff, a.fb.Width - 64, 58}
 		DrawText(c, ar.X+26, ar.Y+36, fmt.Sprintf("Thermal Guard paused Docker (%.1f°C)", si.TempC), 18, true, color.RGBA{254, 205, 211, 255})
 		yOff += 74
+	} else if alertMode == 3 {
+		ar := Rect{32, yOff, a.fb.Width - 64, 58}
+		blinkA := uint8(110 + 145*(0.5+0.5*math.Sin(elapsed*4.5)))
+		drawDotAA(c, float64(ar.X+26), float64(ar.Y+29), 7, color.RGBA{244, 63, 94, blinkA})
+		DrawText(c, ar.X+46, ar.Y+36, "SD data drive missing — tap to fix", 18, true, color.RGBA{254, 205, 211, 255})
+		DrawText(c, ar.X+ar.W-76, ar.Y+36, "FIX ›", 18, true, ColRose)
+		a.addHit(ar, func() {
+			a.openStoragePage()
+		})
+		yOff += 74
 	}
 
 	// === HERO TELEMETRY PAIR: CPU & RAM (Ring + Rolling Sparkline) ===
 	pairW := (a.fb.Width - 82) / 2
-	pairH := 204
+	pairH := 196
 	cpuCol := bootCyan
 	if a.dispCPU >= 75 {
 		cpuCol = ColRose
@@ -453,11 +470,11 @@ func (a *App) drawHUD() {
 	if si.PowerFreqMHz >= 1430 {
 		cpuClkCol = ColAmber
 	}
-	DrawText(c, 58+44, yOff+42, "· "+cpuClkTxt, 15, true, cpuClkCol)
-	DrawText(c, 58, yOff+72, "Load "+firstNonEmpty(si.LoadAvg, "—"), 17, false, ColDim)
-	DrawRingGauge(c, float64(32+pairW-58), float64(yOff+56), 34, 7.5, a.dispCPU/100.0, ogTrack, cpuCol)
-	DrawTextCenter(c, 32+pairW-58, yOff+62, fmt.Sprintf("%.0f%%", a.dispCPU), 18, true, ColText)
-	DrawSparkline(c, 56, yOff+110, pairW-48, 70, a.cpuHist, cpuCol)
+	DrawText(c, 58+44, yOff+40, "· "+cpuClkTxt, 15, true, cpuClkCol)
+	DrawText(c, 58, yOff+70, "Load "+firstNonEmpty(si.LoadAvg, "—"), 17, false, ColDim)
+	DrawRingGauge(c, float64(32+pairW-58), float64(yOff+54), 34, 7.5, a.dispCPU/100.0, ogTrack, cpuCol)
+	DrawTextCenter(c, 32+pairW-58, yOff+60, fmt.Sprintf("%.0f%%", a.dispCPU), 18, true, ColText)
+	DrawSparkline(c, 56, yOff+106, pairW-48, 66, a.cpuHist, cpuCol)
 
 	ramCol := ColCyan
 	if a.dispRAM >= 80 {
@@ -474,23 +491,24 @@ func (a *App) drawHUD() {
 	if si.PowerMifMHz >= 666 {
 		ramClkCol = bootEmerald
 	}
-	DrawText(c, rx+26+46, yOff+42, "· "+ramClkTxt, 15, true, ramClkCol)
-	DrawText(c, rx+26, yOff+72, fmt.Sprintf("%d/%dM", si.MemUsedMB, si.MemTotalMB), 17, false, ColDim)
-	DrawRingGauge(c, float64(rx+pairW-58), float64(yOff+56), 34, 7.5, a.dispRAM/100.0, ogTrack, ramCol)
-	DrawTextCenter(c, rx+pairW-58, yOff+62, fmt.Sprintf("%.0f%%", a.dispRAM), 18, true, ColText)
-	DrawSparkline(c, rx+24, yOff+110, pairW-48, 70, a.ramHist, ramCol)
+	DrawText(c, rx+26+46, yOff+40, "· "+ramClkTxt, 15, true, ramClkCol)
+	DrawText(c, rx+26, yOff+70, fmt.Sprintf("%d/%dM", si.MemUsedMB, si.MemTotalMB), 17, false, ColDim)
+	DrawRingGauge(c, float64(rx+pairW-58), float64(yOff+54), 34, 7.5, a.dispRAM/100.0, ogTrack, ramCol)
+	DrawTextCenter(c, rx+pairW-58, yOff+60, fmt.Sprintf("%.0f%%", a.dispRAM), 18, true, ColText)
+	DrawSparkline(c, rx+24, yOff+106, pairW-48, 66, a.ramHist, ramCol)
 
-	// === UNIFIED DUAL-METRIC STRIP: ZRAM | STORAGE ===
-	sy := yOff + pairH + 20
+	// === UNIFIED DUAL-METRIC STRIP: ZRAM | INTERNAL / ===
+	sy := yOff + pairH + 16
 	halfInner := (a.fb.Width - 112) / 2
 	// ZRAM dynamic values
 	zStr := fmt.Sprintf("%.0f%%", a.dispZRAM)
-	DrawText(c, 58+halfInner-MeasureText(zStr, 16, true)-14, sy+38, zStr, 16, true, bootEmerald)
-	DrawProgressBar(c, 58, sy+52, halfInner-14, 10, a.dispZRAM/100.0, bootEmerald)
-	DrawText(c, 58, sy+88, fmt.Sprintf("%d MB · LZO active", si.SwapUsedMB), 16, false, ColDim)
+	DrawText(c, 58+halfInner-MeasureText(zStr, 16, true)-14, sy+34, zStr, 16, true, bootEmerald)
+	DrawProgressBar(c, 58, sy+48, halfInner-14, 9, a.dispZRAM/100.0, bootEmerald)
+	DrawText(c, 58, sy+82, fmt.Sprintf("%d MB · LZO active", si.SwapUsedMB), 15, false, ColDim)
 
-	// STORAGE dynamic values (tappable -> Safe Disk Clean confirmation)
+	// INTERNAL / dynamic values (tappable -> Safe Disk Clean confirmation)
 	dkCol := bootEmerald
+	intFreeGB := math.Max(0, si.DiskTotGB-si.DiskUsedGB)
 	if a.dispDisk >= 85 {
 		dkCol = ColRose
 	} else if a.dispDisk >= 65 {
@@ -498,11 +516,11 @@ func (a *App) drawHUD() {
 	}
 	sx2 := a.fb.Width/2 + 24
 	dStr := fmt.Sprintf("%.0f%%", a.dispDisk)
-	DrawText(c, a.fb.Width-58-MeasureText(dStr, 16, true), sy+38, dStr, 16, true, dkCol)
-	DrawProgressBar(c, sx2, sy+52, a.fb.Width-58-sx2, 10, a.dispDisk/100.0, dkCol)
-	DrawText(c, sx2, sy+88, fmt.Sprintf("%.1fG free · Clean ›", math.Max(0, si.DiskTotGB-si.DiskUsedGB)), 16, false, dkCol)
-	a.addHit(Rect{a.fb.Width / 2, sy, a.fb.Width/2 - 32, 112}, func() {
-		a.showConfirm("Safe Disk Cleanup", "Clears /var/cache/apk/* and /tmp files older than 24h.\nDocker volumes, databases & configs stay untouched.", "Clean Now", false, func() {
+	DrawText(c, a.fb.Width-58-MeasureText(dStr, 16, true), sy+34, dStr, 16, true, dkCol)
+	DrawProgressBar(c, sx2, sy+48, a.fb.Width-58-sx2, 9, a.dispDisk/100.0, dkCol)
+	DrawText(c, sx2, sy+82, truncateText(fmt.Sprintf("%.1fG free / %.1fG · Clean ›", intFreeGB, si.DiskTotGB), a.fb.Width-58-sx2, 15, false), 15, false, dkCol)
+	a.addHit(Rect{a.fb.Width / 2, sy, a.fb.Width/2 - 32, 102}, func() {
+		a.showConfirm("Safe Disk Cleanup", "Clears /var/cache/apk/* and /tmp files older than 24h.\nDocker volumes, DBs & configs stay untouched.", "Clean Now", false, func() {
 			_, msg := QuickCleanSafe()
 			a.mu.Lock()
 			a.info = ReadFastSysInfo(a.info)
@@ -513,9 +531,46 @@ func (a *App) drawHUD() {
 		})
 	})
 
+	// === DEDICATED SD CARD STORAGE STRIP (tappable -> PageStorage) ===
+	sdy := sy + 118
+	sdBadge := "OFF"
+	sdCol := ColMuted
+	sdBg := color.RGBA{148, 163, 184, 24}
+	sdRight := "Not set · Setup ›"
+	sdFoot := "Insert microSD card to offload Docker, sites & backups"
+	sdBarVal := 0.0
+	if si.SDDegraded {
+		sdBadge, sdCol, sdBg = "MISSING", ColRose, color.RGBA{244, 63, 94, 42}
+		sdRight = "FIX ›"
+		sdFoot = "SD data drive unmounted — tap to retry or inspect"
+	} else if si.SDMounted && si.SDTotGB > 0 {
+		sdFreeGB := math.Max(0, si.SDTotGB-si.SDUsedGB)
+		sdBadge = strings.ToUpper(firstNonEmpty(si.SDFSType, "EXT4"))
+		sdBarVal = a.dispSD / 100.0
+		sdCol, sdBg = bootEmerald, color.RGBA{16, 185, 129, 32}
+		if a.dispSD >= 90 {
+			sdCol, sdBg = ColRose, color.RGBA{244, 63, 94, 38}
+		} else if a.dispSD >= 75 {
+			sdCol, sdBg = ColAmber, color.RGBA{245, 158, 11, 34}
+		}
+		sdRight = fmt.Sprintf("%.0f%%  ·  %.1fG free ›", a.dispSD, sdFreeGB)
+		sdFoot = fmt.Sprintf("%.1f / %.1f GB used  ·  %d routed  ·  Tap to manage", si.SDUsedGB, si.SDTotGB, si.SDActiveTargets)
+	} else if si.SDRawAvail {
+		sdBadge, sdCol, sdBg = "NEW SD", bootCyan, color.RGBA{34, 211, 238, 36}
+		sdRight = fmt.Sprintf("%.1fG raw · Setup ›", si.SDRawGB)
+		sdFoot = "MicroSD card detected — tap to format or adopt"
+	}
+	DrawPill(c, 148, sdy+13, sdBadge, 11, sdCol, sdBg, color.RGBA{sdCol.R, sdCol.G, sdCol.B, 96})
+	DrawText(c, a.fb.Width-58-MeasureText(sdRight, 16, true), sdy+33, sdRight, 16, true, sdCol)
+	DrawProgressBar(c, 58, sdy+47, a.fb.Width-116, 9, sdBarVal, sdCol)
+	DrawText(c, 58, sdy+73, truncateText(sdFoot, a.fb.Width-116, 14, false), 14, false, ColDim)
+	a.addHit(Rect{32, sdy, a.fb.Width - 64, 84}, func() {
+		a.openStoragePage()
+	})
+
 	// === GATEWAY TOPOLOGY CARD (animated WAN -> CF TUNNEL -> J5 flow!) ===
-	gy := sy + 132
-	gh := 248
+	gy := sdy + 100
+	gh := 236
 
 	tunnelOk := si.SvcPanelTunnel && si.SvcAppsTunnel
 	flowCol := bootCyan
@@ -525,10 +580,10 @@ func (a *App) drawHUD() {
 		pillFg, pillBg, pillBd = color.RGBA{253, 164, 175, 255}, color.RGBA{244, 63, 94, 42}, color.RGBA{244, 63, 94, 120}
 	}
 
-	pillW := DrawPill(c, a.fb.Width/2-74, gy+19, "● CF TUNNEL", 14, pillFg, pillBg, pillBd)
+	pillW := DrawPill(c, a.fb.Width/2-74, gy+17, "● CF TUNNEL", 14, pillFg, pillBg, pillBd)
 
 	// Rails + traveling data pulse dots
-	railY := gy + 36
+	railY := gy + 34
 	r1x0, r1x1 := 112, a.fb.Width/2-88
 	r2x0, r2x1 := a.fb.Width/2-74+pillW+14, a.fb.Width-102
 	FillRoundRect(c, r1x0, railY, max(10, r1x1-r1x0), 2, 1, color.RGBA{255, 255, 255, 32})
@@ -556,15 +611,15 @@ func (a *App) drawHUD() {
 		{lanVal, ColMuted},
 	}
 	for i, rw := range rows {
-		ry := gy + 104 + i*52
+		ry := gy + 98 + i*48
 		disp := truncateText(rw.val, 440, 18, i == 0)
 		vw := MeasureText(disp, 18, i == 0)
 		DrawText(c, a.fb.Width-58-vw, ry, disp, 18, i == 0, rw.col)
 	}
 
 	// === 3-CHIP FOOTER SNAPSHOT / SLEEP ACTION ===
-	fy := gy + gh + 20
-	if fy+90 < a.fb.Height-136 {
+	fy := gy + gh + 16
+	if fy+88 < a.fb.Height-124 {
 		cw := (a.fb.Width - 88) / 3
 		DrawTextCenter(c, 32+cw/2, fy+38, fmt.Sprintf("%d Site%s", si.SitesCount, boolLabel(si.SitesCount == 1, "", "s")), 22, true, ColCyan)
 		dLbl := fmt.Sprintf("%d Live", si.ContainersCount)
@@ -925,11 +980,12 @@ func (a *App) drawSystemPage() {
 		})
 	})
 
-	// Setup Wizard + Preview Boot Anim buttons
+	// Setup Wizard + Preview Boot Anim + Updates (3-chip row)
 	halfW := (a.fb.Width - 82) / 2
-	wizBtn := Rect{X: 32, Y: 900, W: halfW, H: 66}
+	triW := (a.fb.Width - 88) / 3
+	wizBtn := Rect{X: 32, Y: 900, W: triW, H: 66}
 	DrawGlassCard(c, wizBtn.X, wizBtn.Y, wizBtn.W, wizBtn.H, 18, ogCardFill, ogCardBorder)
-	DrawTextCenter(c, wizBtn.X+wizBtn.W/2, wizBtn.Y+41, "Setup Wizard", 19, true, ColMuted)
+	DrawTextCenter(c, wizBtn.X+wizBtn.W/2, wizBtn.Y+41, "Setup Wizard", 17, true, ColMuted)
 	a.addHit(wizBtn, func() {
 		a.showConfirm("Replay Setup Wizard?", "Runs onboarding Steps 1–3 again. Does not erase sites, apps, or tunnels.", "Start Wizard", false, func() {
 			a.mu.Lock()
@@ -939,9 +995,9 @@ func (a *App) drawSystemPage() {
 		})
 	})
 
-	animBtn := Rect{X: 32 + halfW + 18, Y: 900, W: halfW, H: 66}
-	DrawGlassCard(c, animBtn.X, animBtn.Y, animBtn.W, animBtn.H, 18, ogAccentFill, ogAccentBd)
-	DrawTextCenter(c, animBtn.X+animBtn.W/2, animBtn.Y+41, "Preview Boot Anim", 19, true, bootCyan)
+	animBtn := Rect{X: 32 + triW + 12, Y: 900, W: triW, H: 66}
+	DrawGlassCard(c, animBtn.X, animBtn.Y, animBtn.W, animBtn.H, 18, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, animBtn.X+animBtn.W/2, animBtn.Y+41, "Boot Anim", 17, true, ColText)
 	a.addHit(animBtn, func() {
 		RunBootAnim(a.fb, true)
 		a.mu.Lock()
@@ -950,29 +1006,43 @@ func (a *App) drawSystemPage() {
 		a.mu.Unlock()
 	})
 
-	// Smart Battery Care card
-	bcCard := Rect{X: 32, Y: 984, W: a.fb.Width - 64, H: 102}
+	updBtn := Rect{X: 32 + 2*(triW+12), Y: 900, W: triW, H: 66}
+	updFill, updBd, updFg := ogAccentFill, ogAccentBd, bootCyan
+	updLbl := "Updates"
+	if a.info.OTAAvailable {
+		updFill, updBd, updFg = color.RGBA{16, 185, 129, 34}, color.RGBA{52, 211, 153, 128}, bootEmerald
+		updLbl = "● Update!"
+	}
+	DrawGlassCard(c, updBtn.X, updBtn.Y, updBtn.W, updBtn.H, 18, updFill, updBd)
+	DrawTextCenter(c, updBtn.X+updBtn.W/2, updBtn.Y+41, updLbl, 17, true, updFg)
+	a.addHit(updBtn, func() {
+		a.openUpdatesPage()
+	})
+
+	// Smart Battery Care + Storage split row (zero vertical shift above nav bar)
+	bcCard := Rect{X: 32, Y: 984, W: halfW, H: 102}
 	DrawGlassCard(c, bcCard.X, bcCard.Y, bcCard.W, bcCard.H, 24, ogAccentFill, ogAccentBd)
 	bcMode := strings.ToUpper(firstNonEmpty(a.info.BCMode, "auto"))
 	bcEff := strings.ToUpper(firstNonEmpty(a.info.BCEff, "pocket"))
-	bcPillLbl := bcMode + " · " + bcEff
+	bcPillLbl := bcMode
 	bcPillCol, bcPillBg := bootCyan, color.RGBA{34, 211, 238, 28}
 	if a.info.BCSlate {
-		bcPillLbl = "SERVER · HOLD"
+		bcPillLbl = "HOLD"
 		bcPillCol, bcPillBg = bootEmerald, color.RGBA{16, 185, 129, 32}
 	} else if bcEff == "SERVER" {
+		bcPillLbl = "SERVER"
 		bcPillCol, bcPillBg = bootEmerald, color.RGBA{16, 185, 129, 28}
 	}
-	DrawText(c, bcCard.X+26, bcCard.Y+42, "Battery Care", 21, true, ColText)
-	pw := MeasureText(bcPillLbl, 14, true) + 24
-	DrawPill(c, bcCard.X+bcCard.W-26-pw, bcCard.Y+18, bcPillLbl, 14, bcPillCol, bcPillBg, color.RGBA{bcPillCol.R, bcPillCol.G, bcPillCol.B, 96})
-	bcSub := fmt.Sprintf("%d%% · %s · Tap to configure ›", a.info.BatPct, fmtDurShort(a.info.BCPlugSecs))
+	DrawText(c, bcCard.X+20, bcCard.Y+44, "Battery Care", 19, true, ColText)
+	pw := MeasureText(bcPillLbl, 12, true) + 18
+	DrawPill(c, bcCard.X+bcCard.W-18-pw, bcCard.Y+16, bcPillLbl, 12, bcPillCol, bcPillBg, color.RGBA{bcPillCol.R, bcPillCol.G, bcPillCol.B, 96})
+	bcSub := fmt.Sprintf("%d%% · %s ›", a.info.BatPct, fmtDurShort(a.info.BCPlugSecs))
 	if !a.info.Plugged {
-		bcSub = fmt.Sprintf("%d%% · Unplugged %s · Tap to configure ›", a.info.BatPct, fmtDurShort(a.info.BCUnplugSecs))
+		bcSub = fmt.Sprintf("%d%% · Unplug %s ›", a.info.BatPct, fmtDurShort(a.info.BCUnplugSecs))
 	} else if a.info.BCSlate {
-		bcSub = fmt.Sprintf("%d%% · Charging paused (Server Care) ›", a.info.BatPct)
+		bcSub = fmt.Sprintf("%d%% · Charge paused ›", a.info.BatPct)
 	}
-	DrawText(c, bcCard.X+26, bcCard.Y+78, truncateText(bcSub, bcCard.W-52, 16, false), 16, false, ColMuted)
+	DrawText(c, bcCard.X+20, bcCard.Y+78, truncateText(bcSub, bcCard.W-36, 15, false), 15, false, ColMuted)
 	a.addHit(bcCard, func() {
 		cfg := LoadBatteryCareConf()
 		a.mu.Lock()
@@ -983,7 +1053,34 @@ func (a *App) drawSystemPage() {
 		a.kickRender()
 	})
 
-	DrawTextCenter(c, a.fb.Width/2, 1106, "Kernel "+a.info.Kernel+"  •  SM-G570F  •  PortixOS 1.0", 15, false, ColDim)
+	stCard := Rect{X: 32 + halfW + 18, Y: 984, W: halfW, H: 102}
+	stFill, stBd := ogAccentFill, ogAccentBd
+	stPillLbl, stPillCol, stPillBg := "INT ONLY", ColMuted, color.RGBA{148, 163, 184, 24}
+	stSub := fmt.Sprintf("Int %.1fG free ›", math.Max(0, a.info.DiskTotGB-a.info.DiskUsedGB))
+	if a.info.SDDegraded {
+		stFill, stBd = ogErrFill, ogErrBd
+		stPillLbl, stPillCol, stPillBg = "MISSING", ColRose, color.RGBA{244, 63, 94, 42}
+		stSub = "SD missing · Fix ›"
+	} else if a.info.SDMounted && a.info.SDTotGB > 0 {
+		sdFree := math.Max(0, a.info.SDTotGB-a.info.SDUsedGB)
+		stPillLbl = fmt.Sprintf("SD %.0fG", sdFree)
+		stPillCol, stPillBg = bootEmerald, color.RGBA{16, 185, 129, 32}
+		stSub = fmt.Sprintf("%d routed · Configure ›", a.info.SDActiveTargets)
+	} else if a.info.SDRawAvail {
+		stPillLbl = "NEW SD"
+		stPillCol, stPillBg = bootCyan, color.RGBA{34, 211, 238, 36}
+		stSub = fmt.Sprintf("%.1fG card detected ›", a.info.SDRawGB)
+	}
+	DrawGlassCard(c, stCard.X, stCard.Y, stCard.W, stCard.H, 24, stFill, stBd)
+	DrawText(c, stCard.X+20, stCard.Y+44, "Storage", 19, true, ColText)
+	spw := MeasureText(stPillLbl, 12, true) + 18
+	DrawPill(c, stCard.X+stCard.W-18-spw, stCard.Y+16, stPillLbl, 12, stPillCol, stPillBg, color.RGBA{stPillCol.R, stPillCol.G, stPillCol.B, 96})
+	DrawText(c, stCard.X+20, stCard.Y+78, truncateText(stSub, stCard.W-36, 15, false), 15, false, ColMuted)
+	a.addHit(stCard, func() {
+		a.openStoragePage()
+	})
+
+	DrawTextCenter(c, a.fb.Width/2, 1106, "Kernel "+a.info.Kernel+"  •  SM-G570F  •  PortixOS "+firstNonEmpty(a.info.OSVersion, "v1.1.0"), 15, false, ColDim)
 	DrawTextCenter(c, a.fb.Width/2, 1130, "by Muhammed Hashir M  •  hashir.one", 14, false, ColMuted)
 }
 
@@ -1175,6 +1272,590 @@ func (a *App) drawBatteryCarePage() {
 
 	DrawTextCenter(c, a.fb.Width/2, 1026, "Uses reversible Samsung batt_slate_mode · USB stays online", 15, false, ColDim)
 	DrawTextCenter(c, a.fb.Width/2, 1054, "2-min unplug grace avoids resetting timers on cable swaps", 15, false, ColDim)
+}
+
+func (a *App) openStoragePage() {
+	a.mu.Lock()
+	a.page = PageStorage
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+	a.refreshStorageAsync()
+}
+
+func (a *App) refreshStorageAsync() {
+	go func() {
+		st, stErr := ReadDetailedStorageStatus()
+		devs, _ := ScanStorageDevices()
+		info := ReadFastSysInfo(a.info)
+		a.mu.Lock()
+		a.info = info
+		if stErr == nil {
+			a.stStatus = st
+		} else if !a.stBusy {
+			a.stMsg = truncateText(stErr.Error(), 540, 15, false)
+		}
+		a.stDevices = devs
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) runStorageOp(busyMsg, okMsg string, fn func() error) {
+	a.mu.Lock()
+	if a.stBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.stBusy = true
+	a.stMsg = busyMsg
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+
+	go func() {
+		err := fn()
+		st, stErr := ReadDetailedStorageStatus()
+		devs, _ := ScanStorageDevices()
+		info := RefreshSlowSysInfo(a.info)
+		a.mu.Lock()
+		a.stBusy = false
+		a.info = info
+		if stErr == nil {
+			a.stStatus = st
+		}
+		a.stDevices = devs
+		if err != nil {
+			a.stMsg = truncateText(err.Error(), 540, 15, false)
+			a.setToastLocked(truncateText(err.Error(), 340, 16, false), true)
+		} else {
+			a.stMsg = okMsg
+			a.setToastLocked(okMsg, false)
+		}
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) drawStoragePage() {
+	c := a.fb.Canvas
+	si := a.info
+	st := a.stStatus
+	devs := a.stDevices
+	busy := a.stBusy
+
+	backBtn := Rect{X: 32, Y: 78, W: 112, H: 46}
+	DrawGlassCard(c, backBtn.X, backBtn.Y, backBtn.W, backBtn.H, 16, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, backBtn.X+backBtn.W/2, backBtn.Y+30, "‹ Back", 18, true, ColText)
+	a.addHit(backBtn, func() {
+		a.mu.Lock()
+		a.page = PageSystem
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	})
+	DrawText(c, 162, 112, "Storage", 30, true, ColText)
+
+	refBtn := Rect{X: a.fb.Width - 154, Y: 78, W: 122, H: 46}
+	DrawGlassCard(c, refBtn.X, refBtn.Y, refBtn.W, refBtn.H, 16, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, boolLabel(busy, "Busy...", "Refresh"), 17, true, ColText)
+	if !busy {
+		a.addHit(refBtn, func() {
+			a.refreshStorageAsync()
+		})
+	}
+
+	// Hero dual-drive card: Internal eMMC | SD Data Drive
+	DrawGlassCard(c, 32, 142, a.fb.Width-64, 150, 26, ogAccentFill, ogAccentBd)
+	halfIn := (a.fb.Width - 124) / 2
+	intTot := math.Max(0.1, si.DiskTotGB)
+	intFree := math.Max(0, si.DiskTotGB-si.DiskUsedGB)
+	intPct := si.DiskUsedGB / intTot
+	intCol := bootEmerald
+	if intPct >= 0.85 {
+		intCol = ColRose
+	} else if intPct >= 0.65 {
+		intCol = ColAmber
+	}
+	DrawText(c, 56, 178, "INTERNAL /", 14, true, ColMuted)
+	DrawText(c, 56, 214, fmt.Sprintf("%.1f GB free", intFree), 22, true, ColText)
+	DrawProgressBar(c, 56, 232, halfIn-8, 10, intPct, intCol)
+	DrawText(c, 56, 268, fmt.Sprintf("%.1f / %.1f GB · OS & zram", si.DiskUsedGB, si.DiskTotGB), 14, false, ColDim)
+
+	FillRoundRect(c, a.fb.Width/2, 166, 1, 104, 0, ogDivider)
+
+	rx := a.fb.Width/2 + 24
+	sdTitle := "SD DATA DRIVE"
+	sdVal := "Not Configured"
+	sdPct := 0.0
+	sdCol := ColMuted
+	sdHint := "Insert 32GB microSD"
+	if si.SDDegraded {
+		sdVal, sdCol, sdHint = "MISSING", ColRose, "Services protected"
+	} else if si.SDMounted && si.SDTotGB > 0 {
+		sdFree := math.Max(0, si.SDTotGB-si.SDUsedGB)
+		sdPct = si.SDUsedGB / si.SDTotGB
+		sdCol = bootEmerald
+		if sdPct >= 0.90 {
+			sdCol = ColRose
+		} else if sdPct >= 0.75 {
+			sdCol = ColAmber
+		}
+		sdVal = fmt.Sprintf("%.1f GB free", sdFree)
+		sdHint = fmt.Sprintf("%.1f/%.1fG · %s", si.SDUsedGB, si.SDTotGB, strings.ToUpper(firstNonEmpty(si.SDFSType, "ext4")))
+	} else if si.SDRawAvail {
+		sdVal, sdCol = fmt.Sprintf("%.1f GB raw", si.SDRawGB), bootCyan
+		sdHint = "Ready to format / use"
+	}
+	DrawText(c, rx, 178, sdTitle, 14, true, ColMuted)
+	DrawText(c, rx, 214, truncateText(sdVal, halfIn, 22, true), 22, true, sdCol)
+	DrawProgressBar(c, rx, 232, halfIn-12, 10, sdPct, sdCol)
+	DrawText(c, rx, 268, truncateText(sdHint, halfIn-8, 14, false), 14, false, ColDim)
+
+	// Setup / Status strip (y=308..410)
+	stripRect := Rect{X: 32, Y: 308, W: a.fb.Width - 64, H: 102}
+	if busy {
+		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogAccentFill, ogAccentBd)
+		DrawText(c, stripRect.X+24, stripRect.Y+42, "Working on storage...", 19, true, bootCyan)
+		DrawText(c, stripRect.X+24, stripRect.Y+74, truncateText(firstNonEmpty(a.stMsg, "Please wait — do not power off or eject card."), stripRect.W-48, 15, false), 15, false, ColMuted)
+	} else if si.SDDegraded {
+		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogErrFill, ogErrBd)
+		DrawText(c, stripRect.X+24, stripRect.Y+42, "SD drive unavailable", 19, true, ColRose)
+		DrawText(c, stripRect.X+24, stripRect.Y+74, "Reinsert card and retry mount.", 15, false, color.RGBA{254, 205, 211, 255})
+		retryBtn := Rect{X: stripRect.X + stripRect.W - 180, Y: stripRect.Y + 22, W: 158, H: 58}
+		FillRoundRect(c, retryBtn.X, retryBtn.Y, retryBtn.W, retryBtn.H, 16, bootCyan)
+		DrawTextCenter(c, retryBtn.X+retryBtn.W/2, retryBtn.Y+36, "Retry Mount", 17, true, color.RGBA{5, 7, 12, 255})
+		a.addHit(retryBtn, func() {
+			a.runStorageOp("Mounting SD data drive...", "Mount retry finished", RetryMountSD)
+		})
+	} else if si.SDState == "EJECTED" && !si.SDMounted {
+		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogCardFill, ogAccentBd)
+		DrawText(c, stripRect.X+24, stripRect.Y+42, "SD card safely ejected", 19, true, ColAmber)
+		DrawText(c, stripRect.X+24, stripRect.Y+74, "Safe to remove, or remount below.", 15, false, ColMuted)
+		remBtn := Rect{X: stripRect.X + stripRect.W - 166, Y: stripRect.Y + 22, W: 144, H: 58}
+		FillRoundRect(c, remBtn.X, remBtn.Y, remBtn.W, remBtn.H, 16, bootCyan)
+		DrawTextCenter(c, remBtn.X+remBtn.W/2, remBtn.Y+36, "Remount", 17, true, color.RGBA{5, 7, 12, 255})
+		a.addHit(remBtn, func() {
+			a.runStorageOp("Remounting SD data drive...", "SD card remounted!", RetryMountSD)
+		})
+	} else if !si.SDEnabled && len(devs) > 0 {
+		dev := devs[0]
+		devGB := float64(dev.SizeBytes) / (1 << 30)
+		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogCardFill, ogAccentBd)
+		DrawText(c, stripRect.X+22, stripRect.Y+36, truncateText(fmt.Sprintf("%s · %.1fG (%s)", dev.Dev, devGB, firstNonEmpty(dev.FSType, "raw")), 310, 17, true), 17, true, ColText)
+		DrawText(c, stripRect.X+22, stripRect.Y+68, truncateText(firstNonEmpty(dev.Model, "External microSD"), 300, 14, false), 14, false, ColMuted)
+
+		fmtBtn := Rect{X: stripRect.X + stripRect.W - 166, Y: stripRect.Y + 20, W: 146, H: 62}
+		DrawGlassCard(c, fmtBtn.X, fmtBtn.Y, fmtBtn.W, fmtBtn.H, 16, color.RGBA{58, 16, 30, 230}, color.RGBA{244, 63, 94, 130})
+		DrawTextCenter(c, fmtBtn.X+fmtBtn.W/2, fmtBtn.Y+38, "Format ext4", 16, true, color.RGBA{254, 205, 211, 255})
+		targetDev := dev.Dev
+		targetDisk := dev.Disk
+		a.addHit(fmtBtn, func() {
+			a.showConfirm("Erase & Format SD Card?", fmt.Sprintf("Device: %s (%.1f GB)\nALL files on this microSD card will be permanently erased.\n\nInternal eMMC (mmcblk0) is protected.", targetDisk, devGB), "Continue", true, func() {
+				a.showConfirm("Final Erase Confirmation", fmt.Sprintf("Format %s as ext4 (PORTIX_DATA)?\nThis cannot be undone.", targetDisk), "Erase & Format", true, func() {
+					a.runStorageOp("Formatting "+targetDisk+" as ext4...", "SD card formatted & mounted!", func() error {
+						return FormatSDCard(targetDisk)
+					})
+				})
+			})
+		})
+
+		if dev.UUID != "" && dev.FSType != "" {
+			useBtn := Rect{X: fmtBtn.X - 134, Y: stripRect.Y + 20, W: 122, H: 62}
+			FillRoundRect(c, useBtn.X, useBtn.Y, useBtn.W, useBtn.H, 16, bootCyan)
+			DrawTextCenter(c, useBtn.X+useBtn.W/2, useBtn.Y+38, "Use As-Is", 16, true, color.RGBA{5, 7, 12, 255})
+			a.addHit(useBtn, func() {
+				a.showConfirm("Adopt Existing Drive?", fmt.Sprintf("Mount %s (%s) at /mnt/portix-data without erasing files?", targetDev, dev.FSType), "Adopt Drive", false, func() {
+					a.runStorageOp("Adopting "+targetDev+"...", "Data drive mounted!", func() error {
+						return AdoptSDCard(targetDev)
+					})
+				})
+			})
+		}
+	} else {
+		DrawGlassCard(c, stripRect.X, stripRect.Y, stripRect.W, stripRect.H, 22, ogCardFill, ogCardBorder)
+		if si.SDMounted {
+			uuidShort := st.UUID
+			if len(uuidShort) > 16 {
+				uuidShort = uuidShort[:16] + "…"
+			}
+			line1 := fmt.Sprintf("UUID %s · %s · %s", firstNonEmpty(uuidShort, "pinned"), firstNonEmpty(st.Label, si.SDLabel), boolLabel(st.ReadOnly, "READ-ONLY", "Healthy"))
+			DrawText(c, stripRect.X+24, stripRect.Y+42, truncateText(line1, stripRect.W-48, 17, true), 17, true, boolLabelCol(st.ReadOnly, ColAmber, bootEmerald))
+			DrawText(c, stripRect.X+24, stripRect.Y+74, truncateText(firstNonEmpty(a.stMsg, "Tap any category below to migrate data safely."), stripRect.W-48, 15, false), 15, false, ColMuted)
+		} else {
+			DrawText(c, stripRect.X+24, stripRect.Y+42, "Internal eMMC mode", 18, true, ColText)
+			DrawText(c, stripRect.X+24, stripRect.Y+74, truncateText(firstNonEmpty(a.stMsg, "Insert a microSD card and tap Refresh to configure."), stripRect.W-48, 15, false), 15, false, ColMuted)
+		}
+	}
+
+	// Category routing rows (y=456..954)
+	DrawText(c, 36, 438, "DATA CATEGORIES  ·  TAP TO ROUTE & MIGRATE", 13, true, ColMuted)
+	cats := st.Categories
+	if len(cats) == 0 {
+		cfg := LoadStorageConf()
+		defaults := []struct {
+			k, l, p string
+			px      bool
+		}{
+			{"docker", "Docker", "/var/lib/docker", true},
+			{"sites", "Websites", "/var/www", true},
+			{"backups", "Backups", "/var/backups/portixos", false},
+			{"mysql", "MariaDB", "/var/lib/mysql", true},
+			{"apps", "Apps & Workers", "/var/lib/portix/apps", true},
+		}
+		for _, d := range defaults {
+			cats = append(cats, StorageCategoryInfo{
+				Key: d.k, Label: d.l, Path: d.p, Target: cfg.Targets[d.k], RequiresPOSIX: d.px,
+			})
+		}
+	}
+	for i, cat := range cats {
+		if i >= 5 {
+			break
+		}
+		ry := 456 + i*102
+		r := Rect{X: 32, Y: ry, W: a.fb.Width - 64, H: 90}
+		isSD := cat.Target == "sd"
+		fill, bd := ogCardFill, ogCardBorder
+		pillTxt, pillCol, pillBg := "INTERNAL", ColMuted, color.RGBA{148, 163, 184, 24}
+		if isSD && cat.Mounted {
+			fill, bd = ogAccentFill, ogAccentBd
+			pillTxt, pillCol, pillBg = "SD CARD", bootEmerald, color.RGBA{16, 185, 129, 32}
+		} else if isSD && !cat.Mounted {
+			fill, bd = ogErrFill, ogErrBd
+			pillTxt, pillCol, pillBg = "SD OFF", ColRose, color.RGBA{244, 63, 94, 38}
+		}
+		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 20, fill, bd)
+		DrawText(c, r.X+22, r.Y+38, cat.Label, 20, true, ColText)
+		sub := cat.Path
+		if cat.SizeKB > 0 {
+			sub += "  ·  " + formatKBCompact(cat.SizeKB)
+		}
+		if cat.HasOld && cat.OldKB > 0 {
+			sub += "  ·  old " + formatKBCompact(cat.OldKB)
+		}
+		DrawText(c, r.X+22, r.Y+68, truncateText(sub, r.W-180, 15, false), 15, false, ColDim)
+		pW := MeasureText(pillTxt, 13, true) + 22
+		DrawPill(c, r.X+r.W-20-pW, r.Y+28, pillTxt, 13, pillCol, pillBg, color.RGBA{pillCol.R, pillCol.G, pillCol.B, 96})
+
+		if !busy {
+			cc := cat
+			nextTgt := "sd"
+			nextLbl := "SD Card"
+			if isSD {
+				nextTgt = "internal"
+				nextLbl = "Internal eMMC"
+			}
+			a.addHit(r, func() {
+				if nextTgt == "sd" && !si.SDMounted {
+					a.setToast("Mount/format an SD data drive first", true)
+					return
+				}
+				warn := fmt.Sprintf("Moves %s (%s) to %s.\nAffected service briefly restarts.\nRollback copy is kept until you tap Clean Old.", cc.Label, cc.Path, nextLbl)
+				if cc.Key == "mysql" && nextTgt == "sd" {
+					warn += "\n\nNote: Pulling the SD card or losing power mid-write can corrupt MariaDB tables."
+				}
+				a.showConfirm("Move "+cc.Label+" → "+nextLbl+"?", warn, "Migrate Now", cc.Key == "mysql" && nextTgt == "sd", func() {
+					a.runStorageOp("Migrating "+cc.Label+" → "+nextLbl+"...", cc.Label+" moved to "+nextLbl, func() error {
+						return SetStorageTarget(cc.Key, nextTgt, true)
+					})
+				})
+			})
+		}
+	}
+
+	// Bottom 3-button action bar (y=974..1046)
+	btnW := (a.fb.Width - 88) / 3
+	moveBtn := Rect{X: 32, Y: 974, W: btnW, H: 72}
+	canMove := !busy && si.SDMounted && !st.ReadOnly
+	if canMove {
+		FillRoundRect(c, moveBtn.X, moveBtn.Y, moveBtn.W, moveBtn.H, 18, bootCyan)
+		DrawTextCenter(c, moveBtn.X+moveBtn.W/2, moveBtn.Y+43, "Move Safe → SD", 17, true, color.RGBA{5, 7, 12, 255})
+		a.addHit(moveBtn, func() {
+			a.showConfirm("Move Safe Data → SD?", "Migrates Docker, Websites, Backups & Apps to the SD card.\nMariaDB stays on internal eMMC (tap its row to move separately).\nRollback copies are kept until Clean Old.", "Migrate Safe", false, func() {
+				a.runStorageOp("Migrating safe categories → SD...", "Safe categories moved to SD!", func() error {
+					return SetStorageTarget("safe", "sd", true)
+				})
+			})
+		})
+	} else {
+		DrawGlassCard(c, moveBtn.X, moveBtn.Y, moveBtn.W, moveBtn.H, 18, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, moveBtn.X+moveBtn.W/2, moveBtn.Y+43, "Move Safe → SD", 17, true, ColDim)
+	}
+
+	oldKB := st.TotalOldKB()
+	cleanBtn := Rect{X: 32 + btnW + 12, Y: 974, W: btnW, H: 72}
+	cleanLbl := "Clean Old"
+	if oldKB > 0 {
+		cleanLbl = "Clean " + formatKBCompact(oldKB)
+	}
+	if !busy && oldKB > 0 {
+		DrawGlassCard(c, cleanBtn.X, cleanBtn.Y, cleanBtn.W, cleanBtn.H, 18, color.RGBA{245, 158, 11, 34}, color.RGBA{245, 158, 11, 120})
+		DrawTextCenter(c, cleanBtn.X+cleanBtn.W/2, cleanBtn.Y+43, cleanLbl, 17, true, ColAmber)
+		a.addHit(cleanBtn, func() {
+			a.showConfirm("Delete Rollback Copies?", fmt.Sprintf("Deletes verified .pre-migrate copies (~%s) to free space immediately.\nOnly run after confirming your sites & Docker work normally.", formatKBCompact(oldKB)), "Free Space", true, func() {
+				a.runStorageOp("Cleaning rollback copies...", "Old copies removed!", func() error {
+					return CleanupOldStorage("all")
+				})
+			})
+		})
+	} else {
+		DrawGlassCard(c, cleanBtn.X, cleanBtn.Y, cleanBtn.W, cleanBtn.H, 18, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, cleanBtn.X+cleanBtn.W/2, cleanBtn.Y+43, cleanLbl, 17, true, ColDim)
+	}
+
+	ejectBtn := Rect{X: 32 + 2*(btnW+12), Y: 974, W: btnW, H: 72}
+	if !busy && si.SDMounted {
+		DrawGlassCard(c, ejectBtn.X, ejectBtn.Y, ejectBtn.W, ejectBtn.H, 18, ogErrFill, ogErrBd)
+		DrawTextCenter(c, ejectBtn.X+ejectBtn.W/2, ejectBtn.Y+43, "Safe Eject", 17, true, color.RGBA{254, 205, 211, 255})
+		a.addHit(ejectBtn, func() {
+			a.showConfirm("Safely Eject SD Card?", "Stops services routed to the SD card and unmounts /mnt/portix-data cleanly so you can remove the card.", "Stop & Eject", true, func() {
+				a.runStorageOp("Stopping services & unmounting...", "Safe to remove SD card", SafeEjectSD)
+			})
+		})
+	} else {
+		DrawGlassCard(c, ejectBtn.X, ejectBtn.Y, ejectBtn.W, ejectBtn.H, 18, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, ejectBtn.X+ejectBtn.W/2, ejectBtn.Y+43, "Safe Eject", 17, true, ColDim)
+	}
+
+	DrawTextCenter(c, a.fb.Width/2, 1076, "OS rootfs & zram0 swap stay on internal eMMC for safe boot", 15, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1102, "Bind mounts keep Web Panel, Nginx, Docker & MariaDB compatible", 15, false, ColDim)
+}
+
+func (a *App) openUpdatesPage() {
+	a.mu.Lock()
+	a.page = PageUpdates
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+	a.refreshOTAAsync()
+}
+
+func (a *App) refreshOTAAsync() {
+	go func() {
+		st, err := ReadDetailedOTAStatus()
+		info := ReadFastSysInfo(a.info)
+		a.mu.Lock()
+		a.info = info
+		if err == nil {
+			a.otaStatus = st
+		} else if !a.otaBusy {
+			a.otaMsg = truncateText(err.Error(), 540, 15, false)
+		}
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) runOTAOp(busyMsg, okMsg string, fn func() (OTAStatus, error)) {
+	a.mu.Lock()
+	if a.otaBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.otaBusy = true
+	a.otaMsg = busyMsg
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+
+	go func() {
+		st, err := fn()
+		if st.Version == "" {
+			if ref, rerr := ReadDetailedOTAStatus(); rerr == nil {
+				st = ref
+			}
+		}
+		info := ReadFastSysInfo(a.info)
+		a.mu.Lock()
+		a.otaBusy = false
+		a.info = info
+		if st.Version != "" {
+			a.otaStatus = st
+		}
+		if err != nil {
+			a.otaMsg = truncateText(err.Error(), 540, 15, false)
+			a.setToastLocked(truncateText(err.Error(), 340, 16, false), true)
+		} else {
+			a.otaMsg = okMsg
+			a.setToastLocked(okMsg, false)
+		}
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) drawUpdatesPage() {
+	c := a.fb.Canvas
+	si := a.info
+	st := a.otaStatus
+	busy := a.otaBusy
+
+	backBtn := Rect{X: 32, Y: 78, W: 112, H: 46}
+	DrawGlassCard(c, backBtn.X, backBtn.Y, backBtn.W, backBtn.H, 16, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, backBtn.X+backBtn.W/2, backBtn.Y+30, "‹ Back", 18, true, ColText)
+	a.addHit(backBtn, func() {
+		a.mu.Lock()
+		a.page = PageSystem
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	})
+	DrawText(c, 162, 112, "Updates", 30, true, ColText)
+
+	refBtn := Rect{X: a.fb.Width - 154, Y: 78, W: 122, H: 46}
+	DrawGlassCard(c, refBtn.X, refBtn.Y, refBtn.W, refBtn.H, 16, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, boolLabel(busy, "Busy...", "Refresh"), 17, true, ColText)
+	if !busy {
+		a.addHit(refBtn, func() {
+			a.refreshOTAAsync()
+		})
+	}
+
+	curVer := firstNonEmpty(st.Version, si.OSVersion, "v1.1.0")
+	latVer := firstNonEmpty(st.Latest, si.OTALatest, curVer)
+	avail := st.Available || si.OTAAvailable
+	channel := firstNonEmpty(st.Channel, "stable")
+
+	// Version Hero card (y=144..340)
+	heroFill, heroBd := ogAccentFill, ogAccentBd
+	badgeTxt, badgeCol, badgeBg := "UP TO DATE", bootEmerald, color.RGBA{16, 185, 129, 32}
+	if avail {
+		badgeTxt, badgeCol, badgeBg = "UPDATE READY", bootCyan, color.RGBA{34, 211, 238, 36}
+	}
+	DrawGlassCard(c, 32, 144, a.fb.Width-64, 196, 26, heroFill, heroBd)
+	DrawText(c, 58, 184, "INSTALLED", 14, true, ColMuted)
+	DrawText(c, 58, 232, curVer, 34, true, ColText)
+	bpW := MeasureText(badgeTxt, 13, true) + 22
+	DrawPill(c, a.fb.Width-58-bpW, 164, badgeTxt, 13, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
+
+	sigTxt, sigCol, sigBg := "NO PUBKEY", ColAmber, color.RGBA{245, 158, 11, 30}
+	if st.SigPinned {
+		sigTxt, sigCol, sigBg = "ED25519 OK", bootEmerald, color.RGBA{16, 185, 129, 28}
+	}
+	spW := MeasureText(sigTxt, 12, true) + 20
+	DrawPill(c, a.fb.Width-58-spW, 206, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
+
+	FillRoundRect(c, 58, 256, a.fb.Width-116, 1, 0, ogDivider)
+	DrawText(c, 58, 290, "Latest: "+latVer+"  ·  Channel: "+strings.ToUpper(channel), 17, false, ColMuted)
+	chk := firstNonEmpty(st.CheckedAt, "Not checked yet")
+	if len(chk) > 25 {
+		chk = chk[:25]
+	}
+	DrawText(c, 58, 318, truncateText("Last check: "+chk+"  ·  "+firstNonEmpty(st.Repo, "hashir-one/portix-os"), a.fb.Width-116, 14, false), 14, false, ColDim)
+
+	// Release Notes card (y=360..540)
+	DrawGlassCard(c, 32, 360, a.fb.Width-64, 180, 24, ogCardFill, ogCardBorder)
+	DrawText(c, 58, 398, "RELEASE NOTES", 14, true, ColMuted)
+	notes := firstNonEmpty(st.Notes, "Tap 'Check for Updates' to check GitHub Releases for a newer signed in-place PortixOS bundle. User data, Docker, MariaDB & SSH keys are never wiped.")
+	for i, wl := range wrapText(notes, a.fb.Width-116, 16, false, 4) {
+		DrawText(c, 58, 430+i*25, wl, 16, false, ColText)
+	}
+
+	// Channel selector card (y=560..672)
+	DrawGlassCard(c, 32, 560, a.fb.Width-64, 112, 22, ogCardFill, ogCardBorder)
+	DrawText(c, 58, 594, "RELEASE CHANNEL", 14, true, ColMuted)
+	chw := (a.fb.Width - 132) / 2
+	chs := []struct{ id, lbl string }{{"stable", "Stable"}, {"beta", "Beta (Pre-release)"}}
+	for i, ch := range chs {
+		r := Rect{X: 58 + i*(chw+16), Y: 606, W: chw, H: 48}
+		act := channel == ch.id
+		fill, bd, fg := color.RGBA{255, 255, 255, 10}, ogCardBorder, ColMuted
+		if act {
+			fill, bd, fg = ogAccentFill, ogAccentBd, bootCyan
+		}
+		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 14, fill, bd)
+		DrawTextCenter(c, r.X+r.W/2, r.Y+31, ch.lbl, 17, act, fg)
+		if !busy && !act {
+			cid := ch.id
+			a.addHit(r, func() {
+				a.runOTAOp("Switching channel to "+cid+"...", "Channel set to "+strings.ToUpper(cid), func() (OTAStatus, error) {
+					if err := SetOTAChannel(cid); err != nil {
+						return OTAStatus{}, err
+					}
+					return ReadDetailedOTAStatus()
+				})
+			})
+		}
+	}
+
+	// Status strip (y=692..778)
+	DrawGlassCard(c, 32, 692, a.fb.Width-64, 86, 20, ogCardFill, ogCardBorder)
+	sTitle := "Ready for in-place OTA check"
+	sCol := ColText
+	if busy {
+		sTitle, sCol = "OTA operation in progress...", bootCyan
+	} else if avail {
+		sTitle, sCol = "New update ready: "+latVer, bootEmerald
+	}
+	DrawText(c, 58, 728, sTitle, 18, true, sCol)
+	DrawText(c, 58, 756, truncateText(firstNonEmpty(a.otaMsg, "Signed with Ed25519 + SHA-256 · Automatic rollback on failure"), a.fb.Width-116, 14, false), 14, false, ColMuted)
+
+	// Action buttons
+	chkBtn := Rect{X: 32, Y: 800, W: a.fb.Width - 64, H: 74}
+	if !busy {
+		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 20, ogAccentFill, ogAccentBd)
+		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+45, "Check for Updates", 21, true, bootCyan)
+		a.addHit(chkBtn, func() {
+			a.runOTAOp("Checking GitHub Releases...", "Update check complete", CheckOTAUpdates)
+		})
+	} else {
+		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 20, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+45, "Checking...", 21, true, ColDim)
+	}
+
+	insBtn := Rect{X: 32, Y: 890, W: a.fb.Width - 64, H: 74}
+	if !busy && avail {
+		FillRoundRect(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, bootCyan)
+		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+45, "Install Update ("+latVer+")", 21, true, color.RGBA{5, 7, 12, 255})
+		a.addHit(insBtn, func() {
+			a.showConfirm("Install PortixOS "+latVer+"?", "Zero-wipe in-place OTA update.\nVerifies Ed25519 signature + SHA-256, checks script syntax, keeps a rollback snapshot, and never touches /var/www, Docker, DBs, or SSH keys.", "Install Now", false, func() {
+				a.runOTAOp("Downloading & installing "+latVer+"...", "Updated to "+latVer+"!", func() (OTAStatus, error) {
+					if err := ApplyOTAUpdate(); err != nil {
+						return OTAStatus{}, err
+					}
+					return ReadDetailedOTAStatus()
+				})
+			})
+		})
+	} else {
+		DrawGlassCard(c, insBtn.X, insBtn.Y, insBtn.W, insBtn.H, 20, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, insBtn.X+insBtn.W/2, insBtn.Y+45, boolLabel(busy, "Installing...", "No Update Pending"), 20, true, ColDim)
+	}
+
+	rbBtn := Rect{X: 32, Y: 980, W: a.fb.Width - 64, H: 68}
+	if !busy && st.HasRollback {
+		rbLbl := "Rollback to " + firstNonEmpty(st.RollbackVersion, "Previous")
+		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 20, ogErrFill, ogErrBd)
+		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+42, rbLbl, 19, true, color.RGBA{254, 205, 211, 255})
+		a.addHit(rbBtn, func() {
+			a.showConfirm("Rollback PortixOS?", "Restores previous OS binaries & scripts ("+firstNonEmpty(st.RollbackVersion, "snapshot")+").\nUser data & databases stay untouched.", "Rollback Now", true, func() {
+				a.runOTAOp("Rolling back previous OS files...", "Rollback complete!", func() (OTAStatus, error) {
+					if err := RollbackOTAUpdate(); err != nil {
+						return OTAStatus{}, err
+					}
+					return ReadDetailedOTAStatus()
+				})
+			})
+		})
+	} else {
+		DrawGlassCard(c, rbBtn.X, rbBtn.Y, rbBtn.W, rbBtn.H, 20, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, rbBtn.X+rbBtn.W/2, rbBtn.Y+42, "Rollback Snapshot: None", 18, true, ColDim)
+	}
+
+	DrawTextCenter(c, a.fb.Width/2, 1086, "Zero-wipe OTA · Data, Docker, DBs & SSH stay untouched", 15, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1112, "No power button? Hold Home (1.6s) or press Vol keys to wake", 15, false, ColDim)
+}
+
+func boolLabelCol(cond bool, t, f color.RGBA) color.RGBA {
+	if cond {
+		return t
+	}
+	return f
 }
 
 func toLower(s string) string {

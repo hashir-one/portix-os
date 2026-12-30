@@ -29,6 +29,8 @@ const (
 	PageLogs
 	PageSystem
 	PageBatteryCare
+	PageStorage
+	PageUpdates
 )
 
 type hitBox struct {
@@ -90,6 +92,7 @@ type App struct {
 	dispRAM    float64
 	dispZRAM   float64
 	dispDisk   float64
+	dispSD     float64
 	dispHealth float64
 
 	// Cached system data + rolling sparkline history (18 samples)
@@ -133,6 +136,17 @@ type App struct {
 	// Battery Care draft config (edited on PageBatteryCare)
 	bcDraft BatteryCareConf
 
+	// Selectable Storage / SD Card state (PageStorage)
+	stStatus  StorageStatus
+	stDevices []SDDeviceInfo
+	stBusy    bool
+	stMsg     string
+
+	// In-place OTA Updater state (PageUpdates)
+	otaStatus OTAStatus
+	otaBusy   bool
+	otaMsg    string
+
 	// Transient toast
 	toast    string
 	toastErr bool
@@ -157,6 +171,10 @@ func NewApp(fb *Framebuffer, in *InputManager, startPage Page, wizardMode bool) 
 	}
 	zramPct := float64(info.SwapUsedMB) / float64(max(1, info.SwapTotMB)) * 100
 	dkPct := info.DiskUsedGB / maxF(1, info.DiskTotGB) * 100
+	sdPct := 0.0
+	if info.SDMounted && info.SDTotGB > 0 {
+		sdPct = info.SDUsedGB / info.SDTotGB * 100
+	}
 	healthPct := float64(info.ActiveCount) / float64(max(1, info.TotalSvcs))
 
 	app := &App{
@@ -181,6 +199,7 @@ func NewApp(fb *Framebuffer, in *InputManager, startPage Page, wizardMode bool) 
 		dispRAM:     ramPct,
 		dispZRAM:    zramPct,
 		dispDisk:    dkPct,
+		dispSD:      sdPct,
 		dispHealth:  healthPct,
 		hudStaticKey: -1,
 		info:        info,
@@ -199,7 +218,7 @@ func pageNavIndex(p Page) int {
 		return 1
 	case PageLogs:
 		return 2
-	case PageSystem, PageBatteryCare:
+	case PageSystem, PageBatteryCare, PageStorage, PageUpdates:
 		return 3
 	default:
 		return 0
@@ -361,7 +380,7 @@ func (a *App) startTelemetryLoop() {
 			if len(a.ramHist) > 18 {
 				a.ramHist = a.ramHist[len(a.ramHist)-18:]
 			}
-			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStack)
+			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageStack)
 			if shouldKick {
 				a.dirty = true
 			}
@@ -439,12 +458,17 @@ func (a *App) Run() {
 				ramPct := float64(a.info.MemUsedMB) / float64(max(1, a.info.MemTotalMB)) * 100
 				zramPct := float64(a.info.SwapUsedMB) / float64(max(1, a.info.SwapTotMB)) * 100
 				dkPct := a.info.DiskUsedGB / maxF(1, a.info.DiskTotGB) * 100
+				sdPct := 0.0
+				if a.info.SDMounted && a.info.SDTotGB > 0 {
+					sdPct = a.info.SDUsedGB / a.info.SDTotGB * 100
+				}
 				hPct := float64(a.info.ActiveCount) / float64(max(1, a.info.TotalSvcs))
 				gk := 1.0 - math.Exp(-7.0*dt)
 				a.dispCPU += (a.info.CPUPct - a.dispCPU) * gk
 				a.dispRAM += (ramPct - a.dispRAM) * gk
 				a.dispZRAM += (zramPct - a.dispZRAM) * gk
 				a.dispDisk += (dkPct - a.dispDisk) * gk
+				a.dispSD += (sdPct - a.dispSD) * gk
 				a.dispHealth += (hPct - a.dispHealth) * gk
 				hudAmbient = true
 			}
@@ -521,14 +545,14 @@ func (a *App) openPowerMenu() {
 func (a *App) handleEvent(ev InputEvent) {
 	a.mu.Lock()
 	if !a.awake {
-		if ev.Kind == EventKeyPower || ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHome || ev.Kind == EventTap {
+		if ev.Kind == EventKeyPower || ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHome || ev.Kind == EventKeyHomeLong || ev.Kind == EventKeyVolUp || ev.Kind == EventKeyVolDown || ev.Kind == EventTap {
 			a.awake = true
 			a.lastAct = time.Now()
 			a.fb.Wake(a.prefs.Brightness)
 			a.dirty = true
 		}
 		a.mu.Unlock()
-		if ev.Kind == EventKeyPowerLong {
+		if ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHomeLong {
 			a.openPowerMenu()
 			a.kickRender()
 		}
@@ -544,7 +568,7 @@ func (a *App) handleEvent(ev InputEvent) {
 		}
 		a.mu.Unlock()
 		return
-	case EventKeyPowerLong:
+	case EventKeyPowerLong, EventKeyHomeLong:
 		a.mu.Unlock()
 		a.openPowerMenu()
 		a.kickRender()
@@ -571,6 +595,8 @@ func (a *App) handleEvent(ev InputEvent) {
 			a.modal.open = false
 		} else if a.page == PageWifiPass && !a.connecting {
 			a.page = PageWifiList
+		} else if a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates {
+			a.page = PageSystem
 		} else if !a.wizardMode && (a.page == PageWifiList || a.page == PageStack) {
 			a.page = a.prevPage
 		}
@@ -635,6 +661,12 @@ func (a *App) render() {
 			a.drawNavBar()
 		case PageBatteryCare:
 			a.drawBatteryCarePage()
+			a.drawNavBar()
+		case PageStorage:
+			a.drawStoragePage()
+			a.drawNavBar()
+		case PageUpdates:
+			a.drawUpdatesPage()
 			a.drawNavBar()
 		}
 	}

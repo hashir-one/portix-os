@@ -5,7 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.0.3}"
+VERSION="${VERSION:-v1.1.1}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-twrp-stage"
@@ -31,6 +31,8 @@ rm -f "$WORK_RF/efs/wifi/.mac.info" "$WORK_RF/efs/wifi/.mac.cob" \
       "$WORK_RF/etc/portix/portix-"*.yml \
       "$WORK_RF/etc/portix/portix-"*.json \
       "$WORK_RF/etc/portix/.battery-care-state" \
+      "$WORK_RF/etc/portix/storage.conf" \
+      "$WORK_RF/etc/portix/ota-state" \
       "$WORK_RF/etc/portix/.oc-enabled" \
       "$WORK_RF/etc/portix/.setup-done" \
       "$WORK_RF/etc/portix/.ui-prefs" \
@@ -43,6 +45,8 @@ rm -f "$WORK_RF/efs/wifi/.mac.info" "$WORK_RF/efs/wifi/.mac.cob" \
       "$WORK_RF/var/log/portix/"* \
       "$WORK_RF/var/log/portixos"* \
       "$WORK_RF/var/log/messages"* \
+      "$WORK_RF/var/cache/portixos-ota/"* \
+      "$WORK_RF/var/lib/portixos-ota/"* \
       "$WORK_RF/usr/bin/qemu-aarch64"*
 # Strip proprietary Samsung Wi-Fi firmware from public release ZIP (copied from device /system|/vendor at flash time)
 rm -rf "$WORK_RF/system/etc/wifi/"* "$WORK_RF/vendor/etc/wifi/"*
@@ -54,6 +58,7 @@ fi
 mkdir -p "$WORK_RF/efs/wifi" "$WORK_RF/system/etc/wifi" "$WORK_RF/vendor/etc/wifi" \
          "$WORK_RF/etc/portix/workers" "$WORK_RF/etc/nginx/sites-enabled" \
          "$WORK_RF/var/log/portix" "$WORK_RF/var/backups/portixos" \
+         "$WORK_RF/var/cache/portixos-ota" "$WORK_RF/var/lib/portixos-ota/rollback" \
          "$WORK_RF/var/lib/mysql" "$WORK_RF/var/www"
 
 # Hard leak audit — abort immediately if any personal/device artifact remains
@@ -62,6 +67,8 @@ for forbidden in \
   "etc/portix/wpa_supplicant.conf" "etc/portix/panel.db" \
   "etc/portix/portix-apps-creds.json" "etc/portix/portix-panel-creds.json" \
   "etc/portix/portix-apps.yml" "etc/portix/portix-panel.yml" \
+  "etc/portix/storage.conf" \
+  "etc/portix/ota-state" \
   "etc/portix/.oc-enabled" "root/.ssh/authorized_keys" \
   "system/etc/wifi/mx140.bin" "vendor/etc/wifi/mx140.bin"; do
   if [ -e "$WORK_RF/$forbidden" ]; then
@@ -69,6 +76,10 @@ for forbidden in \
     exit 1
   fi
 done
+if find "$WORK_RF/etc/portix" "$WORK_RF/root" "$WORK_RF/var" \( -name '*privkey*' -o -name '*.key' \) 2>/dev/null | grep -q .; then
+  echo "LEAK AUDIT FAILED: private key material detected in rootfs!" >&2
+  exit 1
+fi
 echo "[OK] Leak audit passed (0 forbidden artifacts)."
 tar -C "$WORK_RF" -czf "$STAGE/rootfs.tar.gz" .
 rm -rf "$WORK_RF"
@@ -271,16 +282,16 @@ iptables-legacy, cloudflared (supervised QUIC/HTTP2 fallback + offline DNS backo
 logrotate, and OpenRC boot/shutdown/powerd.
 
 New in ${VERSION}:
-- Mobile-first UI redesign + Porcelain Light/Obsidian Dark + 5 accent themes
-- Alpine App Store (/store) + per-site PHP version switcher
-- Streaming File Manager upload (progress bar, 100 MB) & 50,000-entry/1 GB zip limits
-- Auto www-data ownership on /var/www writes/extracts (fixes Laravel tempnam())
-- Per-site Web Terminal scoped to site PHP/Composer versions + Artisan bar
-- Global openModal() fix (Supervisor, Cron, Firewall, Backups)
-- Hardened App/Panel Tunnel lifecycle (supervise-daemon, DNS backoff, atomic YAML/creds,
-  cached CF status, non-destructive watchdog, manual Stop pause, 127.0.0.1 ingress)
-- Fixed USB RNDIS zero-MAC bug breaking DHCP on Windows (172.16.42.1 works out of box)
-- Default timezone UTC (change via /etc/localtime); proprietary mx140.bin copied from phone
+- Selectable SD Card data-drive manager (portixos-storage + HUD SD CARD card & Storage page)
+  with UUID pinning, 3.18-compatible ext4 (-E nodiscard), noop + 64 KiB DMA cap, safe migration
+  with rollback copies, containerd/fuse-overlayfs co-migration, and missing-card protection
+- Real Copy-on-Write Docker via official containerd-fuse-overlayfs-grpc v2.1.7 proxy snapshotter
+  (fixes vfs layer duplication & "no space left on device" on large images like NPM)
+- Signed, atomic in-place OTA update system (portixos-ota + System -> Updates) with Ed25519
+  manifest verification, SHA-256 checksums, path allowlist, pre-flight sh -n, and auto-rollback
+- Multi-core LZO zram0 (all online cores + vm.page-cluster=0)
+- Power-button-free fallback: Home long-press (1.6s) opens Power Menu; Vol Up/Down wake screen
+- All v1.0.3 features (mobile-first panel, App Store, per-site PHP/Composer, hardened tunnels)
 
 1. Boot into TWRP recovery (Vol Up + Home + Power) — or run portix-flasher.exe.
 2. Back up EFS, BOOT, and RECOVERY before flashing.

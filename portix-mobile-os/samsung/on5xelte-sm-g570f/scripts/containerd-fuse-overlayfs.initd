@@ -1,0 +1,24 @@
+#!/sbin/openrc-run
+export PATH="/usr/local/bin:${PATH}"
+supervisor=supervise-daemon
+name="containerd-fuse-overlayfs"
+description="FUSE-OverlayFS proxy snapshotter for containerd/Docker on kernel 3.18"
+command="/usr/local/bin/containerd-fuse-overlayfs-grpc"
+command_args="/run/containerd-fuse-overlayfs.sock /var/lib/containerd-fuse-overlayfs"
+output_log="/var/log/containerd-fuse-overlayfs.log"
+error_log="/var/log/containerd-fuse-overlayfs.log"
+pidfile="/run/containerd-fuse-overlayfs.pid"
+respawn_delay=2
+respawn_max=0
+respawn_period=10
+retry="TERM/15/KILL/5"
+
+depend() {
+    need sysfs localmount
+    before containerd docker
+}
+
+start_pre() {
+    mkdir -p /var/lib/containerd-fuse-overlayfs /run
+    rm -f /run/containerd-fuse-overlayfs.sock
+}

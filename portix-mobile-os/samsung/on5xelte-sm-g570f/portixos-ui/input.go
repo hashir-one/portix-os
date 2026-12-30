@@ -39,6 +39,7 @@ const (
 	EventKeyVolUp
 	EventKeyVolDown
 	EventKeyHome
+	EventKeyHomeLong
 	EventKeyBack
 )
 
@@ -181,6 +182,9 @@ func (m *InputManager) readKeys(devPath string) {
 	var pwrMu sync.Mutex
 	var pwrTimer *time.Timer
 	pwrLongFired := false
+	var homeMu sync.Mutex
+	var homeTimer *time.Timer
+	homeLongFired := false
 	for {
 		select {
 		case <-m.stop:
@@ -226,6 +230,35 @@ func (m *InputManager) readKeys(devPath string) {
 			}
 			continue
 		}
+		if code == keyHome || code == keyHomePage {
+			if val == 1 {
+				homeMu.Lock()
+				homeLongFired = false
+				if homeTimer != nil {
+					homeTimer.Stop()
+				}
+				homeTimer = time.AfterFunc(1600*time.Millisecond, func() {
+					homeMu.Lock()
+					homeLongFired = true
+					homeMu.Unlock()
+					m.emit(InputEvent{Kind: EventKeyHomeLong})
+				})
+				homeMu.Unlock()
+			} else if val == 0 {
+				homeMu.Lock()
+				if homeTimer != nil {
+					homeTimer.Stop()
+					homeTimer = nil
+				}
+				wasLong := homeLongFired
+				homeLongFired = false
+				homeMu.Unlock()
+				if !wasLong {
+					m.emit(InputEvent{Kind: EventKeyHome})
+				}
+			}
+			continue
+		}
 		if val != 1 {
 			continue
 		}
@@ -234,8 +267,6 @@ func (m *InputManager) readKeys(devPath string) {
 			m.emit(InputEvent{Kind: EventKeyVolUp})
 		case keyVolDown:
 			m.emit(InputEvent{Kind: EventKeyVolDown})
-		case keyHome, keyHomePage:
-			m.emit(InputEvent{Kind: EventKeyHome})
 		case keyBack:
 			m.emit(InputEvent{Kind: EventKeyBack})
 		}
