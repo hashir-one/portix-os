@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.5}"
+VERSION="${VERSION:-v1.1.6}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.5: Disables Android 3.18 lowmemorykiller (stops exit 137 compiler and containerd-shim kills), bumps zram0 to 1.5 GiB on reboot, sets vm.swappiness=100, protects core daemons from OOM, and enables Docker build rm/forcerm cleanup.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.6: Adds 2 GiB priority-10 overflow build swapfile (zero normal overhead below zram0 prio 100) and automatic Low-RAM Build Mode (GOGC=25, GOMAXPROCS=1, GOFLAGS=-p=1, NODE=1024MB, CARGO_BUILD_JOBS=1) so huge packages like gotd/td/tg build cleanly on 1.8 GB RAM.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -159,6 +159,39 @@ if [ -d /etc/sysctl.d ]; then
     grep -q '^vm.swappiness' /etc/sysctl.d/99-portix.conf || printf 'vm.swappiness = 100\n' >> /etc/sysctl.d/99-portix.conf
     sysctl -w vm.page-cluster=0 >/dev/null 2>&1 || true
     sysctl -w vm.swappiness=100 >/dev/null 2>&1 || true
+fi
+
+# Provision 2 GiB priority-10 overflow build swapfile (fast eMMC if >=4.5 GiB free, else SD data drive if >=4 GiB free)
+_sf=""
+if [ -f /var/swap/portix-build.swap ]; then
+    _sf="/var/swap/portix-build.swap"
+elif [ -f /mnt/portix-data/.portix-build.swap ] && mountpoint -q /mnt/portix-data 2>/dev/null; then
+    _sf="/mnt/portix-data/.portix-build.swap"
+else
+    _root_free_kb="$(df -Pk / 2>/dev/null | awk 'NR==2 {print $(NF-2)}' || echo 0)"
+    case "${_root_free_kb:-0}" in ''|*[!0-9]*) _root_free_kb=0 ;; esac
+    if [ "$_root_free_kb" -ge 4718592 ]; then
+        mkdir -p /var/swap
+        _sf="/var/swap/portix-build.swap"
+    elif mountpoint -q /mnt/portix-data 2>/dev/null; then
+        _sd_free_kb="$(df -Pk /mnt/portix-data 2>/dev/null | awk 'NR==2 {print $(NF-2)}' || echo 0)"
+        case "${_sd_free_kb:-0}" in ''|*[!0-9]*) _sd_free_kb=0 ;; esac
+        if [ "$_sd_free_kb" -ge 4194304 ]; then
+            _sf="/mnt/portix-data/.portix-build.swap"
+        fi
+    fi
+    if [ -n "$_sf" ] && [ ! -f "$_sf" ]; then
+        echo "[OTA] Creating 2 GiB overflow build swapfile at $_sf (priority 10, below zram0)..."
+        if dd if=/dev/zero of="$_sf" bs=1M count=2048 conv=fsync >/dev/null 2>&1; then
+            chmod 0600 "$_sf"
+            mkswap "$_sf" >/dev/null 2>&1 || rm -f "$_sf"
+        else
+            rm -f "$_sf"
+        fi
+    fi
+fi
+if [ -n "$_sf" ] && [ -f "$_sf" ] && ! grep -q "$_sf" /proc/swaps 2>/dev/null; then
+    swapon -p 10 "$_sf" 2>/dev/null || true
 fi
 
 # Ensure containerd-fuse-overlayfs proxy plugin & PATH wrapper are registered across all Docker daemons

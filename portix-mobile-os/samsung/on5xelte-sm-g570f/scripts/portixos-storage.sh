@@ -1482,6 +1482,10 @@ cmd_mount_boot() {
 
 cmd_umount_shutdown() {
     sync
+    # Detach optional SD overflow build swapfile before unmounting DATA_MOUNT
+    if [ -n "${DATA_MOUNT:-}" ] && grep -q "${DATA_MOUNT}/.portix-build.swap" /proc/swaps 2>/dev/null; then
+        swapoff "${DATA_MOUNT}/.portix-build.swap" 2>/dev/null || log_msg "WARN umount-shutdown: failed to swapoff SD build swap"
+    fi
     # Reverse order so Docker/Nginx/MariaDB bind mounts detach cleanly before DATA_MOUNT
     for _c in apps mysql backups sites docker; do
         if is_cat_sd_mounted "$_c"; then
