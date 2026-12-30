@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -843,6 +844,21 @@ type dockerIgnoreRule struct {
 	negate  bool
 }
 
+func cleanDockerIgnorePattern(raw string) string {
+	line := filepath.ToSlash(strings.TrimSpace(raw))
+	line = strings.TrimPrefix(line, "./")
+	line = strings.TrimPrefix(line, "/")
+	line = strings.TrimSuffix(line, "/")
+	if line == "" || line == "." {
+		return ""
+	}
+	cleaned := path.Clean(line)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return ""
+	}
+	return cleaned
+}
+
 func loadDockerIgnore(contextDir string) []dockerIgnoreRule {
 	data, err := os.ReadFile(filepath.Join(contextDir, ".dockerignore"))
 	if err != nil {
@@ -859,13 +875,11 @@ func loadDockerIgnore(contextDir string) []dockerIgnoreRule {
 			neg = true
 			line = strings.TrimSpace(strings.TrimPrefix(line, "!"))
 		}
-		line = strings.TrimPrefix(line, "./")
-		line = strings.TrimPrefix(line, "/")
-		line = strings.TrimSuffix(line, "/")
-		if line == "" || line == "." {
+		pat := cleanDockerIgnorePattern(line)
+		if pat == "" {
 			continue
 		}
-		rules = append(rules, dockerIgnoreRule{pattern: filepath.ToSlash(line), negate: neg})
+		rules = append(rules, dockerIgnoreRule{pattern: pat, negate: neg})
 	}
 	return rules
 }
@@ -883,37 +897,71 @@ func matchDockerIgnore(relSlash string, rules []dockerIgnoreRule) bool {
 	return ignored
 }
 
-func matchDockerIgnorePattern(relSlash, pattern string) bool {
-	if relSlash == pattern || strings.HasPrefix(relSlash, pattern+"/") {
+// canSkipDockerIgnoreDir returns true only if the directory is ignored AND no later negation rule
+// could possibly re-include a descendant path inside it.
+func canSkipDockerIgnoreDir(relSlash string, rules []dockerIgnoreRule) bool {
+	if relSlash == ".git" || strings.HasPrefix(relSlash, ".git/") {
 		return true
 	}
-	if strings.HasPrefix(pattern, "**/") {
-		sub := strings.TrimPrefix(pattern, "**/")
-		if matchDockerIgnorePattern(relSlash, sub) {
+	ignored := false
+	lastIgnoreIdx := -1
+	for i, r := range rules {
+		if matchDockerIgnorePattern(relSlash, r.pattern) {
+			ignored = !r.negate
+			if ignored {
+				lastIgnoreIdx = i
+			}
+		}
+	}
+	if !ignored {
+		return false
+	}
+	dirPrefix := relSlash + "/"
+	for i := lastIgnoreIdx + 1; i < len(rules); i++ {
+		if !rules[i].negate {
+			continue
+		}
+		p := rules[i].pattern
+		if strings.HasPrefix(p, "**/") || strings.HasPrefix(p, dirPrefix) || p == relSlash {
+			return false
+		}
+		if strings.ContainsAny(p, "*?[") {
+			return false
+		}
+	}
+	return true
+}
+
+// matchDockerIgnorePattern implements root-anchored Docker .dockerignore semantics
+// (matching Moby patternmatcher: "dist/" ignores "./dist" and "./dist/...", NOT "internal/music/web/dist/").
+func matchDockerIgnorePattern(relSlash, pattern string) bool {
+	pSegs := strings.Split(strings.Trim(pattern, "/"), "/")
+	rSegs := strings.Split(strings.Trim(relSlash, "/"), "/")
+	return matchDockerSegs(rSegs, pSegs)
+}
+
+// matchDockerSegs checks whether pattern segments match relSlash segments or any parent directory prefix.
+func matchDockerSegs(rSegs, pSegs []string) bool {
+	if len(pSegs) == 0 {
+		return true
+	}
+	if pSegs[0] == "**" {
+		if matchDockerSegs(rSegs, pSegs[1:]) {
 			return true
 		}
-		parts := strings.Split(relSlash, "/")
-		for i := 1; i < len(parts); i++ {
-			if matchDockerIgnorePattern(strings.Join(parts[i:], "/"), sub) {
-				return true
-			}
+		if len(rSegs) > 0 {
+			return matchDockerSegs(rSegs[1:], pSegs)
 		}
 		return false
 	}
-	if ok, _ := filepath.Match(pattern, relSlash); ok {
-		return true
+	if len(rSegs) == 0 {
+		return false
 	}
-	// Match parent directory globs (e.g. "node_modules" or "*.tmp")
-	base := relSlash
-	if idx := strings.LastIndexByte(relSlash, '/'); idx >= 0 {
-		base = relSlash[idx+1:]
+	ok, err := path.Match(pSegs[0], rSegs[0])
+	if err != nil || !ok {
+		return false
 	}
-	if !strings.Contains(pattern, "/") {
-		if ok, _ := filepath.Match(pattern, base); ok {
-			return true
-		}
-	}
-	return false
+	return matchDockerSegs(rSegs[1:], pSegs[1:])
 }
 
 // BuildImageWithOptionsStreamContext supports cancellation, .dockerignore filtering, and Dockerfile path traversal checks.
@@ -982,7 +1030,10 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 			}
 			if relSlash != dfKeep && relSlash != ".dockerignore" && matchDockerIgnore(relSlash, ignoreRules) {
 				if d.IsDir() {
-					return filepath.SkipDir
+					if canSkipDockerIgnoreDir(relSlash, ignoreRules) {
+						return filepath.SkipDir
+					}
+					return nil
 				}
 				return nil
 			}

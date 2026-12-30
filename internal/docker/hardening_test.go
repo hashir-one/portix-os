@@ -166,6 +166,79 @@ func TestBuildImageRespectsDockerIgnoreAndRejectsTraversal(t *testing.T) {
 	}
 }
 
+func TestDockerIgnoreIsRootAnchoredLikeDocker(t *testing.T) {
+	ctxDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM alpine\n"), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, ".dockerignore"), []byte(
+		".env\n.env.*\n!.env.example\ndata/\ndist/\nandroid/\n!data/seed.json\n**/cache/\n",
+	), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, ".env"), []byte("SECRET=1\n"), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, ".env.prod"), []byte("SECRET=2\n"), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, ".env.example"), []byte("EXAMPLE=1\n"), 0644)
+	_ = os.MkdirAll(filepath.Join(ctxDir, "dist"), 0755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "dist", "root.bin"), []byte("skip"), 0644)
+	_ = os.MkdirAll(filepath.Join(ctxDir, "internal", "music", "web", "dist", "assets"), 0755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "internal", "music", "web", "dist", "index.html"), []byte("<html></html>"), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, "internal", "music", "web", "dist", "assets", "app.js"), []byte("console.log(1)"), 0644)
+	_ = os.MkdirAll(filepath.Join(ctxDir, "android"), 0755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "android", "build.gradle"), []byte("skip"), 0644)
+	_ = os.MkdirAll(filepath.Join(ctxDir, "data"), 0755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "data", "private.db"), []byte("skip"), 0644)
+	_ = os.WriteFile(filepath.Join(ctxDir, "data", "seed.json"), []byte("{}"), 0644)
+	_ = os.MkdirAll(filepath.Join(ctxDir, "internal", "cache"), 0755)
+	_ = os.WriteFile(filepath.Join(ctxDir, "internal", "cache", "tmp.dat"), []byte("skip"), 0644)
+
+	seen := map[string]bool{}
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/json") {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"Id":"sha256:abc"}`))
+			return
+		}
+		tr := tar.NewReader(r.Body)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				t.Errorf("tar read: %v", err)
+				break
+			}
+			seen[hdr.Name] = true
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"stream":"ok\n"}` + "\n"))
+	})
+
+	if _, err := c.BuildImageWithOptionsStreamContext(context.Background(), ctxDir, "tp-aurora:1", BuildOptions{}, nil); err != nil {
+		t.Fatalf("build failed: %v", err)
+	}
+	for _, want := range []string{
+		"Dockerfile",
+		".env.example",
+		"internal/music/web/dist/index.html",
+		"internal/music/web/dist/assets/app.js",
+		"data/seed.json",
+	} {
+		if !seen[want] {
+			t.Fatalf("expected %q in build context, got keys: %#v", want, seen)
+		}
+	}
+	for _, forbid := range []string{
+		".env",
+		".env.prod",
+		"dist/root.bin",
+		"android/build.gradle",
+		"data/private.db",
+		"internal/cache/tmp.dat",
+	} {
+		if seen[forbid] {
+			t.Fatalf("expected %q to be excluded by .dockerignore, got keys: %#v", forbid, seen)
+		}
+	}
+}
+
 func TestValidateVolumeMountsAndDefaults(t *testing.T) {
 	defs := DefaultVolumesForImage("/var/lib/portix/apps", "nginx-po", "jc21/nginx-proxy-manager:latest")
 	if len(defs) != 2 || defs[0].ContainerPath != "/data" || defs[1].ContainerPath != "/etc/letsencrypt" {
