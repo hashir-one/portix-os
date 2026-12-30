@@ -980,6 +980,8 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 
 	q := url.Values{}
 	q.Set("t", tag)
+	q.Set("rm", "1")
+	q.Set("forcerm", "1")
 	dfKeep := "Dockerfile"
 	if df := strings.TrimSpace(opts.DockerfilePath); df != "" && df != "Dockerfile" {
 		dfClean := filepath.Clean(filepath.FromSlash(df))
@@ -1177,6 +1179,9 @@ func (c *Client) BuildImageWithOptionsStreamContext(ctx context.Context, repoDir
 		return logBuf.String(), fmt.Errorf("build failed (HTTP %d): %s", resp.StatusCode, streamErr)
 	}
 	if streamErr != "" {
+		if strings.Contains(streamErr, "non-zero code: 137") {
+			streamErr += " (SIGKILL / killed by OOM killer or memory limit — disable Android LMK, check dmesg, or free RAM/swap)"
+		}
 		return logBuf.String(), fmt.Errorf("build error: %s", streamErr)
 	}
 	if decodeErr != nil {

@@ -135,6 +135,9 @@ func TestBuildImageRespectsDockerIgnoreAndRejectsTraversal(t *testing.T) {
 			_, _ = w.Write([]byte(`{"Id":"sha256:abc"}`))
 			return
 		}
+		if r.URL.Query().Get("rm") != "1" || r.URL.Query().Get("forcerm") != "1" {
+			t.Errorf("expected rm=1 and forcerm=1 on /build, got %q", r.URL.RawQuery)
+		}
 		tr := tar.NewReader(r.Body)
 		for {
 			hdr, err := tr.Next()
@@ -195,6 +198,9 @@ func TestDockerIgnoreIsRootAnchoredLikeDocker(t *testing.T) {
 			_, _ = w.Write([]byte(`{"Id":"sha256:abc"}`))
 			return
 		}
+		if r.URL.Query().Get("rm") != "1" || r.URL.Query().Get("forcerm") != "1" {
+			t.Errorf("expected rm=1 and forcerm=1 on /build, got %q", r.URL.RawQuery)
+		}
 		tr := tar.NewReader(r.Body)
 		for {
 			hdr, err := tr.Next()
@@ -236,6 +242,19 @@ func TestDockerIgnoreIsRootAnchoredLikeDocker(t *testing.T) {
 		if seen[forbid] {
 			t.Fatalf("expected %q to be excluded by .dockerignore, got keys: %#v", forbid, seen)
 		}
+	}
+}
+
+func TestBuildImageExit137IncludesOOMHint(t *testing.T) {
+	ctxDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ctxDir, "Dockerfile"), []byte("FROM alpine\n"), 0644)
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"error":"The command '/bin/sh -c go build' returned a non-zero code: 137"}` + "\n"))
+	})
+	_, err := c.BuildImageWithOptionsStreamContext(context.Background(), ctxDir, "tp-oom:1", BuildOptions{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "137") || !strings.Contains(err.Error(), "SIGKILL") {
+		t.Fatalf("expected actionable SIGKILL/OOM hint for exit 137, got %v", err)
 	}
 }
 
