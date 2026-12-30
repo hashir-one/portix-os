@@ -31,16 +31,61 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-esc() { printf '%s' "$1" | tr '\r\n\"\\' '    ' | cut -c1-200; }
+esc() {
+    LC_ALL=C printf '%s' "$1" | LC_ALL=C tr '\r\n\t"\\' '     ' | LC_ALL=C tr -d '\000-\037\177' | cut -c1-200
+}
+clean_cmd_line() {
+    LC_ALL=C awk '{
+        s = $0
+        gsub(/\r/, "\n", s)
+        n = split(s, parts, "\n")
+        pick = ""
+        for (j = 1; j <= n; j++) {
+            if (parts[j] != "") pick = parts[j]
+        }
+        s = pick
+        out = ""
+        len = length(s)
+        for (i = 1; i <= len; i++) {
+            c = substr(s, i, 1)
+            if (c == "\b") {
+                if (length(out) > 0) out = substr(out, 1, length(out) - 1)
+            } else {
+                out = out c
+            }
+        }
+        gsub(/[[:cntrl:]]/, " ", out)
+        sub(/^[ \t]+/, "", out)
+        sub(/[ \t]+$/, "", out)
+        if (out != "") print out
+    }'
+}
 emit() {
-    pct="$1"; phase="$2"; stage="$(esc "$3")"; line="$(esc "${4:-$3}")"
+    pct="$1"; phase="$2"; stage="$(esc "$3")"
+    if [ "$#" -ge 4 ]; then
+        line="$(esc "$4")"
+    else
+        line="$stage"
+    fi
     printf '{"pct":%d,"phase":"%s","stage":"%s","line":"%s"}\n' "$pct" "$phase" "$stage" "$line"
 }
 emit_cmd() {
     pct="$1"; phase="$2"; stage="$3"; shift 3
-    "$@" 2>&1 | while IFS= read -r l; do
-        [ -n "$l" ] && emit "$pct" "$phase" "$stage" "  $l"
-    done
+    logf="/tmp/portix-cmd.log"
+    rc=0
+    rm -f "$logf"
+    "$@" > "$logf" 2>&1 || rc=$?
+    if [ -f "$logf" ]; then
+        clean_cmd_line < "$logf" | while IFS= read -r l || [ -n "$l" ]; do
+            if [ -n "$l" ]; then
+                emit "$pct" "$phase" "$stage" "  $l"
+            fi
+        done || true
+    fi
+    rm -f "$logf"
+    if [ "$rc" != "0" ]; then
+        die "$stage failed (exit $rc)"
+    fi
 }
 die() {
     printf '{"pct":0,"phase":"error","stage":"ERROR","error":"%s","line":"[ERROR] %s"}\n' "$(esc "$1")" "$(esc "$1")"
@@ -176,7 +221,7 @@ while kill -0 "$UNSQ_PID" 2>/dev/null; do
     fi
     PCT=$(( 38 + (USED_MB * 36 / EST_MB) ))
     [ "$PCT" -gt 74 ] && PCT=74
-    CUR_LINE="$(tail -n 1 /tmp/portix-unsquash.log 2>/dev/null | tr -d '\r' || true)"
+    CUR_LINE="$(tail -n 1 /tmp/portix-unsquash.log 2>/dev/null | clean_cmd_line || true)"
     DETAIL="Copied ${USED_MB} / ~${EST_MB} MB"
     [ "$SPD" -gt 0 ] && DETAIL="${DETAIL} (${SPD} MB/s)"
     if [ -n "$CUR_LINE" ] && [ "$CUR_LINE" != "$PREV_LINE" ]; then
@@ -246,9 +291,12 @@ if ! $LOW_PRIO chroot "$TGT" grub-install --target=i386-pc --recheck "$DISK" > /
     ERR_TAIL="$(tail -n 3 /tmp/portix-grub.log 2>/dev/null | tr '\n\"' '  ' | cut -c1-180)"
     die "GRUB BIOS install failed: $ERR_TAIL"
 fi
-while IFS= read -r l; do
-    [ -n "$l" ] && emit 88 "bootloader" "GRUB2 BIOS installed" "  $l"
+while IFS= read -r l || [ -n "$l" ]; do
+    if [ -n "$l" ]; then
+        emit 88 "bootloader" "GRUB2 BIOS installed" "  $l"
+    fi
 done < /tmp/portix-grub.log
+rm -f /tmp/portix-grub.log
 
 if [ -d "$TGT/usr/lib/grub/x86_64-efi" ]; then
     emit 90 "bootloader" "Installing GRUB2 UEFI removable bootloader..." "grub-install --target=x86_64-efi --efi-directory=/boot --removable --no-nvram"

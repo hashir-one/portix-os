@@ -103,34 +103,8 @@ func (ir *InstallerRunner) Start(req InstallReq) error {
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
 			raw := sc.Text()
-			var p struct {
-				Pct   int    `json:"pct"`
-				Phase string `json:"phase"`
-				Stage string `json:"stage"`
-				Line  string `json:"line"`
-				Error string `json:"error"`
-			}
 			ir.mu.Lock()
-			if json.Unmarshal([]byte(raw), &p) == nil && p.Stage != "" {
-				if p.Pct > ir.st.Pct {
-					ir.st.Pct = p.Pct
-				}
-				if p.Phase != "" {
-					ir.st.Phase = p.Phase
-				}
-				ir.st.Stage = p.Stage
-				if p.Error != "" {
-					ir.st.Error = p.Error
-				}
-				if strings.TrimSpace(p.Line) != "" {
-					ir.st.Logs = append(ir.st.Logs, fmt.Sprintf("[%3d%%] %s", p.Pct, p.Line))
-				}
-			} else if strings.TrimSpace(raw) != "" {
-				ir.st.Logs = append(ir.st.Logs, raw)
-			}
-			if len(ir.st.Logs) > 400 {
-				ir.st.Logs = ir.st.Logs[len(ir.st.Logs)-400:]
-			}
+			ir.ingestLineLocked(raw)
 			ir.mu.Unlock()
 		}
 		err = cmd.Wait()
@@ -155,6 +129,54 @@ func (ir *InstallerRunner) fail(msg string) {
 	ir.st.Done = true
 	ir.st.Error = msg
 	ir.st.Logs = append(ir.st.Logs, "[ERR] "+msg)
+}
+
+func sanitizeJSONLine(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\t' {
+			b.WriteByte(' ')
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+func (ir *InstallerRunner) ingestLineLocked(raw string) {
+	cleaned := sanitizeJSONLine(raw)
+	var p struct {
+		Pct   int    `json:"pct"`
+		Phase string `json:"phase"`
+		Stage string `json:"stage"`
+		Line  string `json:"line"`
+		Error string `json:"error"`
+	}
+	if json.Unmarshal([]byte(cleaned), &p) == nil && p.Stage != "" {
+		if p.Pct > ir.st.Pct {
+			ir.st.Pct = p.Pct
+		}
+		if p.Phase != "" {
+			ir.st.Phase = p.Phase
+		}
+		ir.st.Stage = p.Stage
+		if p.Error != "" {
+			ir.st.Error = p.Error
+		}
+		if strings.TrimSpace(p.Line) != "" {
+			ir.st.Logs = append(ir.st.Logs, fmt.Sprintf("[%3d%%] %s", p.Pct, p.Line))
+		}
+	} else if strings.TrimSpace(cleaned) != "" {
+		ir.st.Logs = append(ir.st.Logs, cleaned)
+	}
+	if len(ir.st.Logs) > 400 {
+		ir.st.Logs = ir.st.Logs[len(ir.st.Logs)-400:]
+	}
 }
 
 func orDefault(v, d string) string {

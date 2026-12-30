@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { RefreshCw, Power, RotateCcw, Cloud, KeyRound, ArrowRight, Terminal } from 'lucide-react';
 import { api } from '../api';
 import { Modal } from '../components/Modal';
+import { PortixLogo } from '../components/PortixLogo';
 import type { ContainerItem, DBItem, DiskInfo, HealthSummary, HostMetrics, ServiceStatus, SiteItem, TunnelInfo, TunnelOverview } from '../types';
 
 export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; health?: HealthSummary; onRefresh: () => void }) {
@@ -57,7 +58,7 @@ export function TunnelsView({ host, health, onRefresh }: { host: HostMetrics; he
       <div className="card-flat p-4">
         <div className="flex flex-wrap items-start justify-between gap-3 border-b border-linesub pb-3">
           <div className="flex items-center gap-3">
-            <div className="flex size-9 items-center justify-center rounded-[4px] bg-cobalt font-mono text-sm font-bold text-white">P</div>
+            <PortixLogo size={38} ready={health ? health.healthy === health.total : false} />
             <div>
               <div className="flex items-center gap-2">
                 <h2 className="text-sm font-semibold text-ink">PortixOS Server</h2>

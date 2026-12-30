@@ -1,123 +1,299 @@
-// PortixOS Server — Swiss Precision Graphite Plymouth Boot & Shutdown Animation
-// Matches the #0C0D0F OS console with zero flash on handoff to Xorg + Chromium.
+// PortixOS Server — Mobile-OS-Parity Plymouth Boot, Ready, Shutdown & Reboot Animation
+// Exact visual port of portix-mobile-os bootanim.go (#05070D radial glow, hexagon >_ mark,
+// counter-rotating orbital rings, data streaks, PORTIX wordmark, gradient bar & 6 chips).
 
-Window.SetBackgroundTopColor(0.047, 0.051, 0.059);
-Window.SetBackgroundBottomColor(0.047, 0.051, 0.059);
+Window.SetBackgroundTopColor(0.020, 0.027, 0.051);
+Window.SetBackgroundBottomColor(0.020, 0.027, 0.051);
 
 screen_w = Window.GetWidth();
 screen_h = Window.GetHeight();
-cx = screen_w / 2;
-cy = screen_h / 2;
+cx = Math.Int(screen_w / 2);
 
-logo.image = Image("logo.png");
-logo.sprite = Sprite(logo.image);
-logo.sprite.SetX(cx - logo.image.GetWidth() / 2);
-logo.sprite.SetY(cy - 155);
-logo.sprite.SetZ(10);
+// Scaled ambient radial blue glow centered at (0.5w, 0.34h)
+bg_raw = Image("bg-glow.png");
+bg_img = bg_raw.Scale(screen_w, screen_h);
+bg_sprite = Sprite(bg_img);
+bg_sprite.SetX(0);
+bg_sprite.SetY(0);
+bg_sprite.SetZ(0);
 
-wm.image = Image("wordmark.png");
-wm.sprite = Sprite(wm.image);
-wm.sprite.SetX(cx - wm.image.GetWidth() / 2);
-wm.sprite.SetY(cy + 14);
-wm.sprite.SetZ(10);
-
-footer.image = Image("footer.png");
-footer.sprite = Sprite(footer.image);
-footer.sprite.SetX(cx - footer.image.GetWidth() / 2);
-footer.sprite.SetY(screen_h - 62);
-footer.sprite.SetZ(10);
-
-for (i = 0; i < 36; i++) {
-    num = i;
-    if (i < 10) {
-        fname = "throbber-0" + num + ".png";
-    } else {
-        fname = "throbber-" + num + ".png";
-    }
-    spinner_images[i] = Image(fname);
-}
-spinner.sprite = Sprite(spinner_images[0]);
-spinner.sprite.SetX(cx - spinner_images[0].GetWidth() / 2);
-spinner.sprite.SetY(cy + 118);
-spinner.sprite.SetZ(20);
-
-bar_bg.image = Image("bar-bg.png");
-bar_bg.sprite = Sprite(bar_bg.image);
-bar_bg.sprite.SetX(cx - bar_bg.image.GetWidth() / 2);
-bar_bg.sprite.SetY(cy + 194);
-bar_bg.sprite.SetZ(10);
-
-bar_fill.image = Image("bar-fill.png");
-bar_fill.sprite = Sprite();
-bar_fill.sprite.SetX(cx - bar_fill.image.GetWidth() / 2);
-bar_fill.sprite.SetY(cy + 194);
-bar_fill.sprite.SetZ(12);
-
-status_sprite = Sprite();
-status_sprite.SetZ(15);
-
-fun set_status_text(txt) {
-    if (txt == "") { return; }
-    img = Image.Text(txt, 0.62, 0.65, 0.70, 1.0, "DejaVu Sans 10");
-    status_sprite.SetImage(img);
-    status_sprite.SetX(cx - img.GetWidth() / 2);
-    status_sprite.SetY(cy + 210);
+// Responsive vertical layout (clean from 800x600 through 1920x1080)
+if (screen_h <= 640) {
+    em_y = Math.Int(screen_h * 0.29);
+    wm_y = em_y + 116;
+    bar_y = Math.Int(screen_h * 0.72);
+} else {
+    em_y = Math.Int(screen_h * 0.33);
+    wm_y = em_y + 132;
+    bar_y = Math.Int(screen_h * 0.73);
 }
 
 mode = Plymouth.GetMode();
+is_exit = 0;
 if (mode == "shutdown" || mode == "reboot") {
-    set_status_text("Shutting down PortixOS Server safely...");
-} else {
-    set_status_text("Starting PortixOS Server...");
+    is_exit = 1;
 }
 
+if (mode == "shutdown") {
+    frame_count = 24;
+    for (i = 0; i < frame_count; i++) {
+        if (i < 10) { fn = "emblem-shutdown-0" + i + ".png"; }
+        else { fn = "emblem-shutdown-" + i + ".png"; }
+        em_frames[i] = Image(fn);
+    }
+    bar_fill_img = Image("bar-fill-rose.png");
+    bar_ready_img = bar_fill_img;
+    chip_done_img = Image("chip-rose.png");
+    chip_active_img = chip_done_img;
+    chip_labels[0] = "Tunnels";
+    chip_labels[1] = "Console";
+    chip_labels[2] = "Docker";
+    chip_labels[3] = "DB";
+    chip_labels[4] = "Web";
+    chip_labels[5] = "Sync";
+    default_msg = "Shutting down PortixOS Server safely...";
+} else if (mode == "reboot") {
+    frame_count = 24;
+    for (i = 0; i < frame_count; i++) {
+        if (i < 10) { fn = "emblem-reboot-0" + i + ".png"; }
+        else { fn = "emblem-reboot-" + i + ".png"; }
+        em_frames[i] = Image(fn);
+    }
+    bar_fill_img = Image("bar-fill-cyan.png");
+    bar_ready_img = bar_fill_img;
+    chip_done_img = Image("chip-cyan.png");
+    chip_active_img = chip_done_img;
+    chip_labels[0] = "Tunnels";
+    chip_labels[1] = "Console";
+    chip_labels[2] = "Docker";
+    chip_labels[3] = "DB";
+    chip_labels[4] = "Web";
+    chip_labels[5] = "Sync";
+    default_msg = "Restarting PortixOS Server...";
+} else {
+    frame_count = 36;
+    for (i = 0; i < frame_count; i++) {
+        if (i < 10) { fn = "emblem-boot-0" + i + ".png"; }
+        else { fn = "emblem-boot-" + i + ".png"; }
+        em_frames[i] = Image(fn);
+    }
+    em_ready_img = Image("emblem-ready.png");
+    bar_fill_img = Image("bar-fill-grad.png");
+    bar_ready_img = Image("bar-fill-ready.png");
+    chip_done_img = Image("chip-done.png");
+    chip_active_img = Image("chip-cyan.png");
+    chip_labels[0] = "Network";
+    chip_labels[1] = "Firewall";
+    chip_labels[2] = "Docker";
+    chip_labels[3] = "Web";
+    chip_labels[4] = "Tunnel";
+    chip_labels[5] = "Console";
+    default_msg = "Starting PortixOS Server...";
+}
+
+em_sprite = Sprite(em_frames[0]);
+em_sprite.SetX(cx - Math.Int(em_frames[0].GetWidth() / 2));
+em_sprite.SetY(em_y - Math.Int(em_frames[0].GetHeight() / 2));
+em_sprite.SetZ(20);
+
+wm_img = Image("wordmark.png");
+wm_sprite = Sprite(wm_img);
+wm_sprite.SetX(cx - Math.Int(wm_img.GetWidth() / 2));
+wm_sprite.SetY(wm_y);
+wm_sprite.SetZ(15);
+
+ft_img = Image("footer.png");
+ft_sprite = Sprite(ft_img);
+ft_sprite.SetX(cx - Math.Int(ft_img.GetWidth() / 2));
+ft_sprite.SetY(screen_h - 58);
+ft_sprite.SetZ(15);
+
+bar_track_img = Image("bar-track.png");
+bar_w = bar_track_img.GetWidth();
+bar_h = bar_track_img.GetHeight();
+bar_x = cx - Math.Int(bar_w / 2);
+
+bar_track_sprite = Sprite(bar_track_img);
+bar_track_sprite.SetX(bar_x);
+bar_track_sprite.SetY(bar_y);
+bar_track_sprite.SetZ(12);
+
+bar_fill_sprite = Sprite();
+bar_fill_sprite.SetX(bar_x);
+bar_fill_sprite.SetY(bar_y);
+bar_fill_sprite.SetZ(14);
+
+status_sprite = Sprite();
+status_sprite.SetZ(16);
+
+pct_sprite = Sprite();
+pct_sprite.SetZ(16);
+
+chip_off_img = Image("chip-off.png");
+chip_step = Math.Int(bar_w / 6);
+chip_y = bar_y + 56;
+chip_thresh[0] = 0.16;
+chip_thresh[1] = 0.32;
+chip_thresh[2] = 0.50;
+chip_thresh[3] = 0.68;
+chip_thresh[4] = 0.84;
+chip_thresh[5] = 0.96;
+
+for (k = 0; k < 6; k++) {
+    ccx = bar_x + chip_step * k + Math.Int(chip_step / 2);
+    chip_dots[k] = Sprite(chip_off_img);
+    chip_dots[k].SetX(ccx - Math.Int(chip_off_img.GetWidth() / 2));
+    chip_dots[k].SetY(chip_y - Math.Int(chip_off_img.GetHeight() / 2));
+    chip_dots[k].SetZ(16);
+
+    limg = Image.Text(chip_labels[k], 0.30, 0.35, 0.49, 1.0, "DejaVu Sans 9");
+    chip_txts[k] = Sprite(limg);
+    chip_txts[k].SetX(ccx - Math.Int(limg.GetWidth() / 2));
+    chip_txts[k].SetY(chip_y + 15);
+    chip_txts[k].SetZ(16);
+    chip_states[k] = -1;
+}
+
+cur_msg = "";
+cur_pct_int = -1;
+is_ready = 0;
+
+fun set_status_text(txt, ready_flag) {
+    if (txt == "") { return; }
+    cur_msg = txt;
+    if (ready_flag == 1) {
+        img = Image.Text(txt, 0.20, 0.83, 0.60, 1.0, "DejaVu Sans 10");
+    } else {
+        img = Image.Text(txt, 0.55, 0.60, 0.74, 1.0, "DejaVu Sans 10");
+    }
+    status_sprite.SetImage(img);
+    status_sprite.SetX(bar_x);
+    status_sprite.SetY(bar_y + 16);
+}
+
+fun update_progress_visuals(p, tick_val) {
+    if (p < 0.0) { p = 0.0; }
+    if (p > 1.0) { p = 1.0; }
+
+    if (is_exit == 0 && p >= 0.99 && is_ready == 0) {
+        is_ready = 1;
+        em_sprite.SetImage(em_ready_img);
+        set_status_text("System ready", 1);
+    }
+
+    fw = Math.Int(bar_w * p);
+    if (fw < 4) { fw = 4; }
+    if (is_ready == 1) {
+        bar_fill_sprite.SetImage(bar_ready_img.Crop(0, 0, fw, bar_h));
+    } else {
+        bar_fill_sprite.SetImage(bar_fill_img.Crop(0, 0, fw, bar_h));
+    }
+
+    pi = Math.Int(p * 100);
+    if (pi != cur_pct_int) {
+        cur_pct_int = pi;
+        pimg = Image.Text(pi + "%", 0.96, 0.97, 1.0, 1.0, "DejaVu Sans Bold 10");
+        pct_sprite.SetImage(pimg);
+        pct_sprite.SetX(bar_x + bar_w - pimg.GetWidth());
+        pct_sprite.SetY(bar_y + 16);
+    }
+
+    active_marked = 0;
+    for (k = 0; k < 6; k++) {
+        ccx = bar_x + chip_step * k + Math.Int(chip_step / 2);
+        want = 0;
+        if (p >= chip_thresh[k]) {
+            want = 2;
+        } else if (active_marked == 0 && p >= 0.06) {
+            active_marked = 1;
+            want = 1;
+        }
+        if (want != chip_states[k]) {
+            chip_states[k] = want;
+            if (want == 2) {
+                chip_dots[k].SetImage(chip_done_img);
+                chip_dots[k].SetOpacity(1);
+                lt = Image.Text(chip_labels[k], 0.55, 0.60, 0.74, 1.0, "DejaVu Sans Bold 9");
+            } else if (want == 1) {
+                chip_dots[k].SetImage(chip_active_img);
+                chip_dots[k].SetOpacity(1);
+                lt = Image.Text(chip_labels[k], 0.81, 0.88, 1.0, 1.0, "DejaVu Sans 9");
+            } else {
+                chip_dots[k].SetImage(chip_off_img);
+                chip_dots[k].SetOpacity(1);
+                lt = Image.Text(chip_labels[k], 0.29, 0.33, 0.48, 1.0, "DejaVu Sans 9");
+            }
+            chip_txts[k].SetImage(lt);
+            chip_txts[k].SetX(ccx - Math.Int(lt.GetWidth() / 2));
+        }
+        if (want == 1) {
+            phase_b = (tick_val % 24) / 24.0;
+            if (phase_b < 0.5) {
+                op = 0.42 + phase_b * 1.16;
+            } else {
+                op = 1.0 - (phase_b - 0.5) * 1.16;
+            }
+            chip_dots[k].SetOpacity(op);
+        }
+    }
+}
+
+set_status_text(default_msg, 0);
+
 tick = 0;
-fake_prog = 0.08;
+fake_prog = 0.06;
+cur_prog = 0.06;
 has_real_prog = 0;
 
 fun refresh_callback() {
     tick++;
-    frame = Math.Int(tick / 1.4) % 36;
-    spinner.sprite.SetImage(spinner_images[frame]);
-
-    if (has_real_prog == 0 && fake_prog < 0.88) {
-        fake_prog = fake_prog + 0.0022;
-        w = Math.Int(bar_fill.image.GetWidth() * fake_prog);
-        if (w < 2) w = 2;
-        bar_fill.sprite.SetImage(bar_fill.image.Scale(w, 4));
+    if (is_ready == 0) {
+        frame = Math.Int(tick / 1.5) % frame_count;
+        em_sprite.SetImage(em_frames[frame]);
     }
+    if (has_real_prog == 0 && fake_prog < 0.90) {
+        fake_prog = fake_prog + 0.0024;
+        cur_prog = fake_prog;
+    }
+    update_progress_visuals(cur_prog, tick);
 }
 Plymouth.SetRefreshFunction(refresh_callback);
 
 fun boot_progress_callback(duration, progress) {
-    if (progress > 0.05) {
+    if (progress > 0.04) {
         has_real_prog = 1;
-        p = progress;
-        if (p > 1.0) p = 1.0;
-        w = Math.Int(bar_fill.image.GetWidth() * p);
-        if (w < 2) w = 2;
-        bar_fill.sprite.SetImage(bar_fill.image.Scale(w, 4));
+        cur_prog = progress;
     }
 }
 Plymouth.SetBootProgressFunction(boot_progress_callback);
 
 fun display_message_callback(text) {
-    set_status_text(text);
+    if (is_ready == 0) {
+        set_status_text(text, 0);
+    }
 }
 Plymouth.SetMessageFunction(display_message_callback);
 
 fun display_normal_callback() {
-    logo.sprite.SetOpacity(1);
+    em_sprite.SetOpacity(1);
 }
 Plymouth.SetDisplayNormalFunction(display_normal_callback);
 
 fun quit_callback() {
-    logo.sprite.SetOpacity(0);
-    wm.sprite.SetOpacity(0);
-    spinner.sprite.SetOpacity(0);
-    bar_bg.sprite.SetOpacity(0);
-    bar_fill.sprite.SetOpacity(0);
+    // Transition background to Swiss Graphite #0C0D0F for flash-free Xorg handoff
+    Window.SetBackgroundTopColor(0.047, 0.051, 0.059);
+    Window.SetBackgroundBottomColor(0.047, 0.051, 0.059);
+    bg_sprite.SetOpacity(0);
+    em_sprite.SetOpacity(0);
+    wm_sprite.SetOpacity(0);
+    ft_sprite.SetOpacity(0);
+    bar_track_sprite.SetOpacity(0);
+    bar_fill_sprite.SetOpacity(0);
     status_sprite.SetOpacity(0);
-    footer.sprite.SetOpacity(0);
+    pct_sprite.SetOpacity(0);
+    for (k = 0; k < 6; k++) {
+        chip_dots[k].SetOpacity(0);
+        chip_txts[k].SetOpacity(0);
+    }
 }
 Plymouth.SetQuitFunction(quit_callback);

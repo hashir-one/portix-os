@@ -6,7 +6,7 @@ on:
       version:
         description: "Release version (without server-x86_64-v prefix)"
         required: true
-        default: "1.0.0-alpha.4"
+        default: "1.0.0-alpha.5"
       publish_release:
         description: "Publish pre-release server-x86_64-v<version>"
         type: boolean
@@ -142,9 +142,9 @@ jobs:
           All-in-one **Hosting Server + Home Firewall / Switch / Bandwidth Controller OS** built by **Muhammed Hashir M (Hashir)** — [hashir.one](https://hashir.one).
 
           - **Base OS:** Debian 12 (`bookworm`, `systemd`, `glibc`, `apt`, zero Snap bloat) targeting `x86-64-v1` (Legacy BIOS/MBR + UEFI).
-          - **Boot Splash & Desktop (`:8443`):** Custom **PortixOS Server Plymouth animation** (Swiss Precision Graphite `#0C0D0F`, cobalt emblem & 36-frame arc spinner on boot & shutdown) handing off smoothly into `Xorg` (`HWCursor=false` + `DMZ-White` + `libinput` tap-to-click) + `openbox` + `Chromium` (`--kiosk`) with built-in touchpad **On-Screen Keyboard**.
+          - **Boot Splash, Logo & Desktop (`:8443`):** Exact **mobile-OS-parity PortixOS hexagon `>_` logo** across Sign-In, Console, Tunnels, Installer & favicon, plus full **Plymouth boot, ready, shutdown & reboot animation** (`#05070D` radial blue glow, `#2E7CFF → #22D3EE` hexagon, counter-rotating orbital rings, `PORTIX` vector wordmark, gradient bar & 6 status chips, fading into `#0C0D0F` `Xorg` + `openbox` + `Chromium --kiosk` with touchpad **On-Screen Keyboard**).
           - **Portix Info & Tunnels:** Live **Cloudflare Tunnel** (`Panel` & `Apps`) status, `WAN → CF Tunnel → Server` topology strip, token setup (`0600` env file), logs, `N/M HEALTHY` ratio, real root disk (`Statfs`), CPU clock, ZRAM, and hardware identity.
-          - **Smooth Debian-Style Installer:** Idle I/O + capped `unsquashfs` workers (`nice 19`, `ionice -c 3`) eliminates mouse stutter on 2-core VMs/Core 2 Duo, with live MB copied, MB/s speed, phase pills, elapsed timer, and copyable auto-scrolling installation log.
+          - **Bulletproof Debian-Style Installer:** Fixed `alpha.4` reinstall `exit status 1` (trailing blank line under `set -eu`) and raw-JSON control-byte leak (`\b`/`\t` from `mkfs.ext4` collapsed & sanitized in both shell and Go); idle I/O + capped `unsquashfs` workers (`nice 19`, `ionice -c 3`) keeps mouse smooth with live MB copied, MB/s speed, phase pills, elapsed timer, and copyable auto-scrolling log.
           - **Network & Firewall Controller:** Mode selector (`Host Only`, `Single-NIC GW`, `Dual-NIC GW`), per-device DL/UL/burst shaping (`tc` HTB + `fq_codel` + `ifb0`), persistent Daily/Monthly data quotas (SQLite WAL), atomic `nftables` ACLs with Diff/Commit/60s auto-revert/Rollback, `802.1Q` VLANs, NAT/Port Forward, DNS ad/domain filtering, and native `NetworkManager` multi-Wi-Fi priority failover.
           - **Hosting Stack:** Docker (`overlay2`), Nginx, PHP-FPM (+ Laravel extensions & Composer), MariaDB, Fail2ban, Avahi (`portix.local`), Chrony NTP, ZRAM, and laptop lid-close protection.
 

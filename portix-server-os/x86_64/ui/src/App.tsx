@@ -7,6 +7,7 @@ import {
 import { api } from './api';
 import { OSK } from './components/OSK';
 import { Modal } from './components/Modal';
+import { PortixLogo } from './components/PortixLogo';
 import { OverviewView } from './views/Overview';
 import { ClientsView } from './views/Clients';
 import { FirewallView } from './views/Firewall';
@@ -223,7 +224,7 @@ export default function App() {
       <div className="flex min-h-screen items-center justify-center bg-canvas p-4">
         <div className="card-flat w-full max-w-sm space-y-4 p-6">
           <div className="flex items-center gap-2.5">
-            <div className="flex size-8 items-center justify-center rounded-[4px] bg-cobalt font-mono text-sm font-bold text-white">P</div>
+            <PortixLogo size={34} />
             <div>
               <h1 className="text-base font-semibold text-ink">PortixOS Server</h1>
               <p className="text-xs text-muted">{authState.needsSetup ? 'Create admin account' : 'Sign in to continue'}</p>
@@ -253,7 +254,7 @@ export default function App() {
         <div className="p-3">
           <div className="flex items-center justify-between border-b border-line px-1.5 pb-3 pt-1">
             <div className="flex items-center gap-2">
-              <div className="flex size-7 items-center justify-center rounded-[4px] bg-cobalt font-mono text-xs font-bold text-white">P</div>
+              <PortixLogo size={28} />
               <div>
                 <div className="text-sm font-semibold leading-tight text-ink">PortixOS</div>
                 <div className="font-mono text-[10px] text-dim">Server</div>

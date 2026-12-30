@@ -1,6 +1,6 @@
 [Plymouth Theme]
 Name=PortixOS Server
-Description=Swiss Precision Graphite boot splash for PortixOS Server by Hashir (hashir.one)
+Description=Mobile-OS-parity hexagon boot & shutdown animation for PortixOS Server by Hashir (hashir.one)
 ModuleName=script
 
 [script]

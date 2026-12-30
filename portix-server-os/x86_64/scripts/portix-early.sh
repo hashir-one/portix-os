@@ -14,7 +14,7 @@ elif grep -q 'portix_try=1' /proc/cmdline 2>/dev/null; then
     rm -f /etc/portix/.live-iso
     command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Preparing Live PortixOS Server..." 2>/dev/null || true
 else
-    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Initializing PortixOS Server..." 2>/dev/null || true
+    command -v plymouth >/dev/null 2>&1 && plymouth display-message --text="Bringing up NetworkManager & Firewall..." 2>/dev/null || true
 fi
 
 # Generate ephemeral local loopback kiosk token (read-only for portix-ui user; NEVER exposed to LAN!)

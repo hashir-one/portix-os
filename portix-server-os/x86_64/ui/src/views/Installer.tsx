@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { Check, HardDrive, Shield, Server, Keyboard as KbdIcon, Copy } from 'lucide-react';
 import { api } from '../api';
+import { PortixLogo } from '../components/PortixLogo';
 import type { DiskInfo, GatewayMode } from '../types';
 
 const STEPS = ['Welcome', 'Identity', 'Gateway Mode', 'Target Disk', 'Review', 'Install'];
@@ -84,7 +85,7 @@ export function InstallerView({ oskOpen, onOpenOSK, onDone }: { oskOpen: boolean
         <aside className="w-[216px] shrink-0 border-r border-line bg-rail p-5 flex flex-col justify-between">
           <div>
             <div className="flex items-center gap-2.5 pb-4 border-b border-line">
-              <div className="flex size-7 items-center justify-center rounded-[4px] bg-cobalt text-white font-mono text-xs font-bold">P</div>
+              <PortixLogo size={30} />
               <div>
                 <div className="text-sm font-semibold text-ink">PortixOS</div>
                 <div className="font-mono text-[10px] text-dim">Server Installer</div>

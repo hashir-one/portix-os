@@ -158,7 +158,7 @@ func TestEmptyNonDemoOverviewHasNoNullSlices(t *testing.T) {
 	}
 	defer st.Close()
 	auth := api.NewAuth(st, "", false)
-	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.3"), netos.NewInstallerRunner(false), auth, false, "")
+	srv := api.NewServer(st, netos.NewMonitor(false, "1.0.0-alpha.5"), netos.NewInstallerRunner(false), auth, false, "")
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
