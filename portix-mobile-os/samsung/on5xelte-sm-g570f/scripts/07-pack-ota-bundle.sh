@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.13}"
+VERSION="${VERSION:-v1.1.14}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.13: Fixes Boot to TWRP Recovery via direct Linux SYS_REBOOT(RESTART2, recovery) syscall (replacing BusyBox reboot which ignored the recovery arg); adds Traffic Ingress selection (Cloudflare Tunnel default vs Direct IPv6 CF-proxied with Tunnel fallback) on /sites Create & Config modals; adds automated go/ast mutex-deadlock guard plus 45s UI heartbeat watchdog with SIGQUIT stack capture; adds power-button replacement controls (Hold Back 1.2s sleep/wake toggle + 1-tap Sleep Screen button + cold Power Off warning); fixes WordPress/Docker-to-MariaDB connectivity (firewalled IPv4 bind-address=0.0.0.0, host.docker.internal:host-gateway, and 172.17.% Docker host preset).}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.14: Adds existing MariaDB/MySQL user permission editor (ALL/Read-Write/Read-Only/custom privileges, per-DB revoke, optional password update, host rename or clone to any host/wildcard/IP/%), plus Remote DB Domain routing (assign a subdomain to tcp://127.0.0.1:3306 via Cloudflare Tunnel TCP with copy-paste cloudflared access tcp commands).}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -273,7 +273,7 @@ if [ -d /var/cache/portixos-ota ]; then
     for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
         [ -f "$_old_b" ] || continue
         case "$_old_b" in
-            */bundle-v1.1.13.tar.gz) continue ;;
+            */bundle-v1.1.14.tar.gz) continue ;;
         esac
         rm -f "$_old_b" 2>/dev/null || true
     done
