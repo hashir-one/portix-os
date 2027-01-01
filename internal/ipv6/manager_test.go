@@ -2,6 +2,7 @@ package ipv6
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -124,6 +125,8 @@ func TestProbeConfigureAndAutoRevertFlow(t *testing.T) {
 	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
 	mgr.selfCertPath = filepath.Join(tmp, "self.crt")
 	mgr.selfKeyPath = filepath.Join(tmp, "self.key")
+	mgr.statusFilePath = filepath.Join(tmp, "network-status.json")
+	mgr.ipcSocketPath = ""
 	mgr.firewallBin = filepath.Join(tmp, "fw-missing")
 
 	curIPv6 := "2409:40f3:100d:d9d1:aec3:3aff:fef3:5dba"
@@ -192,5 +195,65 @@ func TestProbeConfigureAndAutoRevertFlow(t *testing.T) {
 	}
 	if _, err := os.Stat(mgr.edgeConfPath); !os.IsNotExist(err) {
 		t.Fatalf("edge nginx conf should be removed after auto-revert!")
+	}
+}
+
+func TestProbeNXDOMAINReportsOutboundNotBlocked(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "panel.db")
+	if err := database.Init(dbPath); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	defer database.Close()
+
+	_, _ = database.DB().Exec(`UPDATE cloudflare_config SET api_token='tok', account_id='acc', zone_id='zone', zone_name='hashir.one', tunnel_apps_id='tun123', panel_domain='panel.hashir.one' WHERE id=1`)
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": []tunnel.DNSRecord{}})
+		case r.Method == "POST":
+			var rec tunnel.DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = "rec-probe"
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": rec})
+		case r.Method == "DELETE":
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": map[string]string{"id": "rec-probe"}})
+		}
+	}))
+	defer cfSrv.Close()
+
+	mgr := NewManager(nil)
+	mgr.enabledFlagPath = filepath.Join(tmp, "enabled")
+	mgr.probeFlagPath = filepath.Join(tmp, "probe.active")
+	mgr.cfCIDRsPath = filepath.Join(tmp, "cf-ips-v6.conf")
+	mgr.edgeConfPath = filepath.Join(tmp, "edge.conf")
+	mgr.probeConfPath = filepath.Join(tmp, "probe.conf")
+	mgr.originCertPath = filepath.Join(tmp, "origin.crt")
+	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
+	mgr.selfCertPath = filepath.Join(tmp, "self.crt")
+	mgr.selfKeyPath = filepath.Join(tmp, "self.key")
+	mgr.statusFilePath = filepath.Join(tmp, "network-status.json")
+	mgr.ipcSocketPath = ""
+	mgr.firewallBin = filepath.Join(tmp, "fw-missing")
+	mgr.detectIPv6Func = func() (string, string, string) { return "wlan0", "2409:40f3:147b:8bb6::1", "2409:40f3:147b:8bb6::/64" }
+	mgr.outboundV6Func = func() bool { return true }
+	mgr.fetchCFCIDRs = func() ([]string, error) { return []string{"2400:cb00::/32"}, nil }
+	mgr.runCmd = func(string, ...string) (string, error) { return "ok", nil }
+	mgr.cfClientFunc = func() (*tunnel.CloudflareClient, string, string, string) {
+		c := tunnel.NewCloudflareClient("tok", "acc", "zone", "hashir.one")
+		c.SetBaseURLForTest(cfSrv.URL)
+		return c, "hashir.one", "tun123", "panel.hashir.one"
+	}
+	mgr.probeHTTPFunc = func(string) (string, int64, error) {
+		return "", 10, fmt.Errorf("dial tcp4: lookup portix-v6probe.hashir.one: no such host")
+	}
+
+	st, _ := mgr.ProbeInbound()
+	if st.State != StateOutboundOnly {
+		t.Fatalf("expected outbound_only on NXDOMAIN delay, got %s (%s)", st.State, st.LastError)
+	}
+	if b, err := os.ReadFile(mgr.statusFilePath); err != nil || !strings.Contains(string(b), `"outbound_only"`) {
+		t.Fatalf("expected status file written with outbound_only, err=%v body=%s", err, string(b))
 	}
 }

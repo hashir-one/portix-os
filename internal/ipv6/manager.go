@@ -114,6 +114,10 @@ type Manager struct {
 	selfKeyPath      string
 	firewallBin      string
 
+	statusFilePath   string
+	ipcSocketPath    string
+	ipcListener      net.Listener
+
 	// Runtime state
 	state           string
 	currentIface    string
@@ -178,6 +182,8 @@ func NewManager(tm *tunnel.Manager) *Manager {
 		selfCertPath:    defaultSelfCert,
 		selfKeyPath:     defaultSelfKey,
 		firewallBin:     defaultFirewallBin,
+		statusFilePath:  DefaultStatusFile,
+		ipcSocketPath:   DefaultSocketPath,
 		state:           StateNoIPv6,
 		cfCIDRs:         append([]string(nil), defaultCFIPv6CIDRs...),
 		stopCh:          make(chan struct{}),
@@ -453,9 +459,31 @@ func fetchCloudflareIPv6CIDRs() ([]string, error) {
 }
 
 func defaultProbeHTTPSOverIPv4(fqdn string) (string, int64, error) {
+	// Bypass hotspot/router DNS (which caches NXDOMAIN on newly created probe records).
+	publicResolver := &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 3 * time.Second}
+			for _, ns := range []string{"1.1.1.1:53", "8.8.8.8:53"} {
+				if c, err := d.DialContext(ctx, "udp", ns); err == nil {
+					return c, nil
+				}
+			}
+			return d.DialContext(ctx, "udp", "1.1.1.1:53")
+		},
+	}
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return dialer.DialContext(ctx, "tcp4", addr)
+			}
+			ips, rerr := publicResolver.LookupIP(ctx, "ip4", host)
+			if rerr == nil && len(ips) > 0 {
+				return dialer.DialContext(ctx, "tcp4", net.JoinHostPort(ips[0].String(), port))
+			}
+			// Fallback to system resolver if direct 1.1.1.1/8.8.8.8 UDP is blocked.
 			return dialer.DialContext(ctx, "tcp4", addr)
 		},
 		DisableKeepAlives: true,
@@ -870,12 +898,9 @@ func (m *Manager) probeInboundLocked() (Status, error) {
 	var lastErr error
 	var latMs int64
 	matched := false
-	for attempt := 0; attempt < 3; attempt++ {
-		if attempt > 0 {
-			time.Sleep(3 * time.Second)
-		} else {
-			time.Sleep(2 * time.Second)
-		}
+	for attempt := 0; attempt < 4; attempt++ {
+		sleepSec := attempt + 2 // 2s, 3s, 4s, 5s
+		time.Sleep(time.Duration(sleepSec) * time.Second)
 		body, lat, perr := m.probeHTTPFunc(probeHost)
 		latMs = lat
 		if perr == nil && body == nonce {
@@ -891,11 +916,20 @@ func (m *Manager) probeInboundLocked() (Status, error) {
 
 	m.mu.Lock()
 	m.lastLatencyMs = latMs
-	m.lastProbedPfx = prefix
 	m.mu.Unlock()
-	setSettingVal("ipv6_last_probed_prefix", prefix)
 
 	if !matched {
+		isDNSMiss := lastErr != nil && (strings.Contains(strings.ToLower(lastErr.Error()), "no such host") ||
+			strings.Contains(strings.ToLower(lastErr.Error()), "server misbehaving"))
+		if isDNSMiss && !m.isEnabled() {
+			msg := fmt.Sprintf("DNS propagation delayed for %s (%v) — tap Check IPv6 again", probeHost, lastErr)
+			m.setState(StateOutboundOnly, msg)
+			return m.GetStatus(), nil
+		}
+		m.mu.Lock()
+		m.lastProbedPfx = prefix
+		m.mu.Unlock()
+		setSettingVal("ipv6_last_probed_prefix", prefix)
 		msg := fmt.Sprintf("Inbound IPv6 from Cloudflare (%d CIDRs) did not reach this host (%v)", len(cidrs), lastErr)
 		if m.isEnabled() {
 			m.setState(StateActive, msg)
@@ -904,6 +938,11 @@ func (m *Manager) probeInboundLocked() (Status, error) {
 		}
 		return m.GetStatus(), nil
 	}
+
+	m.mu.Lock()
+	m.lastProbedPfx = prefix
+	m.mu.Unlock()
+	setSettingVal("ipv6_last_probed_prefix", prefix)
 
 	if m.isEnabled() {
 		m.setState(StateActive, "")
@@ -920,6 +959,7 @@ func (m *Manager) setState(state, errMsg string) {
 	m.mu.Unlock()
 	setSettingVal("ipv6_probe_state", state)
 	setSettingVal("ipv6_last_error", errMsg)
+	_ = m.WriteStatusFile()
 }
 
 // Configure enables/disables Direct IPv6 for the chosen app hostnames (never stops cloudflared).
@@ -1046,8 +1086,11 @@ func (m *Manager) revertAllLocked(reason string) (Status, error) {
 	return m.GetStatus(), firstErr
 }
 
-// StartWatcher runs a lightweight 15s local netlink loop (zero DNS calls on IPv4-only home modems).
+// StartWatcher runs a lightweight 15s local netlink loop (zero DNS calls on IPv4-only home modems)
+// and publishes local non-secret status + a root-only Unix IPC socket for portixos-ui.
 func (m *Manager) StartWatcher() {
+	_ = m.WriteStatusFile()
+	m.StartIPCServer()
 	go func() {
 		tk := time.NewTicker(15 * time.Second)
 		defer tk.Stop()
@@ -1062,8 +1105,9 @@ func (m *Manager) StartWatcher() {
 	}()
 }
 
-// Stop stops the background watcher goroutine.
+// Stop stops the background watcher goroutine and local IPC socket.
 func (m *Manager) Stop() {
+	m.stopIPCServer()
 	select {
 	case <-m.stopCh:
 	default:
@@ -1072,6 +1116,7 @@ func (m *Manager) Stop() {
 }
 
 func (m *Manager) watcherTick() {
+	defer func() { _ = m.WriteStatusFile() }()
 	iface, ipv6, prefix := m.detectIPv6Func()
 	m.mu.Lock()
 	m.currentIface, m.currentIPv6, m.currentPrefix = iface, ipv6, prefix
