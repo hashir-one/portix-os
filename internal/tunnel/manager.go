@@ -245,11 +245,11 @@ func (m *Manager) AddIngressRule(domain string, port int, appType string, appID 
 	return m.addIngressRuleTarget(domain, fmt.Sprintf("http://127.0.0.1:%d", port), appType, appID)
 }
 
-// AddRawIngressRule registers a non-HTTP ingress rule (used exclusively by the SSH Tunnel manager).
+// AddRawIngressRule registers a non-HTTP ingress rule (used by SSH Tunnel and Remote DB TCP Tunnel managers).
 func (m *Manager) AddRawIngressRule(domain, serviceURL, appType string, appID int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !strings.HasPrefix(serviceURL, "ssh://") && !strings.HasPrefix(serviceURL, "http://") && !strings.HasPrefix(serviceURL, "https://") {
+	if !strings.HasPrefix(serviceURL, "ssh://") && !strings.HasPrefix(serviceURL, "tcp://") && !strings.HasPrefix(serviceURL, "http://") && !strings.HasPrefix(serviceURL, "https://") {
 		return fmt.Errorf("unsupported ingress target scheme: %s", serviceURL)
 	}
 	return m.addIngressRuleTarget(domain, serviceURL, appType, appID)

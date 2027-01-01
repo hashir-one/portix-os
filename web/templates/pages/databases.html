@@ -274,10 +274,94 @@
                         <option value="">— No database grant —</option>
                     </select>
                 </div>
+                <div class="form-group">
+                    <label class="form-label">Privilege Preset</label>
+                    <select id="newUserPrivPreset" class="form-control">
+                        <option value="all">Full Access (ALL PRIVILEGES)</option>
+                        <option value="readwrite">Read &amp; Write (SELECT, INSERT, UPDATE, DELETE)</option>
+                        <option value="read">Read Only (SELECT, SHOW VIEW)</option>
+                    </select>
+                </div>
             </div>
             <div class="modal-footer">
                 <button class="btn btn-ghost" onclick="closeModal('createUserModal')">Cancel</button>
                 <button class="btn btn-primary" onclick="createUser()">Create User</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Edit User Permissions Modal -->
+    <div class="modal-overlay" id="editUserModal">
+        <div class="modal">
+            <div class="modal-header">
+                <h3><i data-lucide="shield" style="width:18px;height:18px;vertical-align:middle;margin-right:0.5rem"></i>Edit User Permissions</h3>
+                <button class="modal-close" aria-label="Close modal" onclick="closeModal('editUserModal')"><i data-lucide="x" aria-hidden="true"></i></button>
+            </div>
+            <div class="modal-body">
+                <input type="hidden" id="editUserName">
+                <input type="hidden" id="editUserOldHost">
+                <div style="margin-bottom:0.9rem;font-size:0.86rem;color:var(--text-secondary);">
+                    Account: <code id="editUserLabel" style="font-weight:600;color:var(--text-primary);"></code>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Current Database Grants</label>
+                    <div id="editUserGrantsList" style="display:flex;flex-wrap:wrap;gap:0.4rem;font-size:0.78rem;color:var(--text-muted);">Loading…</div>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Host <span style="color:var(--text-muted);font-weight:400">(any host, IP, wildcard, or %)</span></label>
+                    <input type="text" id="editUserNewHost" class="form-control" placeholder="localhost">
+                    <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin-top:0.4rem;">
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('editUserNewHost').value='localhost'">localhost</button>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('editUserNewHost').value='172.17.%'">172.17.% (Docker)</button>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('editUserNewHost').value='%'">% (Any host)</button>
+                    </div>
+                    <label style="display:flex;align-items:center;gap:0.45rem;margin-top:0.5rem;font-size:0.8rem;color:var(--text-secondary);cursor:pointer;">
+                        <input type="checkbox" id="editUserKeepOld">
+                        <span>Keep existing host account too (clone to new host instead of moving)</span>
+                    </label>
+                </div>
+                <div class="form-group">
+                    <label class="form-label">New Password <span style="color:var(--text-muted);font-weight:400">(optional — leave blank to keep current)</span></label>
+                    <input type="text" id="editUserPass" class="form-control" placeholder="Leave blank to keep unchanged">
+                </div>
+                <div class="form-group">
+                    <label class="form-label">Update Database Grant <span style="color:var(--text-muted);font-weight:400">(optional)</span></label>
+                    <select id="editUserDb" class="form-control">
+                        <option value="">— Don't change grants —</option>
+                    </select>
+                </div>
+                <div id="editUserPrivSection" style="display:none;">
+                    <div class="form-group">
+                        <label class="form-label">Privilege Preset</label>
+                        <select id="editUserPrivPreset" class="form-control" onchange="onEditPrivPresetChange()">
+                            <option value="all">Full Access (ALL PRIVILEGES)</option>
+                            <option value="readwrite">Read &amp; Write (SELECT, INSERT, UPDATE, DELETE)</option>
+                            <option value="read">Read Only (SELECT, SHOW VIEW)</option>
+                            <option value="custom">Custom privileges…</option>
+                        </select>
+                    </div>
+                    <div id="editUserCustomPrivs" style="display:none;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:0.35rem;font-size:0.78rem;margin-bottom:0.85rem;padding:0.65rem;background:var(--bg-canvas);border:1px solid var(--border-color);border-radius:8px;">
+                        <label><input type="checkbox" class="priv-cb" value="SELECT"> SELECT</label>
+                        <label><input type="checkbox" class="priv-cb" value="INSERT"> INSERT</label>
+                        <label><input type="checkbox" class="priv-cb" value="UPDATE"> UPDATE</label>
+                        <label><input type="checkbox" class="priv-cb" value="DELETE"> DELETE</label>
+                        <label><input type="checkbox" class="priv-cb" value="CREATE"> CREATE</label>
+                        <label><input type="checkbox" class="priv-cb" value="ALTER"> ALTER</label>
+                        <label><input type="checkbox" class="priv-cb" value="DROP"> DROP</label>
+                        <label><input type="checkbox" class="priv-cb" value="INDEX"> INDEX</label>
+                        <label><input type="checkbox" class="priv-cb" value="REFERENCES"> REFERENCES</label>
+                        <label><input type="checkbox" class="priv-cb" value="CREATE VIEW"> CREATE VIEW</label>
+                        <label><input type="checkbox" class="priv-cb" value="SHOW VIEW"> SHOW VIEW</label>
+                        <label><input type="checkbox" class="priv-cb" value="EXECUTE"> EXECUTE</label>
+                        <label><input type="checkbox" class="priv-cb" value="TRIGGER"> TRIGGER</label>
+                        <label><input type="checkbox" class="priv-cb" value="LOCK TABLES"> LOCK TABLES</label>
+                    </div>
+                </div>
+                <div id="editUserError" style="display:none;margin-top:0.5rem;padding:0.55rem 0.8rem;border-radius:8px;background:var(--accent-red-glow);border:1px solid var(--accent-red-border);color:var(--accent-red-text);font-size:0.8rem;"></div>
+            </div>
+            <div class="modal-footer">
+                <button class="btn btn-ghost" onclick="closeModal('editUserModal')">Cancel</button>
+                <button class="btn btn-primary" id="saveEditUserBtn" onclick="saveEditUser()">Save Changes</button>
             </div>
         </div>
     </div>
@@ -354,11 +438,15 @@
                     allDatabases = res.data || [];
                     const isSQLite = res.engine === 'sqlite';
                     renderDatabases(allDatabases, isSQLite);
-                    // Populate user-db select
+                    // Populate user-db selects (create + edit)
                     const sel = document.getElementById('newUserDb');
-                    sel.innerHTML = '<option value="">— No database grant —</option>';
+                    const editSel = document.getElementById('editUserDb');
+                    sel.innerHTML = '<option value="">— No database grant —</option><option value="*">* (All Databases)</option>';
+                    if (editSel) editSel.innerHTML = '<option value="">— Don\'t change grants —</option><option value="*">* (All Databases)</option>';
                     allDatabases.forEach(db => {
-                        sel.innerHTML += `<option value="${escHtml(db.name)}">${escHtml(db.name)}</option>`;
+                        const opt = `<option value="${escHtml(db.name)}">${escHtml(db.name)}</option>`;
+                        sel.innerHTML += opt;
+                        if (editSel) editSel.innerHTML += opt;
                     });
                     // Update status badge
                     const label = isSQLite ? 'SQLite (Built-in)' : 'Connected';
@@ -453,12 +541,23 @@
                     if (!users.length) {
                         document.getElementById('usersTableWrap').innerHTML = `<div class="empty-hint"><i data-lucide="users" style="width:36px;height:36px"></i><p>No custom users yet</p></div>`;
                     } else {
+                        const fmtGrants = (gs) => {
+                            if (!gs || !gs.length) return '<span style="color:var(--text-muted);font-size:0.76rem;">No DB grants</span>';
+                            return gs.map(g => {
+                                const lbl = (g.privileges || []).includes('ALL PRIVILEGES') ? 'ALL' : (g.privileges || []).join(', ');
+                                return `<span class="badge badge-info" style="font-size:0.68rem;margin:1px 2px 1px 0;">${escHtml(g.database)}: ${escHtml(lbl)}</span>`;
+                            }).join('');
+                        };
                         let rows = users.map(u => `
                             <tr>
                                 <td><span class="table-name-mono">${escHtml(u.user)}</span></td>
                                 <td><code style="font-size:0.8rem;color:var(--text-muted)">${escHtml(u.host)}</code></td>
+                                <td>${fmtGrants(u.grants)}</td>
                                 <td>
-                                    <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}" title="Drop user"><i data-lucide="trash-2" style="width:14px;height:14px" aria-hidden="true"></i> Drop</button>
+                                    <div style="display:flex;gap:0.35rem;flex-wrap:wrap;">
+                                        <button type="button" class="btn btn-sm btn-ghost db-user-edit-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}"><i data-lucide="shield" style="width:14px;height:14px" aria-hidden="true"></i> Edit</button>
+                                        <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}" title="Drop user"><i data-lucide="trash-2" style="width:14px;height:14px" aria-hidden="true"></i> Drop</button>
+                                    </div>
                                 </td>
                             </tr>
                         `).join('');
@@ -469,14 +568,18 @@
                                         <div class="m-card-title mono">${escHtml(u.user)}</div>
                                         <div style="margin-top:4px;"><code style="font-size:0.78rem;">${escHtml(u.host)}</code></div>
                                     </div>
-                                    <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}">Drop</button>
+                                    <div style="display:flex;gap:0.35rem;">
+                                        <button type="button" class="btn btn-sm btn-ghost db-user-edit-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}">Edit</button>
+                                        <button type="button" class="btn btn-sm btn-danger db-user-drop-btn" data-user="${escHtml(u.user)}" data-host="${escHtml(u.host)}">Drop</button>
+                                    </div>
                                 </div>
+                                <div style="margin-top:6px;">${fmtGrants(u.grants)}</div>
                             </div>
                         `).join('');
                         document.getElementById('usersTableWrap').innerHTML = `
                             <div class="table-container desktop-table-wrap">
                                 <table class="table">
-                                    <thead><tr><th>User</th><th>Host</th><th>Actions</th></tr></thead>
+                                    <thead><tr><th>User</th><th>Host</th><th>Permissions</th><th>Actions</th></tr></thead>
                                     <tbody>${rows}</tbody>
                                 </table>
                             </div>
@@ -507,22 +610,129 @@
             } catch (e) { showToast('Request failed', 'error'); }
         }
 
+        function presetToPrivs(preset) {
+            if (preset === 'read') return ['SELECT', 'SHOW VIEW'];
+            if (preset === 'readwrite') return ['SELECT', 'INSERT', 'UPDATE', 'DELETE'];
+            return ['ALL PRIVILEGES'];
+        }
+
         async function createUser() {
             const user = document.getElementById('newUserName').value.trim();
             const password = document.getElementById('newUserPass').value.trim();
             const host = document.getElementById('newUserHost').value.trim() || 'localhost';
             const database = document.getElementById('newUserDb').value;
+            const privPreset = document.getElementById('newUserPrivPreset').value;
             if (!user || !password) { showToast('Username and password are required', 'error'); return; }
             try {
-                const res = await API.post('/databases/users', { user, password, host, database });
+                const res = await API.post('/databases/users', {
+                    user, password, host, database,
+                    privileges: database ? presetToPrivs(privPreset) : []
+                });
                 if (res.success) {
                     closeModal('createUserModal');
-                    showToast('User created: ' + user, 'success');
+                    showToast('User created: ' + user + '@' + host, 'success');
                     loadUsers();
                 } else {
                     showToast(res.error || 'Failed to create user', 'error');
                 }
             } catch (e) { showToast('Request failed', 'error'); }
+        }
+
+        function onEditPrivPresetChange() {
+            const p = document.getElementById('editUserPrivPreset').value;
+            document.getElementById('editUserCustomPrivs').style.display = p === 'custom' ? 'grid' : 'none';
+        }
+
+        async function openEditUserModal(user, host) {
+            document.getElementById('editUserName').value = user;
+            document.getElementById('editUserOldHost').value = host;
+            document.getElementById('editUserLabel').textContent = user + '@' + host;
+            document.getElementById('editUserNewHost').value = host;
+            document.getElementById('editUserKeepOld').checked = false;
+            document.getElementById('editUserPass').value = '';
+            document.getElementById('editUserDb').value = '';
+            document.getElementById('editUserPrivPreset').value = 'all';
+            document.getElementById('editUserPrivSection').style.display = 'none';
+            document.getElementById('editUserCustomPrivs').style.display = 'none';
+            document.getElementById('editUserError').style.display = 'none';
+            document.querySelectorAll('.priv-cb').forEach(cb => cb.checked = false);
+            document.getElementById('editUserGrantsList').innerHTML = 'Loading…';
+            openModal('editUserModal');
+            await refreshEditUserGrants(user, host);
+        }
+
+        async function refreshEditUserGrants(user, host) {
+            const wrap = document.getElementById('editUserGrantsList');
+            const res = await API.get('/databases/users/' + encodeURIComponent(user) + '/grants?host=' + encodeURIComponent(host));
+            if (!res.success || !res.data || !res.data.length) {
+                wrap.innerHTML = '<span>No database grants yet</span>';
+                return;
+            }
+            wrap.innerHTML = res.data.map(g => {
+                const lbl = (g.privileges || []).includes('ALL PRIVILEGES') ? 'ALL' : (g.privileges || []).join(', ');
+                return `<span class="badge badge-info" style="display:inline-flex;align-items:center;gap:5px;font-size:0.72rem;padding:4px 8px;">${escHtml(g.database)}: ${escHtml(lbl)} <button type="button" class="grant-revoke-btn" data-db="${escHtml(g.database)}" style="background:none;border:none;color:inherit;cursor:pointer;font-weight:700;padding:0;" title="Revoke">&times;</button></span>`;
+            }).join('');
+        }
+
+        async function revokeUserGrant(db) {
+            const user = document.getElementById('editUserName').value;
+            const host = document.getElementById('editUserOldHost').value;
+            const res = await API.put('/databases/users/' + encodeURIComponent(user), { host, database: db, revoke: true });
+            if (!res.success) {
+                const eb = document.getElementById('editUserError');
+                eb.textContent = res.error || 'Revoke failed';
+                eb.style.display = 'block';
+                return;
+            }
+            showToast('Revoked ' + db + ' from ' + user + '@' + host, 'success');
+            await refreshEditUserGrants(user, host);
+            loadUsers();
+        }
+
+        async function saveEditUser() {
+            const user = document.getElementById('editUserName').value;
+            const host = document.getElementById('editUserOldHost').value;
+            const newHost = document.getElementById('editUserNewHost').value.trim();
+            const keepOld = document.getElementById('editUserKeepOld').checked;
+            const password = document.getElementById('editUserPass').value;
+            const database = document.getElementById('editUserDb').value;
+            const preset = document.getElementById('editUserPrivPreset').value;
+            const eb = document.getElementById('editUserError');
+            eb.style.display = 'none';
+
+            let privileges = [];
+            if (database) {
+                if (preset === 'custom') {
+                    privileges = [...document.querySelectorAll('.priv-cb:checked')].map(cb => cb.value);
+                    if (!privileges.length) {
+                        eb.textContent = 'Select at least one privilege for custom mode.';
+                        eb.style.display = 'block';
+                        return;
+                    }
+                } else {
+                    privileges = presetToPrivs(preset);
+                }
+            }
+            const btn = document.getElementById('saveEditUserBtn');
+            btn.disabled = true;
+            try {
+                const res = await API.put('/databases/users/' + encodeURIComponent(user), {
+                    host, new_host: newHost, keep_old_host: keepOld, password, database, privileges
+                });
+                if (!res.success) {
+                    eb.textContent = res.error || 'Update failed';
+                    eb.style.display = 'block';
+                    return;
+                }
+                showToast(res.message || 'User updated', 'success');
+                closeModal('editUserModal');
+                loadUsers();
+            } catch (e) {
+                eb.textContent = 'Request failed: ' + e.message;
+                eb.style.display = 'block';
+            } finally {
+                btn.disabled = false;
+            }
         }
 
         function confirmDropDb(name) {
@@ -670,7 +880,31 @@
                         ${pmaActions}
                     </div>`;
 
-                grid.innerHTML = mysqlCard + pmaCard;
+                let remoteCard = '';
+                try {
+                    const rRes = await API.get('/databases/remote');
+                    if (rRes && rRes.success && rRes.data && rRes.data.available) {
+                        const r = rRes.data;
+                        const rCmd = r.proxy_cmd ? `<div class="mono" style="margin-top:0.4rem;padding:0.4rem 0.55rem;background:var(--bg-canvas);border:1px solid var(--border-color);border-radius:6px;font-size:0.7rem;word-break:break-all;">${escHtml(r.proxy_cmd)}</div>` : '';
+                        remoteCard = `
+                            <div class="card" style="padding:1rem;background:var(--bg-tertiary);border-radius:10px">
+                                <div style="display:flex;align-items:center;gap:0.5rem;margin-bottom:0.5rem">
+                                    <i data-lucide="globe" style="width:16px;height:16px;color:#38bdf8"></i>
+                                    <strong style="font-size:0.85rem">Remote DB Domain</strong>
+                                </div>
+                                <div style="font-size:0.8rem;color:var(--text-secondary);line-height:1.8">
+                                    <div>${dot(r.enabled)}TCP Tunnel: <b>${r.enabled ? escHtml(r.domain) : 'Disabled'}</b></div>
+                                    <div style="color:var(--text-muted);font-size:0.74rem;">Routes domain → <code>127.0.0.1:3306</code> via Cloudflare Tunnel</div>
+                                    ${rCmd}
+                                </div>
+                                <button class="btn btn-sm btn-primary" onclick="openRemoteDbModal()" style="margin-top:0.55rem;font-size:0.75rem">
+                                    <i data-lucide="settings-2" style="width:12px;height:12px"></i> ${r.enabled ? 'Manage Domain' : 'Assign Domain'}
+                                </button>
+                            </div>`;
+                    }
+                } catch (e) {}
+
+                grid.innerHTML = mysqlCard + pmaCard + remoteCard;
             } catch (e) {
                 grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1"><p>Failed to load status</p></div>`;
             }
@@ -739,7 +973,84 @@
             }
         }
 
+        document.addEventListener('change', (e) => {
+            if (e.target && e.target.id === 'editUserDb') {
+                document.getElementById('editUserPrivSection').style.display = e.target.value ? 'block' : 'none';
+            }
+        });
+
+        let remoteDbPicker = null;
+        let remoteDbCurrentDomain = '';
+        function openRemoteDbModal() {
+            if (!remoteDbPicker) {
+                remoteDbPicker = PortixDomainPicker.mount('#remoteDbDomainPicker', {
+                    placeholder: 'db',
+                    onChange: () => {
+                        document.getElementById('remoteDbSaveBtn').disabled = !(remoteDbPicker && remoteDbPicker.isValid());
+                    }
+                });
+            }
+            document.getElementById('remoteDbStatusBox').style.display = 'none';
+            document.getElementById('remoteDbSnippets').style.display = 'none';
+            document.getElementById('remoteDbSaveBtn').disabled = true;
+            API.get('/databases/remote').then(res => {
+                const d = (res && res.success && res.data) ? res.data : {};
+                remoteDbCurrentDomain = d.domain || '';
+                document.getElementById('remoteDbDisableBtn').style.display = d.enabled ? 'inline-flex' : 'none';
+                if (d.enabled && d.domain) {
+                    const sub = d.domain.split('.')[0] || '';
+                    if (remoteDbPicker) remoteDbPicker.setValue(sub);
+                    document.getElementById('remoteDbProxyCmd').textContent = d.proxy_cmd || '';
+                    document.getElementById('remoteDbMysqlCmd').textContent = d.mysql_cmd || '';
+                    document.getElementById('remoteDbSnippets').style.display = 'block';
+                }
+            });
+            document.getElementById('remoteDbModal').classList.add('active');
+        }
+        async function saveRemoteDbTunnel() {
+            const domain = remoteDbPicker ? remoteDbPicker.getFQDN() : '';
+            const box = document.getElementById('remoteDbStatusBox');
+            box.style.display = 'none';
+            const btn = document.getElementById('remoteDbSaveBtn');
+            btn.disabled = true;
+            try {
+                const res = await API.put('/databases/remote', { enabled: true, domain });
+                if (!res.success) {
+                    box.style.background = 'rgba(239,68,68,0.12)';
+                    box.style.border = '1px solid rgba(239,68,68,0.35)';
+                    box.style.color = '#f87171';
+                    box.textContent = res.error || 'Failed to assign remote DB domain';
+                    box.style.display = 'block';
+                    return;
+                }
+                const d = res.data || {};
+                box.style.background = 'rgba(16,185,129,0.12)';
+                box.style.border = '1px solid rgba(16,185,129,0.35)';
+                box.style.color = '#10b981';
+                box.textContent = res.message || 'Remote DB domain active';
+                box.style.display = 'block';
+                document.getElementById('remoteDbProxyCmd').textContent = d.proxy_cmd || '';
+                document.getElementById('remoteDbMysqlCmd').textContent = d.mysql_cmd || '';
+                document.getElementById('remoteDbSnippets').style.display = 'block';
+                document.getElementById('remoteDbDisableBtn').style.display = 'inline-flex';
+                loadStatus();
+            } finally {
+                btn.disabled = false;
+            }
+        }
+        async function disableRemoteDbTunnel() {
+            const res = await API.put('/databases/remote', { enabled: false });
+            if (!res.success) { showToast(res.error || 'Disable failed', 'error'); return; }
+            showToast('Remote DB domain disabled', 'success');
+            closeModal('remoteDbModal');
+            loadStatus();
+        }
+
         document.addEventListener('click', (e) => {
+            const revokeBtn = e.target.closest('.grant-revoke-btn');
+            if (revokeBtn) { revokeUserGrant(revokeBtn.dataset.db); return; }
+            const editBtn = e.target.closest('.db-user-edit-btn');
+            if (editBtn) { openEditUserModal(editBtn.dataset.user, editBtn.dataset.host); return; }
             const uBtn = e.target.closest('.db-user-drop-btn');
             if (uBtn) { confirmDropUser(uBtn.dataset.user, uBtn.dataset.host); return; }
             const btn = e.target.closest('.db-act-btn');
@@ -816,6 +1127,37 @@
             <button class="btn btn-ghost"
                 onclick="document.getElementById('pmaTunnelModal').classList.remove('active')">Cancel</button>
             <button class="btn btn-primary" id="pmaTunnelBtn" onclick="setupPmaTunnel()">Set Up Tunnel</button>
+        </div>
+    </div>
+</div>
+
+<!-- Remote DB Domain Modal (Cloudflare Tunnel TCP -> 127.0.0.1:3306) -->
+<div class="modal-overlay" id="remoteDbModal">
+    <div class="modal">
+        <div class="modal-header">
+            <h3><i data-lucide="globe" style="width:16px;height:16px;vertical-align:middle;margin-right:0.4rem"></i>Remote DB Domain (TCP :3306)</h3>
+            <button class="modal-close" aria-label="Close modal" onclick="closeModal('remoteDbModal')"><i data-lucide="x" aria-hidden="true"></i></button>
+        </div>
+        <div class="modal-body">
+            <p style="font-size:0.83rem;color:var(--text-secondary);margin-bottom:0.85rem;line-height:1.5;">
+                Assigns a subdomain to <code>tcp://127.0.0.1:3306</code> via Cloudflare Tunnel. Standard orange-cloud HTTP proxy cannot carry raw MySQL TCP — Tunnel TCP works behind CGNAT/Jio without exposing port <code>3306</code> publicly. Connections arrive from <code>127.0.0.1</code> (so <code>localhost</code>, <code>127.0.0.1</code>, or <code>%</code> DB users work).
+            </p>
+            <div class="form-group">
+                <label class="form-label">Subdomain</label>
+                <div id="remoteDbDomainPicker"></div>
+            </div>
+            <div id="remoteDbSnippets" style="display:none;margin-top:0.75rem;padding:0.75rem;border-radius:8px;background:var(--bg-canvas);border:1px solid var(--border-color);font-size:0.76rem;line-height:1.6;">
+                <div style="color:var(--text-muted);margin-bottom:0.25rem;">1. Run on your PC / client machine:</div>
+                <code id="remoteDbProxyCmd" style="display:block;word-break:break-all;margin-bottom:0.5rem;"></code>
+                <div style="color:var(--text-muted);margin-bottom:0.25rem;">2. Connect MySQL client (DBeaver, Workbench, CLI):</div>
+                <code id="remoteDbMysqlCmd" style="display:block;word-break:break-all;"></code>
+            </div>
+            <div id="remoteDbStatusBox" style="display:none;margin-top:0.75rem;padding:0.6rem 0.85rem;border-radius:8px;font-size:0.82rem;font-weight:500;"></div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-danger" id="remoteDbDisableBtn" style="display:none;margin-right:auto;" onclick="disableRemoteDbTunnel()">Disable</button>
+            <button class="btn btn-ghost" onclick="closeModal('remoteDbModal')">Close</button>
+            <button class="btn btn-primary" id="remoteDbSaveBtn" onclick="saveRemoteDbTunnel()">Save Domain</button>
         </div>
     </div>
 </div>

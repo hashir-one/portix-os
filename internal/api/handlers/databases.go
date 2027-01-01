@@ -191,10 +191,11 @@ func (h *DatabaseHandler) CreateUser(c *gin.Context) {
 		return
 	}
 	var req struct {
-		User     string `json:"user"`
-		Password string `json:"password"`
-		Host     string `json:"host"`
-		Database string `json:"database"`
+		User       string   `json:"user"`
+		Password   string   `json:"password"`
+		Host       string   `json:"host"`
+		Database   string   `json:"database"`
+		Privileges []string `json:"privileges"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.User == "" || req.Password == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Username and password are required"})
@@ -203,11 +204,153 @@ func (h *DatabaseHandler) CreateUser(c *gin.Context) {
 	if req.Host == "" {
 		req.Host = "localhost"
 	}
-	if err := h.mgr.CreateUser(req.User, req.Password, req.Host, req.Database); err != nil {
+	if err := h.mgr.CreateUserWithPrivileges(req.User, req.Password, req.Host, req.Database, req.Privileges); err != nil {
 		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "User created: " + req.User + "@" + req.Host})
+}
+
+// GetUserGrants handles GET /api/databases/users/:user/grants?host=...
+func (h *DatabaseHandler) GetUserGrants(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": []dbmanager.DBGrant{}})
+		return
+	}
+	user := c.Param("user")
+	host := c.DefaultQuery("host", "localhost")
+	grants, err := h.mgr.ListUserGrants(user, host)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": grants})
+}
+
+// UpdateUser handles PUT /api/databases/users/:user (updates grants, password, and/or host).
+func (h *DatabaseHandler) UpdateUser(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Database users are not used in Android SQLite mode"})
+		return
+	}
+	user := c.Param("user")
+	var req dbmanager.UpdateUserRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid JSON payload"})
+		return
+	}
+	req.User = user
+	targetHost, err := h.mgr.UpdateUser(req)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	grants, _ := h.mgr.ListUserGrants(user, targetHost)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Updated " + user + "@" + targetHost,
+		"data":    gin.H{"user": user, "host": targetHost, "grants": grants},
+	})
+}
+
+const remoteDBTarget = "tcp://127.0.0.1:3306"
+
+func buildRemoteDBSnippets(domain string) (proxyCmd, mysqlCmd string) {
+	if domain == "" {
+		return "", ""
+	}
+	proxyCmd = fmt.Sprintf("cloudflared access tcp --hostname %s --url 127.0.0.1:3307", domain)
+	mysqlCmd = "mysql -h 127.0.0.1 -P 3307 -u <db_user> -p"
+	return proxyCmd, mysqlCmd
+}
+
+func (h *DatabaseHandler) currentRemoteDBDomain() string {
+	var domain string
+	_ = database.DB().QueryRow(
+		"SELECT domain FROM tunnel_ingress_rules WHERE target = ? LIMIT 1", remoteDBTarget,
+	).Scan(&domain)
+	return domain
+}
+
+// GetRemoteDBStatus handles GET /api/databases/remote.
+func (h *DatabaseHandler) GetRemoteDBStatus(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"enabled": false, "available": false}})
+		return
+	}
+	domain := h.currentRemoteDBDomain()
+	proxyCmd, mysqlCmd := buildRemoteDBSnippets(domain)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"data": gin.H{
+			"available": true,
+			"enabled":   domain != "",
+			"domain":    domain,
+			"target":    remoteDBTarget,
+			"proxy_cmd": proxyCmd,
+			"mysql_cmd": mysqlCmd,
+		},
+	})
+}
+
+// UpdateRemoteDBTunnel handles PUT /api/databases/remote (binds a subdomain to tcp://127.0.0.1:3306 via Cloudflare Tunnel).
+func (h *DatabaseHandler) UpdateRemoteDBTunnel(c *gin.Context) {
+	if h.useSQLite() {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Remote MySQL/MariaDB tunnel is only available in Linux/PortixOS mode"})
+		return
+	}
+	var req struct {
+		Enabled bool   `json:"enabled"`
+		Domain  string `json:"domain"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": "Invalid JSON payload"})
+		return
+	}
+	if h.tunnelMgr == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "error": "Tunnel manager not available — configure Cloudflare first"})
+		return
+	}
+	currentDomain := h.currentRemoteDBDomain()
+	if !req.Enabled {
+		if currentDomain != "" {
+			if err := h.tunnelMgr.RemoveIngressRule(currentDomain); err != nil {
+				c.JSON(http.StatusOK, gin.H{"success": false, "error": "Failed to remove remote DB tunnel: " + err.Error()})
+				return
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "message": "Remote DB domain disabled", "data": gin.H{"enabled": false, "domain": ""}})
+		return
+	}
+	fqdn, err := EnforceDomainAvailability(nil, req.Domain, currentDomain, false)
+	if err != nil {
+		var dce *DomainCheckError
+		if errors.As(err, &dce) {
+			c.JSON(dce.StatusCode, gin.H{"success": false, "error": dce.Error(), "check": dce.Result})
+			return
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error()})
+		return
+	}
+	if err := h.tunnelMgr.AddRawIngressRule(fqdn, remoteDBTarget, "custom", 0); err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "error": "Failed to wire TCP tunnel: " + err.Error()})
+		return
+	}
+	if currentDomain != "" && !strings.EqualFold(currentDomain, fqdn) {
+		_ = h.tunnelMgr.RemoveIngressRule(currentDomain)
+	}
+	proxyCmd, mysqlCmd := buildRemoteDBSnippets(fqdn)
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "Remote DB tunnel active on " + fqdn + " → " + remoteDBTarget,
+		"data": gin.H{
+			"enabled":   true,
+			"domain":    fqdn,
+			"target":    remoteDBTarget,
+			"proxy_cmd": proxyCmd,
+			"mysql_cmd": mysqlCmd,
+		},
+	})
 }
 
 // DropUser drops a MySQL user

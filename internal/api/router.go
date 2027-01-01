@@ -402,8 +402,12 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 
 		// Database Management - specific routes FIRST
 		dbHandler := handlers.NewDatabaseHandler(tunnelMgr)
+		protectedAPI.GET("/databases/remote", dbHandler.GetRemoteDBStatus)
+		protectedAPI.PUT("/databases/remote", dbHandler.UpdateRemoteDBTunnel)
 		protectedAPI.GET("/databases/users", dbHandler.ListUsers)
 		protectedAPI.POST("/databases/users", dbHandler.CreateUser)
+		protectedAPI.GET("/databases/users/:user/grants", dbHandler.GetUserGrants)
+		protectedAPI.PUT("/databases/users/:user", dbHandler.UpdateUser)
 		protectedAPI.GET("/databases/status", dbHandler.GetStatus)
 		protectedAPI.POST("/databases/phpmyadmin/tunnel", dbHandler.SetupPhpMyAdminTunnel)
 		protectedAPI.GET("/databases", dbHandler.ListDatabases)

@@ -27,10 +27,48 @@ type Database struct {
 	Tables int    `json:"tables"`
 }
 
-// DBUser represents a MySQL user
+// DBGrant describes privileges granted to a MariaDB/MySQL user on one database (or "*").
+type DBGrant struct {
+	Database   string   `json:"database"`
+	Privileges []string `json:"privileges"`
+	Raw        string   `json:"raw"`
+}
+
+// DBUser represents a MySQL user and its current database grants.
 type DBUser struct {
-	User string `json:"user"`
-	Host string `json:"host"`
+	User   string    `json:"user"`
+	Host   string    `json:"host"`
+	Grants []DBGrant `json:"grants"`
+}
+
+// UpdateUserRequest configures permission, password, or host updates for an existing MariaDB/MySQL user.
+type UpdateUserRequest struct {
+	User        string   `json:"user"`
+	Host        string   `json:"host"`
+	NewHost     string   `json:"new_host"`
+	KeepOldHost bool     `json:"keep_old_host"`
+	Password    string   `json:"password"`
+	Database    string   `json:"database"`
+	Privileges  []string `json:"privileges"`
+	Revoke      bool     `json:"revoke"`
+}
+
+var allowedPrivileges = map[string]bool{
+	"ALL PRIVILEGES": true,
+	"SELECT":         true,
+	"INSERT":         true,
+	"UPDATE":         true,
+	"DELETE":         true,
+	"CREATE":         true,
+	"ALTER":          true,
+	"DROP":           true,
+	"INDEX":          true,
+	"REFERENCES":     true,
+	"CREATE VIEW":    true,
+	"SHOW VIEW":      true,
+	"EXECUTE":        true,
+	"TRIGGER":        true,
+	"LOCK TABLES":    true,
 }
 
 // mysqlExec runs a mariadb/mysql command as root (socket auth), keeping stderr separate from stdout.
@@ -192,11 +230,128 @@ func (m *Manager) ListUsers() ([]DBUser, error) {
 		}
 		users = append(users, DBUser{User: user, Host: host})
 	}
+	for i := range users {
+		if grants, gErr := m.ListUserGrants(users[i].User, users[i].Host); gErr == nil {
+			users[i].Grants = grants
+		}
+		if users[i].Grants == nil {
+			users[i].Grants = []DBGrant{}
+		}
+	}
 	return users, nil
+}
+
+// ListUserGrants returns non-USAGE grants for a MySQL/MariaDB user@host.
+func (m *Manager) ListUserGrants(user, host string) ([]DBGrant, error) {
+	if host == "" {
+		host = "localhost"
+	}
+	if !isValidName(user) {
+		return nil, fmt.Errorf("invalid username")
+	}
+	if !isValidHost(host) {
+		return nil, fmt.Errorf("invalid host")
+	}
+	out, err := m.mysqlExec(fmt.Sprintf("SHOW GRANTS FOR '%s'@'%s'", sanitize(user), sanitize(host)))
+	if err != nil {
+		return nil, err
+	}
+	var grants []DBGrant
+	for _, line := range strings.Split(out, "\n") {
+		if g, ok := parseGrantLine(line); ok {
+			grants = append(grants, g)
+		}
+	}
+	if grants == nil {
+		grants = []DBGrant{}
+	}
+	return grants, nil
+}
+
+func parseGrantLine(line string) (DBGrant, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(strings.ToUpper(trimmed), "GRANT ") {
+		return DBGrant{}, false
+	}
+	body := trimmed[6:]
+	onIdx := strings.Index(strings.ToUpper(body), " ON ")
+	if onIdx < 0 {
+		return DBGrant{}, false
+	}
+	privStr := strings.TrimSpace(body[:onIdx])
+	if strings.EqualFold(privStr, "USAGE") {
+		return DBGrant{}, false
+	}
+	rest := body[onIdx+4:]
+	toIdx := strings.Index(strings.ToUpper(rest), " TO ")
+	if toIdx < 0 {
+		return DBGrant{}, false
+	}
+	scope := strings.TrimSpace(rest[:toIdx])
+	scope = strings.TrimSuffix(scope, ".*")
+	scope = strings.Trim(scope, "`")
+	scope = strings.ReplaceAll(scope, `\-`, "-")
+	scope = strings.ReplaceAll(scope, `\_`, "_")
+
+	var privs []string
+	for _, p := range strings.Split(privStr, ",") {
+		p = strings.TrimSpace(strings.ToUpper(p))
+		if p != "" {
+			privs = append(privs, p)
+		}
+	}
+	return DBGrant{Database: scope, Privileges: privs, Raw: trimmed}, true
+}
+
+func normalizePrivileges(privs []string) ([]string, error) {
+	if len(privs) == 0 {
+		return []string{"ALL PRIVILEGES"}, nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, raw := range privs {
+		p := strings.ToUpper(strings.TrimSpace(raw))
+		if p == "" {
+			continue
+		}
+		if p == "ALL" {
+			p = "ALL PRIVILEGES"
+		}
+		if !allowedPrivileges[p] {
+			return nil, fmt.Errorf("unsupported privilege: %s", raw)
+		}
+		if p == "ALL PRIVILEGES" {
+			return []string{"ALL PRIVILEGES"}, nil
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"ALL PRIVILEGES"}, nil
+	}
+	return out, nil
+}
+
+func formatGrantScope(database string) (string, error) {
+	db := strings.TrimSpace(database)
+	if db == "*" {
+		return "*.*", nil
+	}
+	if !isValidName(db) {
+		return "", fmt.Errorf("invalid database name")
+	}
+	return fmt.Sprintf("`%s`.*", sanitize(db)), nil
 }
 
 // CreateUser creates a MySQL user and optionally grants access to a database
 func (m *Manager) CreateUser(user, password, host, database string) error {
+	return m.CreateUserWithPrivileges(user, password, host, database, nil)
+}
+
+// CreateUserWithPrivileges creates a MySQL user and optionally grants specified privileges on a database.
+func (m *Manager) CreateUserWithPrivileges(user, password, host, database string, privs []string) error {
 	if host == "" {
 		host = "localhost"
 	}
@@ -206,6 +361,9 @@ func (m *Manager) CreateUser(user, password, host, database string) error {
 	if !isValidName(user) {
 		return fmt.Errorf("invalid username")
 	}
+	if !isValidHost(host) {
+		return fmt.Errorf("invalid host pattern (use localhost, %%, IP, CIDR/wildcard like 172.17.%%, or hostname)")
+	}
 
 	createSQL := fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%s' IDENTIFIED BY '%s'",
 		sanitize(user), sanitize(host), sanitize(password))
@@ -213,16 +371,136 @@ func (m *Manager) CreateUser(user, password, host, database string) error {
 		return err
 	}
 
-	if database != "" && isValidName(database) {
-		grantSQL := fmt.Sprintf("GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s'; FLUSH PRIVILEGES",
-			sanitize(database), sanitize(user), sanitize(host))
+	if database != "" {
+		scope, err := formatGrantScope(database)
+		if err != nil {
+			return err
+		}
+		normPrivs, err := normalizePrivileges(privs)
+		if err != nil {
+			return err
+		}
+		grantSQL := fmt.Sprintf("GRANT %s ON %s TO '%s'@'%s'; FLUSH PRIVILEGES",
+			strings.Join(normPrivs, ", "), scope, sanitize(user), sanitize(host))
 		if _, err := m.mysqlExec(grantSQL); err != nil {
 			return err
 		}
 	} else {
-		m.mysqlExec("FLUSH PRIVILEGES")
+		_, _ = m.mysqlExec("FLUSH PRIVILEGES")
 	}
 	return nil
+}
+
+// UpdateUser updates an existing MariaDB/MySQL user's privileges, password, and/or host (rename or clone).
+func (m *Manager) UpdateUser(req UpdateUserRequest) (string, error) {
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		host = "localhost"
+	}
+	if !isValidName(req.User) {
+		return "", fmt.Errorf("invalid username")
+	}
+	if !isValidHost(host) {
+		return "", fmt.Errorf("invalid current host")
+	}
+	targetHost := host
+	newHost := strings.TrimSpace(req.NewHost)
+	cloned := false
+	if newHost != "" && newHost != host {
+		if !isValidHost(newHost) {
+			return "", fmt.Errorf("invalid new host pattern")
+		}
+		if req.KeepOldHost {
+			cloned = true
+			if req.Password != "" {
+				sql := fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%s' IDENTIFIED BY '%s'",
+					sanitize(req.User), sanitize(newHost), sanitize(req.Password))
+				if _, err := m.mysqlExec(sql); err != nil {
+					return "", err
+				}
+			} else {
+				hashOut, err := m.mysqlExec(fmt.Sprintf(
+					"SELECT COALESCE(Password, '') FROM mysql.user WHERE User = '%s' AND Host = '%s' LIMIT 1",
+					sanitize(req.User), sanitize(host),
+				))
+				hash := strings.TrimSpace(hashOut)
+				if err != nil || !strings.HasPrefix(hash, "*") {
+					return "", fmt.Errorf("enter a password to copy this user to a new host (%s)", newHost)
+				}
+				sql := fmt.Sprintf("CREATE USER IF NOT EXISTS '%s'@'%s' IDENTIFIED BY PASSWORD '%s'",
+					sanitize(req.User), sanitize(newHost), sanitize(hash))
+				if _, err := m.mysqlExec(sql); err != nil {
+					return "", err
+				}
+			}
+			// Copy existing grants when cloning without specifying a single override database.
+			if req.Database == "" {
+				if existing, gErr := m.ListUserGrants(req.User, host); gErr == nil {
+					for _, g := range existing {
+						if scope, sErr := formatGrantScope(g.Database); sErr == nil && len(g.Privileges) > 0 {
+							_, _ = m.mysqlExec(fmt.Sprintf("GRANT %s ON %s TO '%s'@'%s'",
+								strings.Join(g.Privileges, ", "), scope, sanitize(req.User), sanitize(newHost)))
+						}
+					}
+				}
+			}
+		} else {
+			sql := fmt.Sprintf("RENAME USER '%s'@'%s' TO '%s'@'%s'",
+				sanitize(req.User), sanitize(host), sanitize(req.User), sanitize(newHost))
+			if _, err := m.mysqlExec(sql); err != nil {
+				return "", err
+			}
+		}
+		targetHost = newHost
+	}
+
+	if req.Password != "" && !cloned {
+		sql := fmt.Sprintf("ALTER USER '%s'@'%s' IDENTIFIED BY '%s'",
+			sanitize(req.User), sanitize(targetHost), sanitize(req.Password))
+		if _, err := m.mysqlExec(sql); err != nil {
+			return targetHost, err
+		}
+	}
+
+	if req.Database != "" {
+		scope, err := formatGrantScope(req.Database)
+		if err != nil {
+			return targetHost, err
+		}
+		existing, _ := m.ListUserGrants(req.User, targetHost)
+		hasDBGrant := false
+		for _, g := range existing {
+			if strings.EqualFold(g.Database, strings.TrimSpace(req.Database)) {
+				hasDBGrant = true
+				break
+			}
+		}
+		if req.Revoke {
+			if hasDBGrant {
+				if _, err := m.mysqlExec(fmt.Sprintf("REVOKE ALL PRIVILEGES ON %s FROM '%s'@'%s'",
+					scope, sanitize(req.User), sanitize(targetHost))); err != nil {
+					return targetHost, err
+				}
+			}
+		} else {
+			normPrivs, err := normalizePrivileges(req.Privileges)
+			if err != nil {
+				return targetHost, err
+			}
+			// Revoke prior database-level grant first so downgrading (e.g. ALL -> SELECT) actually takes effect.
+			if hasDBGrant {
+				_, _ = m.mysqlExec(fmt.Sprintf("REVOKE ALL PRIVILEGES ON %s FROM '%s'@'%s'",
+					scope, sanitize(req.User), sanitize(targetHost)))
+			}
+			if _, err := m.mysqlExec(fmt.Sprintf("GRANT %s ON %s TO '%s'@'%s'",
+				strings.Join(normPrivs, ", "), scope, sanitize(req.User), sanitize(targetHost))); err != nil {
+				return targetHost, err
+			}
+		}
+	}
+
+	_, _ = m.mysqlExec("FLUSH PRIVILEGES")
+	return targetHost, nil
 }
 
 // DropUser drops a MySQL user
@@ -243,6 +521,20 @@ func sanitize(s string) string {
 	s = strings.ReplaceAll(s, "\\", "\\\\") // Escape backslashes first
 	s = strings.ReplaceAll(s, "'", "''")
 	return s
+}
+
+// isValidHost validates MariaDB/MySQL host patterns (localhost, %, IP, CIDR/wildcard, or DNS hostname).
+func isValidHost(h string) bool {
+	if h == "" || len(h) > 255 {
+		return false
+	}
+	for _, c := range h {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '%' || c == '-' || c == '/') {
+			return false
+		}
+	}
+	return true
 }
 
 // isValidName validates identifiers to prevent injection
