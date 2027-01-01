@@ -218,6 +218,8 @@ func (a *App) drawTopologyPipeline(c *image.RGBA, gy int, elapsed float64, si Sy
 
 	// Tapping the live pipeline opens IPv6 & SIM WAN directly
 	a.addHit(Rect{32, gy, a.fb.Width - 64, lay.divY - gy}, func() {
-		a.openNetworkPage()
+		a.requireUnlock(func() {
+			a.openNetworkPage()
+		})
 	})
 }

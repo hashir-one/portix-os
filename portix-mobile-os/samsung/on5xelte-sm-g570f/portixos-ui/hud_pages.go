@@ -287,28 +287,35 @@ func (a *App) drawNavBar() {
 
 		target := t.page
 		a.addHit(r, func() {
-			a.mu.Lock()
-			changed := a.page != target
-			a.page = target
-			a.dirty = true
-			src := a.logSource
-			hasLogs := len(a.logWrapped) > 0
-			a.mu.Unlock()
-			a.kickRender()
-			if target == PageLogs && (changed || !hasLogs) {
-				a.loadLogsAsync(src, !hasLogs)
-			} else if target == PageServices {
+			goTab := func() {
 				a.mu.Lock()
-				prev := a.info
+				changed := a.page != target
+				a.page = target
+				a.dirty = true
+				src := a.logSource
+				hasLogs := len(a.logWrapped) > 0
 				a.mu.Unlock()
-				go func() {
-					info := RefreshSlowSysInfo(prev)
+				a.kickRender()
+				if target == PageLogs && (changed || !hasLogs) {
+					a.loadLogsAsync(src, !hasLogs)
+				} else if target == PageServices {
 					a.mu.Lock()
-					a.info = info
-					a.dirty = true
+					prev := a.info
 					a.mu.Unlock()
-					a.kickRender()
-				}()
+					go func() {
+						info := RefreshSlowSysInfo(prev)
+						a.mu.Lock()
+						a.info = info
+						a.dirty = true
+						a.mu.Unlock()
+						a.kickRender()
+					}()
+				}
+			}
+			if target != PageHUD {
+				a.requireUnlock(goTab)
+			} else {
+				goTab()
 			}
 		})
 	}
@@ -379,17 +386,19 @@ func (a *App) drawHUD() {
 		pW := DrawPill(c, px, 214, pText, 16, pCol, pBg, pBd)
 		infoSnap := si
 		a.addHit(Rect{px, 206, pW, 48}, func() {
-			bcLine := "N/A"
-			if infoSnap.BCMode != "" {
-				holdTxt := "OFF"
-				if infoSnap.BCSlate {
-					holdTxt = "PAUSED"
+			a.requireUnlock(func() {
+				bcLine := "N/A"
+				if infoSnap.BCMode != "" {
+					holdTxt := "OFF"
+					if infoSnap.BCSlate {
+						holdTxt = "PAUSED"
+					}
+					bcLine = fmt.Sprintf("%s · %s (Hold: %s)", strings.ToUpper(infoSnap.BCMode), strings.ToUpper(infoSnap.BCEff), holdTxt)
 				}
-				bcLine = fmt.Sprintf("%s · %s (Hold: %s)", strings.ToUpper(infoSnap.BCMode), strings.ToUpper(infoSnap.BCEff), holdTxt)
-			}
-			body := fmt.Sprintf("Mode: %s\nCPU Clock: %d MHz  ·  MIF Bus: %d MHz\nBattery: %.1f°C (%d%%)  ·  SoC: %.1f°C\nBattery Care: %s",
-				infoSnap.PowerMode, infoSnap.PowerFreqMHz, infoSnap.PowerMifMHz, infoSnap.TempC, infoSnap.BatPct, infoSnap.SoCTempC, bcLine)
-			a.showModal("Adaptive Power & Thermals", body, []modalAction{{label: "Close", primary: true, fn: func() {}}})
+				body := fmt.Sprintf("Mode: %s\nCPU Clock: %d MHz  ·  MIF Bus: %d MHz\nBattery: %.1f°C (%d%%)  ·  SoC: %.1f°C\nBattery Care: %s",
+					infoSnap.PowerMode, infoSnap.PowerFreqMHz, infoSnap.PowerMifMHz, infoSnap.TempC, infoSnap.BatPct, infoSnap.SoCTempC, bcLine)
+				a.showModal("Adaptive Power & Thermals", body, []modalAction{{label: "Close", primary: true, fn: func() {}}})
+			})
 		})
 	}
 
@@ -416,11 +425,13 @@ func (a *App) drawHUD() {
 	DrawTextCenter(c, int(hrX), int(hrY)+4, fmt.Sprintf("%d/%d", si.ActiveCount, max(1, si.TotalSvcs)), 32, true, color.RGBA{248, 250, 252, 255})
 	DrawTextCenter(c, int(hrX), int(hrY)+30, ringTag, 13, true, ringCol)
 	a.addHit(Rect{int(hrX) - 76, int(hrY) - 76, 152, 152}, func() {
-		a.mu.Lock()
-		a.page = PageServices
-		a.dirty = true
-		a.mu.Unlock()
-		a.kickRender()
+		a.requireUnlock(func() {
+			a.mu.Lock()
+			a.page = PageServices
+			a.dirty = true
+			a.mu.Unlock()
+			a.kickRender()
+		})
 	})
 
 	// Contextual alert banner dynamic content (shell pre-baked in hudStaticBg)
@@ -438,11 +449,13 @@ func (a *App) drawHUD() {
 		DrawText(c, ar.X+46, ar.Y+36, truncateText(msg, ar.W-134, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
 		DrawText(c, ar.X+ar.W-76, ar.Y+36, "FIX ›", 18, true, ColRose)
 		a.addHit(ar, func() {
-			a.mu.Lock()
-			a.page = PageServices
-			a.dirty = true
-			a.mu.Unlock()
-			a.kickRender()
+			a.requireUnlock(func() {
+				a.mu.Lock()
+				a.page = PageServices
+				a.dirty = true
+				a.mu.Unlock()
+				a.kickRender()
+			})
 		})
 		yOff += 74
 	} else if alertMode == 2 {
@@ -452,7 +465,9 @@ func (a *App) drawHUD() {
 		DrawText(c, ar.X+46, ar.Y+36, truncateText(fmt.Sprintf("Thermal Guard paused Docker (%.1f°C)", si.TempC), ar.W-72, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
 		infoSnap := si
 		a.addHit(ar, func() {
-			a.showModal("Thermal Guard Active", fmt.Sprintf("Battery: %.1f°C (%d%%)\nSoC: %.1f°C\nDocker pauses at 46°C and resumes when cool.", infoSnap.TempC, infoSnap.BatPct, infoSnap.SoCTempC), []modalAction{{label: "Close", primary: true, fn: func() {}}})
+			a.requireUnlock(func() {
+				a.showModal("Thermal Guard Active", fmt.Sprintf("Battery: %.1f°C (%d%%)\nSoC: %.1f°C\nDocker pauses at 46°C and resumes when cool.", infoSnap.TempC, infoSnap.BatPct, infoSnap.SoCTempC), []modalAction{{label: "Close", primary: true, fn: func() {}}})
+			})
 		})
 		yOff += 74
 	} else if alertMode == 3 {
@@ -462,7 +477,9 @@ func (a *App) drawHUD() {
 		DrawText(c, ar.X+46, ar.Y+36, "SD data drive missing — tap to fix", 18, true, color.RGBA{254, 205, 211, 255})
 		DrawText(c, ar.X+ar.W-76, ar.Y+36, "FIX ›", 18, true, ColRose)
 		a.addHit(ar, func() {
-			a.openStoragePage()
+			a.requireUnlock(func() {
+				a.openStoragePage()
+			})
 		})
 		yOff += 74
 	} else if alertMode == 4 {
@@ -476,13 +493,15 @@ func (a *App) drawHUD() {
 		DrawText(c, ar.X+46, ar.Y+36, truncateText(msg, ar.W-142, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
 		DrawText(c, ar.X+ar.W-84, ar.Y+36, "WIFI ›", 18, true, ColRose)
 		a.addHit(ar, func() {
-			a.mu.Lock()
-			a.prevPage = PageHUD
-			a.wizardMode = false
-			a.page = PageWifiList
-			a.dirty = true
-			a.mu.Unlock()
-			a.triggerWifiScan()
+			a.requireUnlock(func() {
+				a.mu.Lock()
+				a.prevPage = PageHUD
+				a.wizardMode = false
+				a.page = PageWifiList
+				a.dirty = true
+				a.mu.Unlock()
+				a.triggerWifiScan()
+			})
 		})
 		yOff += 74
 	}
@@ -564,14 +583,16 @@ func (a *App) drawHUD() {
 	DrawProgressBar(c, sx2, sy+48, a.fb.Width-58-sx2, 9, a.dispDisk/100.0, dkCol)
 	DrawText(c, sx2, sy+82, truncateText(fmt.Sprintf("%.1fG free / %.1fG · Clean ›", intFreeGB, si.DiskTotGB), a.fb.Width-58-sx2, 15, false), 15, false, dkCol)
 	a.addHit(Rect{a.fb.Width / 2, sy, a.fb.Width/2 - 32, 102}, func() {
-		a.showConfirm("Safe Disk Cleanup", "Clears /var/cache/apk/* and /tmp files older than 24h.\nDocker volumes, DBs & configs stay untouched.", "Clean Now", false, func() {
-			_, msg := QuickCleanSafe()
-			a.mu.Lock()
-			a.info = ReadFastSysInfo(a.info)
-			a.setToastLocked(msg, false)
-			a.dirty = true
-			a.mu.Unlock()
-			a.kickRender()
+		a.requireUnlock(func() {
+			a.showConfirm("Safe Disk Cleanup", "Clears /var/cache/apk/* and /tmp files older than 24h.\nDocker volumes, DBs & configs stay untouched.", "Clean Now", false, func() {
+				_, msg := QuickCleanSafe()
+				a.mu.Lock()
+				a.info = ReadFastSysInfo(a.info)
+				a.setToastLocked(msg, false)
+				a.dirty = true
+				a.mu.Unlock()
+				a.kickRender()
+			})
 		})
 	})
 
@@ -614,7 +635,9 @@ func (a *App) drawHUD() {
 	DrawProgressBar(c, 58, sdy+47, a.fb.Width-116, 9, sdBarVal, sdCol)
 	DrawText(c, 58, sdy+73, truncateText(sdFoot, a.fb.Width-116, 14, false), 14, false, ColDim)
 	a.addHit(Rect{32, sdy, a.fb.Width - 64, 84}, func() {
-		a.openStoragePage()
+		a.requireUnlock(func() {
+			a.openStoragePage()
+		})
 	})
 
 	// === GATEWAY TOPOLOGY CARD (Concept A: Dual-Lane Arc Pipeline) ===
@@ -629,8 +652,29 @@ func (a *App) drawHUD() {
 	if si.SvcFail2ban {
 		f2bTag = fmt.Sprintf("f2b %d", si.F2BBanned)
 	}
-	sshVal := firstNonEmpty(si.SSHDomain, si.WifiIP, "172.16.42.1") + "  · " + f2bTag
-	lanVal := fmt.Sprintf("%s  |  %s", firstNonEmpty(si.WifiIP, "no Wi-Fi"), firstNonEmpty(si.USBIP, "no USB"))
+	sshBase := firstNonEmpty(si.SSHDomain, si.WifiIP, "172.16.42.1")
+	lanWifi := firstNonEmpty(si.WifiIP, "no Wi-Fi")
+	lanUSB := firstNonEmpty(si.USBIP, "no USB")
+	if a.lockCfg.Enabled && a.hudLocked && a.lockCfg.MaskEndpoints {
+		if si.PanelDomain != "" {
+			panelVal = maskDomain(si.PanelDomain)
+		} else {
+			panelVal = "local :••••"
+		}
+		if si.SSHDomain != "" {
+			sshBase = maskDomain(si.SSHDomain)
+		} else {
+			sshBase = maskIP(sshBase)
+		}
+		if si.WifiIP != "" {
+			lanWifi = maskIP(si.WifiIP)
+		}
+		if si.USBIP != "" {
+			lanUSB = maskIP(si.USBIP)
+		}
+	}
+	sshVal := sshBase + "  · " + f2bTag
+	lanVal := fmt.Sprintf("%s  |  %s", lanWifi, lanUSB)
 	rows := []struct {
 		val string
 		col color.RGBA
@@ -671,6 +715,12 @@ func (a *App) drawHUD() {
 		a.addHit(Rect{slX, fy, cw, 88}, func() {
 			a.mu.Lock()
 			a.awake = false
+			if a.lockCfg.Enabled && a.lockCfg.LockOnSleep {
+				a.hudLocked = true
+				a.modal.open = false
+				a.pinModalOpen = false
+				a.page = PageHUD
+			}
 			a.fb.Sleep()
 			a.mu.Unlock()
 		})
@@ -1006,6 +1056,12 @@ func (a *App) drawSystemPage() {
 	a.addHit(sleepBtn, func() {
 		a.mu.Lock()
 		a.awake = false
+		if a.lockCfg.Enabled && a.lockCfg.LockOnSleep {
+			a.hudLocked = true
+			a.modal.open = false
+			a.pinModalOpen = false
+			a.page = PageHUD
+		}
 		a.fb.Sleep()
 		a.mu.Unlock()
 	})
@@ -1019,12 +1075,12 @@ func (a *App) drawSystemPage() {
 		})
 	})
 
-	// Setup Wizard + Preview Boot Anim + Updates (3-chip row)
+	// Setup Wizard + Preview Boot Anim + Updates + Security & Lock (4-chip row, zero vertical shift)
 	halfW := (a.fb.Width - 82) / 2
-	triW := (a.fb.Width - 88) / 3
-	wizBtn := Rect{X: 32, Y: 900, W: triW, H: 66}
+	quadW := (a.fb.Width - 64 - 3*10) / 4
+	wizBtn := Rect{X: 32, Y: 900, W: quadW, H: 66}
 	DrawGlassCard(c, wizBtn.X, wizBtn.Y, wizBtn.W, wizBtn.H, 18, ogCardFill, ogCardBorder)
-	DrawTextCenter(c, wizBtn.X+wizBtn.W/2, wizBtn.Y+41, "Setup Wizard", 17, true, ColMuted)
+	DrawTextCenter(c, wizBtn.X+wizBtn.W/2, wizBtn.Y+40, "Wizard", 16, true, ColMuted)
 	a.addHit(wizBtn, func() {
 		a.showConfirm("Replay Setup Wizard?", "Runs onboarding Steps 1–3 again. Does not erase sites, apps, or tunnels.", "Start Wizard", false, func() {
 			a.mu.Lock()
@@ -1034,9 +1090,9 @@ func (a *App) drawSystemPage() {
 		})
 	})
 
-	animBtn := Rect{X: 32 + triW + 12, Y: 900, W: triW, H: 66}
+	animBtn := Rect{X: 32 + quadW + 10, Y: 900, W: quadW, H: 66}
 	DrawGlassCard(c, animBtn.X, animBtn.Y, animBtn.W, animBtn.H, 18, ogCardFill, ogCardBorder)
-	DrawTextCenter(c, animBtn.X+animBtn.W/2, animBtn.Y+41, "Boot Anim", 17, true, ColText)
+	DrawTextCenter(c, animBtn.X+animBtn.W/2, animBtn.Y+40, "Boot Anim", 16, true, ColText)
 	a.addHit(animBtn, func() {
 		a.mu.Lock()
 		if a.animBusy {
@@ -1058,17 +1114,30 @@ func (a *App) drawSystemPage() {
 		}()
 	})
 
-	updBtn := Rect{X: 32 + 2*(triW+12), Y: 900, W: triW, H: 66}
+	updBtn := Rect{X: 32 + 2*(quadW+10), Y: 900, W: quadW, H: 66}
 	updFill, updBd, updFg := ogAccentFill, ogAccentBd, bootCyan
 	updLbl := "Updates"
 	if a.info.OTAAvailable {
 		updFill, updBd, updFg = color.RGBA{16, 185, 129, 34}, color.RGBA{52, 211, 153, 128}, bootEmerald
-		updLbl = "● Update!"
+		updLbl = "● Update"
 	}
 	DrawGlassCard(c, updBtn.X, updBtn.Y, updBtn.W, updBtn.H, 18, updFill, updBd)
-	DrawTextCenter(c, updBtn.X+updBtn.W/2, updBtn.Y+41, updLbl, 17, true, updFg)
+	DrawTextCenter(c, updBtn.X+updBtn.W/2, updBtn.Y+40, updLbl, 16, true, updFg)
 	a.addHit(updBtn, func() {
 		a.openUpdatesPage()
+	})
+
+	lockBtn := Rect{X: 32 + 3*(quadW+10), Y: 900, W: quadW, H: 66}
+	lkFill, lkBd, lkFg := ogCardFill, ogCardBorder, ColText
+	lkLbl := "HUD Lock"
+	if a.lockCfg.Enabled {
+		lkFill, lkBd, lkFg = color.RGBA{16, 185, 129, 30}, color.RGBA{52, 211, 153, 118}, bootEmerald
+		lkLbl = "Lock · ON"
+	}
+	DrawGlassCard(c, lockBtn.X, lockBtn.Y, lockBtn.W, lockBtn.H, 18, lkFill, lkBd)
+	DrawTextCenter(c, lockBtn.X+lockBtn.W/2, lockBtn.Y+40, lkLbl, 16, true, lkFg)
+	a.addHit(lockBtn, func() {
+		a.openSecurityLockPage()
 	})
 
 	// Smart Battery Care + Storage split row (zero vertical shift above nav bar)

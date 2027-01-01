@@ -32,6 +32,7 @@ const (
 	PageStorage
 	PageUpdates
 	PageNetwork
+	PageSecurityLock
 )
 
 type hitBox struct {
@@ -165,6 +166,22 @@ type App struct {
 	// Set while preview Boot Anim goroutine owns fb.Canvas
 	animBusy bool
 
+	// HUD Kiosk Lock & read-only Gmail Alerts status
+	lockCfg       LockConfig
+	hudLocked     bool
+	lockFailCount int
+	lockoutUntil  time.Time
+	pinModalOpen  bool
+	pinMode       string
+	pinTitle      string
+	pinSub        string
+	pinLen        int
+	pinBuf        string
+	pinFirst      string
+	pinErr        string
+	pinOnSuccess  func(pin string)
+	alertsSnap    AlertsSnapshot
+
 	// Transient toast
 	toast    string
 	toastErr bool
@@ -227,6 +244,15 @@ func NewApp(fb *Framebuffer, in *InputManager, startPage Page, wizardMode bool) 
 	}
 	initLogs := ReadLogTail("portix", 18)
 	app.setLogsLocked("portix", initLogs)
+	lockCfg := LoadLockConfig()
+	app.lockCfg = lockCfg
+	app.hudLocked = lockCfg.Enabled && lockCfg.PinHashHex != ""
+	rt := LoadLockRuntimeStateFrom(hudLockStatePath)
+	app.lockFailCount = rt.FailCount
+	if rt.LockoutUntil > time.Now().Unix() {
+		app.lockoutUntil = time.Unix(rt.LockoutUntil, 0)
+	}
+	app.alertsSnap = ReadAlertsSnapshot()
 	return app
 }
 
@@ -236,7 +262,7 @@ func pageNavIndex(p Page) int {
 		return 1
 	case PageLogs:
 		return 2
-	case PageSystem, PageBatteryCare, PageStorage, PageUpdates, PageNetwork, PageWifiList:
+	case PageSystem, PageBatteryCare, PageStorage, PageUpdates, PageNetwork, PageWifiList, PageSecurityLock:
 		return 3
 	default:
 		return 0
@@ -519,12 +545,19 @@ func (a *App) startTelemetryLoop() {
 			if len(a.ramHist) > 18 {
 				a.ramHist = a.ramHist[len(a.ramHist)-18:]
 			}
-			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork || a.page == PageStack)
+			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork || a.page == PageSecurityLock || a.page == PageStack)
 			refreshNet := a.awake && a.page == PageNetwork && !a.netBusy
+			refreshAlerts := a.awake && a.page == PageSecurityLock
 			if shouldKick {
 				a.dirty = true
 			}
 			a.mu.Unlock()
+			if refreshAlerts {
+				snap := ReadAlertsSnapshot()
+				a.mu.Lock()
+				a.alertsSnap = snap
+				a.mu.Unlock()
+			}
 			if refreshNet {
 				snap := ReadFastNetworkSnapshot()
 				a.mu.Lock()
@@ -574,7 +607,19 @@ func (a *App) Run() {
 		}
 		if a.awake && !a.animBusy && timeoutSec > 0 && time.Since(a.lastAct) > time.Duration(timeoutSec)*time.Second {
 			a.awake = false
+			if a.lockCfg.Enabled && a.lockCfg.LockOnSleep {
+				a.hudLocked = true
+				a.modal.open = false
+				a.pinModalOpen = false
+				a.page = PageHUD
+			}
 			a.fb.Sleep()
+		}
+		if a.awake && !a.animBusy && a.lockCfg.Enabled && !a.hudLocked && a.lockCfg.AutoLockSec > 0 && !a.pinModalOpen && !a.connecting && !a.stackBusy && !a.otaBusy && !a.stBusy && time.Since(a.lastAct) > time.Duration(a.lockCfg.AutoLockSec)*time.Second {
+			a.hudLocked = true
+			a.modal.open = false
+			a.page = PageHUD
+			a.dirty = true
 		}
 
 		transitioning := false
@@ -702,6 +747,12 @@ func (a *App) openPowerMenu() {
 		{label: "Sleep Screen", primary: true, fn: func() {
 			a.mu.Lock()
 			a.awake = false
+			if a.lockCfg.Enabled && a.lockCfg.LockOnSleep {
+				a.hudLocked = true
+				a.modal.open = false
+				a.pinModalOpen = false
+				a.page = PageHUD
+			}
 			a.fb.Sleep()
 			a.mu.Unlock()
 		}},
@@ -721,9 +772,14 @@ func (a *App) handleEvent(ev InputEvent) {
 			a.fb.Wake(a.prefs.Brightness)
 			a.dirty = true
 		}
+		locked := a.lockCfg.Enabled && a.hudLocked
 		a.mu.Unlock()
 		if ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHomeLong {
-			a.openPowerMenu()
+			if locked {
+				a.requireUnlock(func() { a.openPowerMenu() })
+			} else {
+				a.openPowerMenu()
+			}
 			a.kickRender()
 		}
 		return
@@ -734,29 +790,49 @@ func (a *App) handleEvent(ev InputEvent) {
 		a.mu.Unlock()
 		return
 	}
+	locked := a.lockCfg.Enabled && a.hudLocked
 	switch ev.Kind {
 	case EventKeyPower, EventKeyBackLong:
 		if !a.connecting && !a.stackBusy && !a.otaBusy && !a.stBusy {
 			a.awake = false
+			if a.lockCfg.Enabled && a.lockCfg.LockOnSleep {
+				a.hudLocked = true
+				a.modal.open = false
+				a.pinModalOpen = false
+				a.page = PageHUD
+			}
 			a.fb.Sleep()
 		}
 		a.mu.Unlock()
 		return
 	case EventKeyPowerLong, EventKeyHomeLong:
 		a.mu.Unlock()
-		a.openPowerMenu()
+		if locked {
+			a.requireUnlock(func() { a.openPowerMenu() })
+		} else {
+			a.openPowerMenu()
+		}
 		a.kickRender()
 		return
 	case EventKeyVolUp:
-		a.adjustBrightness(28)
+		if !locked {
+			a.adjustBrightness(28)
+		}
 		a.mu.Unlock()
 		return
 	case EventKeyVolDown:
-		a.adjustBrightness(-28)
+		if !locked {
+			a.adjustBrightness(-28)
+		}
 		a.mu.Unlock()
 		return
 	case EventKeyHome:
-		if a.modal.open {
+		if a.pinModalOpen {
+			a.pinModalOpen = false
+			a.pinBuf = ""
+			a.pinErr = ""
+			a.pinOnSuccess = nil
+		} else if a.modal.open {
 			a.modal.open = false
 		} else if !a.wizardMode {
 			a.page = PageHUD
@@ -765,11 +841,18 @@ func (a *App) handleEvent(ev InputEvent) {
 		a.mu.Unlock()
 		return
 	case EventKeyBack:
-		if a.modal.open {
+		if a.pinModalOpen {
+			a.pinModalOpen = false
+			a.pinBuf = ""
+			a.pinErr = ""
+			a.pinOnSuccess = nil
+		} else if a.modal.open {
 			a.modal.open = false
+		} else if locked {
+			a.page = PageHUD
 		} else if a.page == PageWifiPass && !a.connecting {
 			a.page = PageWifiList
-		} else if a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork {
+		} else if a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork || a.page == PageSecurityLock {
 			a.page = PageSystem
 		} else if !a.wizardMode && (a.page == PageWifiList || a.page == PageStack) {
 			a.page = a.prevPage
@@ -848,11 +931,21 @@ func (a *App) render() {
 		case PageNetwork:
 			a.drawNetworkPage()
 			a.drawNavBar()
+		case PageSecurityLock:
+			a.drawSecurityLockPage()
+			a.drawNavBar()
 		}
 	}
 
 	if a.modal.open {
 		a.drawModal()
+	}
+
+	pinOpen := a.pinModalOpen
+	if pinOpen {
+		a.mu.Unlock()
+		a.drawPinModal()
+		a.mu.Lock()
 	}
 
 	if a.toast != "" && time.Now().Before(a.toastEnd) {
@@ -955,6 +1048,28 @@ func (a *App) drawStatusBar() {
 
 func (a *App) drawStatusBarRight() {
 	c := a.fb.Canvas
+	// Optional compact kiosk lock pill right after PORTIX logo (only when lock is enabled)
+	if a.lockCfg.Enabled {
+		isLocked := a.hudLocked
+		lbl := "UNLOCKED"
+		fg, bg, bd := bootEmerald, color.RGBA{16, 185, 129, 28}, color.RGBA{52, 211, 153, 96}
+		if isLocked {
+			lbl = "LOCKED"
+			fg, bg, bd = ColAmber, color.RGBA{245, 158, 11, 30}, color.RGBA{245, 158, 11, 108}
+		}
+		pw := MeasureText(lbl, 11, true) + 42
+		pr := Rect{X: 162, Y: 16, W: pw, H: 30}
+		DrawGlassCard(c, pr.X, pr.Y, pr.W, pr.H, 12, bg, bd)
+		drawPadlockIcon(c, pr.X+18, pr.Y+13, fg, isLocked)
+		DrawText(c, pr.X+31, pr.Y+20, lbl, 11, true, fg)
+		a.addHit(Rect{pr.X - 6, 4, pr.W + 12, 52}, func() {
+			if isLocked {
+				a.requireUnlock(nil)
+			} else {
+				a.lockHUDNow()
+			}
+		})
+	}
 	// Right: battery pill + temp + Wi-Fi bars
 	chg := ""
 	batBg := color.RGBA{16, 185, 129, 32}

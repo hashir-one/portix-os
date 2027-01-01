@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.16}"
+VERSION="${VERSION:-v1.1.17}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.16: Redesigned HUD WAN-to-J5 gateway topology with the Dual-Lane Arc Pipeline — crisp WAN Globe, Edge Cloud, and J5 Phone-Server (pulsing LED) vector nodes, dual curved Bezier lanes with glowing comet tails when Direct IPv6 + Cloudflare Tunnel are both active, graceful single-lane Tunnel mode, dashed X break on Tunnel Off, expanding WAN radar ring when Offline, and direct tap-to-open IPv6 & SIM WAN.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.17: Added Gmail SMTP Alerts (Web Panel → Settings → Email Alerts: low/critical battery, tunnel down with offline retry queue, recovery, high temp, AES-256-GCM 0600 storage) and HUD Kiosk Lock (4–8 digit PBKDF2-SHA256 PIN, locks all tabs/actions/Power Menu/TWRP, optional masked endpoints, rate-limited lockout, auto-lock on sleep, SSH unlock-reset).}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -273,7 +273,7 @@ if [ -d /var/cache/portixos-ota ]; then
     for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
         [ -f "$_old_b" ] || continue
         case "$_old_b" in
-            */bundle-v1.1.16.tar.gz) continue ;;
+            */bundle-v1.1.17.tar.gz) continue ;;
         esac
         rm -f "$_old_b" 2>/dev/null || true
     done
@@ -296,6 +296,8 @@ chmod 0755 "$STAGE/post-install.sh"
 echo "[2/4] Running strict leak audit..."
 for forbidden in \
   "etc/portix/panel.db" "etc/portix/storage.conf" "etc/portix/wpa_supplicant.conf" \
+  "etc/portix/alerts.json" "etc/portix/.alerts-state" "etc/portix/.alerts-key" \
+  "etc/portix/hud-lock.conf" \
   "etc/portix/ipv6-origin.crt" "etc/portix/ipv6-origin.key" "etc/portix/cf-ips-v6.conf" \
   "etc/portix/ipv6-direct.enabled" \
   "efs/wifi/.mac.info" "root/.ssh/authorized_keys" "var/www" "var/lib/mysql"; do

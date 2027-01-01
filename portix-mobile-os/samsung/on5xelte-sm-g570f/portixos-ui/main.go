@@ -7,10 +7,20 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "auto", "bootanim | postupdate | setup | hud | shutdown | reboot | recovery | reboot-recovery | auto")
+	mode := flag.String("mode", "auto", "bootanim | postupdate | setup | hud | shutdown | reboot | recovery | reboot-recovery | unlock-reset | auto")
 	demo := flag.Bool("demo", false, "play live-check preview boot animation")
 	fbPath := flag.String("fb", "/dev/fb0", "framebuffer device path")
 	flag.Parse()
+
+	// Emergency SSH recovery: clear HUD Kiosk Lock PIN without opening /dev/fb0.
+	if *mode == "unlock-reset" {
+		if err := ResetHUDLockConfig(); err != nil {
+			fmt.Fprintf(os.Stderr, "portixos-ui: unlock-reset failed: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("OK: HUD Kiosk Lock cleared.")
+		return
+	}
 
 	// Direct Exynos SYS_REBOOT(RESTART2, "recovery") path — runs before opening /dev/fb0.
 	if *mode == "reboot-recovery" {

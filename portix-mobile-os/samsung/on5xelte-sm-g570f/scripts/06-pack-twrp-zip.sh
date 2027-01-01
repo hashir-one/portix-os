@@ -35,6 +35,10 @@ rm -f "$WORK_RF/efs/wifi/.mac.info" "$WORK_RF/efs/wifi/.mac.cob" \
       "$WORK_RF/etc/portix/portix-"*.json \
       "$WORK_RF/etc/portix/.battery-care-state" \
       "$WORK_RF/etc/portix/storage.conf" \
+      "$WORK_RF/etc/portix/alerts.json" \
+      "$WORK_RF/etc/portix/.alerts-state" \
+      "$WORK_RF/etc/portix/.alerts-key" \
+      "$WORK_RF/etc/portix/hud-lock.conf" \
       "$WORK_RF/etc/portix/ota-state" \
       "$WORK_RF/etc/portix/.oc-enabled" \
       "$WORK_RF/etc/portix/.setup-done" \
@@ -71,6 +75,10 @@ for forbidden in \
   "etc/portix/portix-apps-creds.json" "etc/portix/portix-panel-creds.json" \
   "etc/portix/portix-apps.yml" "etc/portix/portix-panel.yml" \
   "etc/portix/storage.conf" \
+  "etc/portix/alerts.json" \
+  "etc/portix/.alerts-state" \
+  "etc/portix/.alerts-key" \
+  "etc/portix/hud-lock.conf" \
   "etc/portix/ota-state" \
   "etc/portix/.oc-enabled" "root/.ssh/authorized_keys" \
   "system/etc/wifi/mx140.bin" "vendor/etc/wifi/mx140.bin"; do
