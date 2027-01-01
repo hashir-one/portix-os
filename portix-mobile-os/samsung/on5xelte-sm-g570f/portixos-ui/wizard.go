@@ -87,9 +87,12 @@ type App struct {
 	clockColW    int
 
 	// Smoothly interpolated UI animation state
-	navPos     float64
-	modalSlide float64
-	dispCPU    float64
+	navPos         float64
+	modalSlide     float64
+	entryFade      float64
+	entryFadeStart time.Time
+	otaPulseT      float64
+	dispCPU        float64
 	dispRAM    float64
 	dispZRAM   float64
 	dispDisk   float64
@@ -238,6 +241,14 @@ func pageNavIndex(p Page) int {
 	default:
 		return 0
 	}
+}
+
+func (a *App) triggerEntryFade() {
+	a.mu.Lock()
+	a.entryFade = 1.0
+	a.entryFadeStart = time.Now()
+	a.dirty = true
+	a.mu.Unlock()
 }
 
 func (a *App) setToast(msg string, isErr bool) {
@@ -509,16 +520,19 @@ func (a *App) startTelemetryLoop() {
 				a.ramHist = a.ramHist[len(a.ramHist)-18:]
 			}
 			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork || a.page == PageStack)
-			if a.awake && a.page == PageNetwork {
-				snap := ReadFastNetworkSnapshot()
-				a.mu.Lock()
-				a.netSnap = snap
-				a.mu.Unlock()
-			}
+			refreshNet := a.awake && a.page == PageNetwork && !a.netBusy
 			if shouldKick {
 				a.dirty = true
 			}
 			a.mu.Unlock()
+			if refreshNet {
+				snap := ReadFastNetworkSnapshot()
+				a.mu.Lock()
+				if !a.netBusy {
+					a.netSnap = snap
+				}
+				a.mu.Unlock()
+			}
 			if shouldKick {
 				a.kickRender()
 			}
@@ -577,6 +591,27 @@ func (a *App) Run() {
 				transitioning = true
 			} else {
 				a.navPos = targetNav
+			}
+			// Smooth 450ms fade-in after boot/post-update/preview animation
+			if a.entryFade > 0 {
+				el := now.Sub(a.entryFadeStart).Seconds()
+				if el >= 0.45 {
+					a.entryFade = 0
+				} else {
+					a.entryFade = 1.0 - cubicEaseOut(el/0.45)
+					transitioning = true
+				}
+			}
+			// Lightweight traveling highlight while Updates page is actively checking/verifying/restarting
+			if a.page == PageUpdates && (a.otaBusy || a.otaProg.Active) {
+				ph := a.otaProg.Phase
+				if ph == "" || ph == "checking" || ph == "verifying" || ph == "verifying_sha" || ph == "extracting" || ph == "restarting" {
+					a.otaPulseT += dt * 1.15
+					if a.otaPulseT > 1.6 {
+						a.otaPulseT -= 1.6
+					}
+					transitioning = true
+				}
 			}
 			// Time-based bottom-sheet modal slide-in
 			if a.modal.open && a.modalSlide < 0.996 {
@@ -831,6 +866,9 @@ func (a *App) render() {
 		}
 		DrawGlassCard(a.fb.Canvas, r.X, r.Y, r.W, r.H, 18, bg, bd)
 		DrawTextCenter(a.fb.Canvas, a.fb.Width/2, r.Y+34, truncateText(a.toast, r.W-32, 18, true), 18, true, fg)
+	}
+	if a.entryFade > 0.005 {
+		FillDimOverlay(a.fb.Canvas, uint8(math.Min(1, a.entryFade)*255))
 	}
 	a.mu.Unlock()
 	a.fb.Present()

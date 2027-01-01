@@ -3,21 +3,131 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
 	portixosReleaseFile      = "/etc/portixos-release"
 	otaStateFile             = "/etc/portix/ota-state"
 	otaProgressFile          = "/run/portixos-ota-progress"
+	otaPostUpdateFile        = "/run/portixos-post-update"
 	otaLogFile               = "/var/log/portix/ota.log"
 	otaScriptBin             = "/usr/local/bin/portixos-ota"
 	defaultOSVersionFallback = "unknown"
 )
+
+type PostUpdateInfo struct {
+	PrevVersion string
+	NewVersion  string
+	Codename    string
+}
+
+func parseVersionTuple(v string) (int, int, int) {
+	v = strings.TrimSpace(strings.TrimPrefix(v, "v"))
+	if i := strings.IndexByte(v, '-'); i >= 0 {
+		v = v[:i]
+	}
+	parts := strings.Split(v, ".")
+	var out [3]int
+	for i := 0; i < len(parts) && i < 3; i++ {
+		out[i], _ = strconv.Atoi(parts[i])
+	}
+	return out[0], out[1], out[2]
+}
+
+// isVersionNewer mirrors portixos-ota.sh's ver_gt semantic check.
+func isVersionNewer(latest, current string) bool {
+	if strings.TrimSpace(latest) == "" || strings.TrimSpace(current) == "" || current == defaultOSVersionFallback {
+		return false
+	}
+	a1, a2, a3 := parseVersionTuple(latest)
+	b1, b2, b3 := parseVersionTuple(current)
+	if a1 != b1 {
+		return a1 > b1
+	}
+	if a2 != b2 {
+		return a2 > b2
+	}
+	return a3 > b3
+}
+
+// formatRelativeTime turns an ISO-8601 timestamp into concise UI text ("Just now", "4m ago", "2h ago", "Jan 1 18:10").
+func formatRelativeTime(iso string, now time.Time) string {
+	iso = strings.TrimSpace(iso)
+	if iso == "" {
+		return "Not checked yet"
+	}
+	t, err := time.Parse(time.RFC3339, iso)
+	if err != nil {
+		if len(iso) > 19 {
+			return iso[:19]
+		}
+		return iso
+	}
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "Just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	default:
+		return t.In(now.Location()).Format("Jan 2 15:04")
+	}
+}
+
+func readAndConsumePostUpdateFile(path string) (PostUpdateInfo, bool) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return PostUpdateInfo{}, false
+	}
+	_ = os.Remove(path)
+	kv := parseOTAState(string(b))
+	info := PostUpdateInfo{
+		PrevVersion: kv["PREV"],
+		NewVersion:  kv["NEW"],
+		Codename:    kv["CODENAME"],
+	}
+	if info.NewVersion == "" {
+		return PostUpdateInfo{}, false
+	}
+	return info, true
+}
+
+func ReadAndConsumePostUpdateMarker() (PostUpdateInfo, bool) {
+	return readAndConsumePostUpdateFile(otaPostUpdateFile)
+}
+
+func checkTunnelReadyHTTP(url string) bool {
+	c := http.Client{Timeout: 900 * time.Millisecond}
+	resp, err := c.Get(url)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
+}
+
+func formatDownloadSubline(prog OTAProgress, fallback string) string {
+	det := strings.TrimSpace(prog.Detail)
+	if prog.Phase == "downloading" && prog.TotalBytes > 0 {
+		if det != "" && strings.Contains(det, "MB") {
+			return det
+		}
+		return formatOTASize(prog.DLBytes) + " / " + formatOTASize(prog.TotalBytes)
+	}
+	return firstNonEmpty(det, fallback)
+}
 
 type ReleaseInfo struct {
 	Version    string
@@ -250,6 +360,9 @@ func ReadFastOTAInfo() (version, codename, prettyName string, available bool, la
 			} else if latest != version {
 				latestCodename = ""
 			}
+		}
+		if available && !isVersionNewer(latest, version) {
+			available = false
 		}
 	}
 	return version, codename, prettyName, available, latest, latestCodename

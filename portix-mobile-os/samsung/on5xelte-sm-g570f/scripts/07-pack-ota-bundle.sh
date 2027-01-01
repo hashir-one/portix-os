@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.11}"
+VERSION="${VERSION:-v1.1.12}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.11: Adds multi-AP saved Wi-Fi profiles with priority reordering, Save Only/manual AP entry, and auto-failover DHCP/wpa_cli daemons; brings Direct IPv6 and Cellular/SIM WAN onto the J5 touchscreen under System > IPv6 & SIM WAN (with root-only local IPC); fixes IPv6 probe NXDOMAIN false-positives.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.12: Fixes Nginx duplicate default_server [::]:80 error on Direct IPv6 with transactional Nginx-before-DNS apply, startup self-heal, Origin CA cert metadata/upload/removal, and unified IPv6 singleton (fixes mobile Check IPv6 button); makes boot animation truthful (never fakes Online when offline); adds smooth post-update celebration animation + 0.45s fade transition; polishes Updates page with live check progress, offline banner, relative timestamps, and full notes modal.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -267,7 +267,7 @@ if [ -d /var/cache/portixos-ota ]; then
     for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
         [ -f "$_old_b" ] || continue
         case "$_old_b" in
-            */bundle-v1.1.11.tar.gz) continue ;;
+            */bundle-v1.1.12.tar.gz) continue ;;
         esac
         rm -f "$_old_b" 2>/dev/null || true
     done

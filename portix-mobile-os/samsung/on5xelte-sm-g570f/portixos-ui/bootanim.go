@@ -436,7 +436,57 @@ func buildWordmarkPaths(x0, y0, scale float64) [][]ptF {
 	return [][]ptF{pathP, pathO, pathR1, pathR2, pathT1, pathT2, pathI, pathX1, pathX2}
 }
 
-// RunBootAnim renders the custom Portix OS gateway hexagon + data stream + wordmark + checklist animation at ~30 FPS.
+// evaluateBootHealth derives truthful chip states (0=off, 1=warn/partial, 2=ok) and honest status text.
+// Never reports "Online · <panelDom>" unless Wi-Fi/IPv6 has internet AND the panel tunnel /ready probe returns 200.
+func evaluateBootHealth(wifiIP, ipv6Global, usbIP, panelDom string, internetOK, dockerUp, nginxUp, phpUp, tunnelSvcUp, tunnelReady, panelUp bool) (chips [5]int, status string, col color.RGBA, allHealthy bool) {
+	hasWAN := wifiIP != "" || ipv6Global != ""
+	if hasWAN && internetOK {
+		chips[0] = 2
+	} else if hasWAN || usbIP != "" {
+		chips[0] = 1
+	}
+	if dockerUp {
+		chips[1] = 2
+	}
+	if nginxUp && phpUp {
+		chips[2] = 2
+	} else if nginxUp || phpUp {
+		chips[2] = 1
+	}
+	if tunnelSvcUp && internetOK && tunnelReady {
+		chips[3] = 2
+	} else if tunnelSvcUp {
+		chips[3] = 1
+	}
+	if panelUp {
+		chips[4] = 2
+	}
+
+	if hasWAN && internetOK && chips[3] == 2 && panelUp {
+		if panelDom != "" {
+			return chips, "Online · " + panelDom, bootEmerald, true
+		}
+		return chips, "Online · System ready", bootEmerald, true
+	}
+	if hasWAN && !internetOK {
+		return chips, "Offline · No internet", ColAmber, false
+	}
+	if !hasWAN && usbIP != "" {
+		return chips, "No Wi-Fi · USB " + usbIP, ColAmber, false
+	}
+	if !hasWAN {
+		return chips, "No network · Local mode", ColRose, false
+	}
+	if chips[3] != 2 {
+		return chips, "Ready · Tunnel offline", ColAmber, false
+	}
+	if !panelUp {
+		return chips, "Started · Panel offline", ColAmber, false
+	}
+	return chips, "System ready", bootEmerald, false
+}
+
+// RunBootAnim renders the custom Portix OS gateway hexagon + data stream + wordmark + truthful checklist at ~30 FPS.
 func RunBootAnim(fb *Framebuffer, demo bool) {
 	fb.Wake(LoadUIPrefs().Brightness)
 	w, h := fb.Width, fb.Height
@@ -452,7 +502,9 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	// Precompute glow sprites ONCE (pure integer blitting per frame!).
 	cyanGlow := makeGlowSprite(int(110*s), bootCyan)
 	emGlow := makeGlowSprite(int(110*s), bootEmerald)
+	ambGlow := makeGlowSprite(int(110*s), ColAmber)
 	chipGlow := makeGlowSprite(18, bootEmerald)
+	chipWarnGlow := makeGlowSprite(18, ColAmber)
 
 	hexPts := []ptF{
 		{cx + 0*s, cy - 58*s},
@@ -482,6 +534,9 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	}
 	DrawTextCenter(staticCanvas, int(cx), h-56, truncateText(bootTitle+"  •  by Muhammed Hashir M", w-40, 14, false), 14, false, bootVer)
 	DrawTextCenter(staticCanvas, int(cx), h-32, "hashir.one  •  github.com/hashir-one/portix-os", 14, false, bootTag)
+	if demo {
+		DrawPill(staticCanvas, int(cx)-58, 34, "LIVE CHECK", 12, bootCyan, color.RGBA{34, 211, 238, 22}, color.RGBA{34, 211, 238, 86})
+	}
 
 	type streamDef struct{ cosA, sinA, delay float64 }
 	streams := make([]streamDef, 12)
@@ -492,66 +547,85 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	}
 
 	chipLabels := []string{"Network", "Docker", "PHP", "Tunnel", "Panel"}
-	demoSteps := []struct {
+	previewSteps := []struct {
 		t   float64
 		pct float64
 		msg string
 	}{
-		{0.0, 0.08, "Loading kernel modules"},
-		{1.5, 0.24, "Bringing up network"},
-		{3.1, 0.48, "Starting Docker Engine"},
-		{4.7, 0.66, "Starting PHP-FPM & Nginx"},
-		{6.3, 0.84, "Connecting Cloudflare Tunnel"},
-		{7.8, 0.96, "Starting Portix web panel"},
-		{9.1, 1.00, ""},
+		{0.0, 0.10, "Checking kernel & storage"},
+		{1.3, 0.28, "Checking Wi-Fi & internet"},
+		{2.8, 0.50, "Checking Docker Engine"},
+		{4.1, 0.70, "Checking Nginx & PHP-FPM"},
+		{5.4, 0.88, "Checking Cloudflare Tunnel"},
+		{6.7, 1.00, "Checking Portix web panel"},
 	}
-	doneAt := []float64{0.48, 0.66, 0.84, 0.95, 1.00}
 
 	panelDom := ""
 	if ph := parseTunnelHosts("/etc/portix/portix-panel.yml"); len(ph) > 0 {
 		panelDom = ph[0]
 	}
 
-	// Background service poller so rc-service forks NEVER stall animation frames!
+	// Background service poller so rc-service / network probes NEVER stall animation frames!
 	var stMu sync.Mutex
 	stagePct, stageMsg := readBootStage()
-	var liveStates [5]bool
+	var liveChips [5]int
+	liveSummary := "Starting services..."
+	liveSummaryCol := bootMuted
+	liveHealthy := false
+	liveChecked := false
 	stopPoll := make(chan struct{})
 	defer close(stopPoll)
-	if !demo {
-		go func() {
-			for {
-				p, m := readBootStage()
-				ls := [5]bool{
-					ifaceIPv4("wlan0") != "" || ifaceIPv4("rndis0") != "",
-					isSvcActive("docker"),
-					isSvcActive("php-fpm84") || isSvcActive("php-fpm83") || isSvcActive("nginx"),
-					isSvcActive("portix-panel-tunnel"),
-					isSvcActive("portix"),
+	go func() {
+		for {
+			p, m := readBootStage()
+			wifiIP := ifaceIPv4("wlan0")
+			v6Glob := ifaceGlobalIPv6("wlan0")
+			usbIP := ifaceIPv4("rndis0")
+			if usbIP == "" {
+				usbIP = ifaceIPv4("usb0")
+			}
+			internetOK := false
+			if wifiIP != "" || v6Glob != "" {
+				internetOK = checkInternetReachable()
+			}
+			dockerUp := isSvcActive("docker")
+			nginxUp := isSvcActive("nginx")
+			_, _, phpUp := detectActivePHP()
+			tunSvc := isSvcActive("portix-panel-tunnel")
+			tunReady := false
+			if tunSvc && internetOK {
+				tunReady = checkTunnelReadyHTTP("http://127.0.0.1:20241/ready")
+			}
+			panelUp := isSvcActive("portix")
+			chips, sumTxt, sumCol, allOK := evaluateBootHealth(wifiIP, v6Glob, usbIP, panelDom, internetOK, dockerUp, nginxUp, phpUp, tunSvc, tunReady, panelUp)
+			readyCnt := 0
+			for _, st := range chips {
+				if st == 2 {
+					readyCnt++
 				}
-				readyCnt := 0
-				for _, ok := range ls {
-					if ok {
-						readyCnt++
-					}
-				}
+			}
+			if !demo {
 				if float64(readyCnt)/5.0 > p {
 					p = float64(readyCnt) / 5.0
 				}
-				if readyCnt == 5 {
+				if panelUp && !internetOK && p < 0.85 && m != "" {
+					// Stay truthful without hanging 45s on offline boots.
+					p = math.Max(p, 0.88)
+				}
+				if allOK {
 					p = 1.0
 				}
-				stMu.Lock()
-				stagePct, stageMsg, liveStates = p, m, ls
-				stMu.Unlock()
-				select {
-				case <-stopPoll:
-					return
-				case <-time.After(700 * time.Millisecond):
-				}
 			}
-		}()
-	}
+			stMu.Lock()
+			stagePct, stageMsg, liveChips, liveSummary, liveSummaryCol, liveHealthy, liveChecked = p, m, chips, sumTxt, sumCol, allOK, true
+			stMu.Unlock()
+			select {
+			case <-stopPoll:
+				return
+			case <-time.After(900 * time.Millisecond):
+			}
+		}
+	}()
 
 	start := time.Now()
 	curPct := 0.04
@@ -568,39 +642,44 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 		elapsed := time.Since(start).Seconds()
 		var targetPct float64
 		var statusText string
-		var ls [5]bool
+		var chips [5]int
+		var sumTxt string
+		var sumCol color.RGBA
+		var allOK, checked bool
+
+		stMu.Lock()
+		targetPct, statusText, chips, sumTxt, sumCol, allOK, checked = stagePct, stageMsg, liveChips, liveSummary, liveSummaryCol, liveHealthy, liveChecked
+		stMu.Unlock()
 
 		if demo {
-			targetPct = 0.08
-			statusText = "Loading kernel modules"
-			for _, st := range demoSteps {
+			targetPct = 0.10
+			statusText = "Checking kernel & storage"
+			for _, st := range previewSteps {
 				if elapsed >= st.t {
 					targetPct = st.pct
-					if st.msg != "" {
-						statusText = st.msg
-					}
+					statusText = st.msg
 				}
 			}
-		} else {
-			stMu.Lock()
-			targetPct, statusText, ls = stagePct, stageMsg, liveStates
-			stMu.Unlock()
 		}
 
-		curPct += (targetPct - curPct) * 0.065
+		curPct += (targetPct - curPct) * 0.075
 		if targetPct >= 1.0 && curPct > 0.988 {
 			curPct = 1.0
 		}
-		isReady := curPct >= 0.999
-		if isReady && readyAt < 0 {
+		// Finish cleanly on healthy boot OR when panel is up / preview finishes (never fake green!).
+		isFinished := (allOK && curPct >= 0.999) ||
+			(demo && elapsed >= 7.6 && checked) ||
+			(!demo && checked && curPct >= 0.88 && elapsed >= 11.5)
+		if isFinished && readyAt < 0 {
 			readyAt = elapsed
 		}
-		if isReady {
-			if panelDom != "" {
-				statusText = "Online · " + panelDom
-			} else {
-				statusText = "System ready"
-			}
+		statusCol := bootMuted
+		if isFinished && checked {
+			statusText = sumTxt
+			statusCol = sumCol
+		} else if checked && !allOK && curPct >= 0.85 {
+			statusText = sumTxt
+			statusCol = sumCol
 		}
 
 		// Stamp completed wordmark strokes once onto staticCanvas so we never re-draw them.
@@ -632,8 +711,10 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 
 		// 1. Soft pulsing glow behind hexagon (integer blit!)
 		glowAmt := 0.10 + 0.13*(0.5+0.5*math.Sin(elapsed*1.55))
-		if isReady {
+		if isFinished && allOK {
 			emGlow.blitAdd(fb.Canvas, int(cx), int(cy), 0.28)
+		} else if isFinished && !allOK {
+			ambGlow.blitAdd(fb.Canvas, int(cx), int(cy), 0.24)
 		} else {
 			cyanGlow.blitAdd(fb.Canvas, int(cx), int(cy), glowAmt)
 		}
@@ -652,7 +733,7 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 
 		// 3. Fast parametric pulse ring + counter-rotating dashed tunnel rings
 		ringAlpha := math.Min(0.65, elapsed/1.2*0.65)
-		if elapsed > 2.4 && !isReady {
+		if elapsed > 2.4 && !isFinished {
 			pt := math.Mod(elapsed-2.4, 3.6) / 3.6
 			pr := (52 + pt*58) * s
 			pa := (1.0 - pt) * 0.55
@@ -661,14 +742,18 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 		drawDashedArcFast(fb.Canvas, cx, cy, 88*s, 2.4, elapsed*0.36, 0.75, 0.45, color.RGBA{46, 124, 255, uint8(ringAlpha * 255)})
 		drawDashedArcFast(fb.Canvas, cx, cy, 74*s, 2.4, -elapsed*0.52+0.4, 0.48, 0.36, color.RGBA{34, 211, 238, uint8(ringAlpha * 255)})
 
-		// 4. Ready expanding emerald burst ring
-		if isReady && readyAt >= 0 {
+		// 4. Completion burst ring (emerald if fully healthy, amber if offline/degraded)
+		if isFinished && readyAt >= 0 {
 			bt := elapsed - readyAt
 			if bt < 2.0 {
 				u := bt / 2.0
 				br := (55 + 68*cubicEaseOut(u)) * s
 				ba := (1.0 - u) * 0.85
-				drawArcFast(fb.Canvas, cx, cy, br, 2.6, 0, math.Pi*2, color.RGBA{52, 211, 153, uint8(ba * 255)})
+				bCol := bootEmerald
+				if !allOK {
+					bCol = ColAmber
+				}
+				drawArcFast(fb.Canvas, cx, cy, br, 2.6, 0, math.Pi*2, color.RGBA{bCol.R, bCol.G, bCol.B, uint8(ba * 255)})
 			}
 		}
 
@@ -679,10 +764,14 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 			})
 		}
 
-		// 6. Terminal prompt core `>_` (turns emerald on ready!)
+		// 6. Terminal prompt core `>_` (emerald only if fully healthy, amber if offline/degraded!)
 		coreCol := color.RGBA{255, 255, 255, 255}
-		if isReady {
-			coreCol = bootEmerald
+		if isFinished {
+			if allOK {
+				coreCol = bootEmerald
+			} else {
+				coreCol = ColAmber
+			}
 		}
 		coreFrac := easeInOut((elapsed - 1.80) / 1.20)
 		if coreFrac > 0 {
@@ -721,15 +810,18 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 			DrawTextCenter(fb.Canvas, int(cx), int(wmY+124)+yOff, "P  O  C  K  E  T     S  E  R  V  E  R", 19, false, color.RGBA{bootTag.R, bootTag.G, bootTag.B, uint8(ta * 255)})
 		}
 
-		// 10. Footer: progress bar, status + pct, 5 checklist chips
+		// 10. Footer: progress bar, truthful status + pct, truthful 5 checklist chips
 		if elapsed > 1.8 {
-			drawGradProgressBar(fb.Canvas, barX, barY, barW, 5, curPct, isReady)
-
-			stCol := bootMuted
-			if isReady {
-				stCol = bootEmerald
+			barColorReady := isFinished && allOK
+			drawGradProgressBar(fb.Canvas, barX, barY, barW, 5, curPct, barColorReady)
+			if isFinished && !allOK {
+				fw := int(float64(barW) * curPct)
+				if fw > 0 {
+					FillRoundRect(fb.Canvas, barX, barY, max(fw, 5), 5, 2, statusCol)
+				}
 			}
-			DrawText(fb.Canvas, barX, barY+40, truncateText(statusText, barW-82, 20, false), 20, isReady, stCol)
+
+			DrawText(fb.Canvas, barX, barY+40, truncateText(statusText, barW-82, 20, false), 20, isFinished, statusCol)
 			pctStr := fmt.Sprintf("%d%%", int(math.Round(curPct*100)))
 			pw := MeasureText(pctStr, 20, true)
 			DrawText(fb.Canvas, barX+barW-pw, barY+40, pctStr, 20, true, bootText)
@@ -739,44 +831,117 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 			activeMarked := false
 			for k, lbl := range chipLabels {
 				ccx := barX + stepW*k + stepW/2
-				done := curPct >= doneAt[k]
-				if !demo {
-					done = done || ls[k]
-				}
 				dotCol := bootDotOff
 				txtCol := bootDimChip
-				if done {
+				stVal := chips[k]
+				if checked && stVal == 2 {
 					dotCol = bootEmerald
 					txtCol = bootMuted
 					chipGlow.blitAdd(fb.Canvas, ccx, chipY, 0.48)
-				} else if !activeMarked && curPct >= 0.22 {
+				} else if checked && stVal == 1 {
+					dotCol = ColAmber
+					txtCol = ColAmber
+					chipWarnGlow.blitAdd(fb.Canvas, ccx, chipY, 0.40)
+				} else if !isFinished && !activeMarked && curPct >= 0.22 {
 					activeMarked = true
 					blink := 0.35 + 0.65*(0.5+0.5*math.Sin(elapsed*4.8))
 					dotCol = color.RGBA{34, 211, 238, uint8(blink * 255)}
 					txtCol = color.RGBA{207, 224, 255, 255}
 				}
 				drawDotAA(fb.Canvas, float64(ccx), float64(chipY), 7.0, dotCol)
-				DrawTextCenter(fb.Canvas, ccx, chipY+32, lbl, 16, done, txtCol)
+				DrawTextCenter(fb.Canvas, ccx, chipY+32, lbl, 16, stVal == 2, txtCol)
 			}
 		}
 
 		// Smooth eased fade-out exit
 		exitT := 0.0
-		if demo && elapsed > 10.6 {
-			exitT = (elapsed - 10.6) / 0.90
-		} else if !demo && readyAt >= 0 && elapsed-readyAt > 2.4 {
-			exitT = (elapsed - readyAt - 2.4) / 0.90
+		if readyAt >= 0 && elapsed-readyAt > 1.8 {
+			exitT = (elapsed - readyAt - 1.8) / 0.55
 		}
 		if exitT > 0 {
-			FillDimOverlay(fb.Canvas, uint8(easeInOut(exitT)*255))
+			FillDimOverlay(fb.Canvas, uint8(easeInOut(math.Min(1, exitT))*255))
 		}
 
 		fb.Present()
 
-		if demo && elapsed >= 11.5 {
+		if (readyAt >= 0 && elapsed-readyAt >= 2.35) || elapsed >= 38.0 {
 			return
 		}
-		if !demo && ((readyAt >= 0 && elapsed-readyAt >= 3.3) || elapsed >= 45.0) {
+	}
+}
+
+// RunPostUpdateAnim renders a smooth ~3.0s emerald upgrade celebration splash after an OTA update installs.
+func RunPostUpdateAnim(fb *Framebuffer, info PostUpdateInfo, in *InputManager) {
+	fb.Wake(LoadUIPrefs().Brightness)
+	w, h := fb.Width, fb.Height
+	cx, cy := float64(w)*0.5, float64(h)*0.39
+	s := float64(w) / 360.0 * 0.58
+
+	bg := bakeBootBg(w, h)
+	staticLayer := image.NewRGBA(image.Rect(0, 0, w, h))
+	copy(staticLayer.Pix, bg.Pix)
+
+	hex := []ptF{
+		{cx, cy - 72*s}, {cx + 62*s, cy - 36*s}, {cx + 62*s, cy + 36*s},
+		{cx, cy + 72*s}, {cx - 62*s, cy + 36*s}, {cx - 62*s, cy - 36*s}, {cx, cy - 72*s},
+	}
+	drawPolylinePartial(staticLayer, hex, 1.0, 4.8, func(t float64) color.RGBA {
+		return lerpColor(bootCyan, bootEmerald, t)
+	})
+	// Checkmark inside hexagon
+	drawSegAA(staticLayer, cx-24*s, cy+2*s, cx-6*s, cy+20*s, 5.2, bootEmerald)
+	drawSegAA(staticLayer, cx-6*s, cy+20*s, cx+28*s, cy-18*s, 5.2, bootEmerald)
+
+	newLbl := formatVersionWithCodename(info.NewVersion, info.Codename)
+	verTransition := newLbl
+	if info.PrevVersion != "" && info.PrevVersion != info.NewVersion {
+		verTransition = info.PrevVersion + "  →  " + newLbl
+	}
+	DrawTextCenter(staticLayer, int(cx), int(cy+118*s), "PortixOS Updated", 30, true, bootWord)
+	pillW := MeasureText(verTransition, 18, true) + 34
+	DrawPill(staticLayer, int(cx)-pillW/2, int(cy+138*s), verTransition, 18, bootEmerald, color.RGBA{16, 185, 129, 34}, color.RGBA{52, 211, 153, 120})
+	DrawTextCenter(staticLayer, int(cx), int(cy+206*s), "All data, sites & services preserved", 17, false, bootMuted)
+	DrawTextCenter(staticLayer, int(cx), h-52, "Tap anywhere to continue", 14, false, bootDimChip)
+
+	emGlow := makeGlowSprite(int(130*s), bootEmerald)
+	start := time.Now()
+	ticker := time.NewTicker(33 * time.Millisecond)
+	defer ticker.Stop()
+
+	for now := range ticker.C {
+		elapsed := now.Sub(start).Seconds()
+		if in != nil {
+			select {
+			case ev := <-in.Events:
+				if ev.Kind == EventTap || ev.Kind == EventKeyHome || ev.Kind == EventKeyBack {
+					if elapsed > 0.35 {
+						FillDimOverlay(fb.Canvas, 255)
+						fb.Present()
+						return
+					}
+				}
+			default:
+			}
+		}
+
+		copy(fb.Canvas.Pix, staticLayer.Pix)
+		breathe := 0.22 + 0.14*(0.5+0.5*math.Sin(elapsed*3.2))
+		emGlow.blitAdd(fb.Canvas, int(cx), int(cy), breathe)
+		if elapsed < 1.8 {
+			u := elapsed / 1.8
+			br := (68 + 86*cubicEaseOut(u)) * s
+			ba := (1.0 - u) * 0.90
+			drawArcFast(fb.Canvas, cx, cy, br, 2.8, 0, math.Pi*2, color.RGBA{52, 211, 153, uint8(ba * 255)})
+		}
+		drawDashedArcFast(fb.Canvas, cx, cy, 88*s, 2.4, elapsed*0.9, 0.72, 0.42, color.RGBA{52, 211, 153, 170})
+
+		if elapsed < 0.40 {
+			FillDimOverlay(fb.Canvas, uint8((1.0-cubicEaseOut(elapsed/0.40))*255))
+		} else if elapsed > 2.45 {
+			FillDimOverlay(fb.Canvas, uint8(easeInOut(math.Min(1, (elapsed-2.45)/0.55))*255))
+		}
+		fb.Present()
+		if elapsed >= 3.0 {
 			return
 		}
 	}

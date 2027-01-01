@@ -1101,6 +1101,8 @@ func (a *App) drawSystemPage() {
 			RunBootAnim(a.fb, true)
 			a.mu.Lock()
 			a.animBusy = false
+			a.entryFade = 1.0
+			a.entryFadeStart = time.Now()
 			a.dirty = true
 			a.lastAct = time.Now()
 			a.mu.Unlock()
@@ -1224,8 +1226,31 @@ func (a *App) runNetworkAction(action, busyMsg string) {
 	a.mu.Unlock()
 	a.kickRender()
 
+	doneCh := make(chan struct{})
+	start := time.Now()
+	go func() {
+		tk := time.NewTicker(1 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-doneCh:
+				return
+			case <-tk.C:
+				sec := int(time.Since(start).Seconds())
+				a.mu.Lock()
+				if a.netBusy {
+					a.netMsg = fmt.Sprintf("%s (%ds)", strings.TrimSuffix(busyMsg, "..."), sec)
+					a.dirty = true
+				}
+				a.mu.Unlock()
+				a.kickRender()
+			}
+		}
+	}()
+
 	go func() {
 		snap, err := RunNetworkIPC(action)
+		close(doneCh)
 		a.mu.Lock()
 		a.netBusy = false
 		a.netSnap = snap
@@ -2179,11 +2204,15 @@ func (a *App) drawUpdatesPage() {
 	DrawText(c, 162, 112, "Updates", 30, true, ColText)
 
 	refBtn := Rect{X: a.fb.Width - 154, Y: 78, W: 122, H: 46}
-	DrawGlassCard(c, refBtn.X, refBtn.Y, refBtn.W, refBtn.H, 16, ogCardFill, ogCardBorder)
-	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, boolLabel(busy, "Busy...", "Refresh"), 17, true, ColText)
+	DrawGlassCard(c, refBtn.X, refBtn.Y, refBtn.W, refBtn.H, 16, ogAccentFill, ogAccentBd)
+	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, boolLabel(busy, "Busy...", "Check"), 17, true, boolLabelCol(busy, ColDim, bootCyan))
 	if !busy {
 		a.addHit(refBtn, func() {
-			a.refreshOTAAsync()
+			if !si.InternetOK && si.NetChecked {
+				a.setToast("No internet — connect Wi-Fi first", true)
+				return
+			}
+			a.runOTAOp("Checking GitHub Releases...", "Update check complete", CheckOTAUpdates)
 		})
 	}
 
@@ -2196,62 +2225,97 @@ func (a *App) drawUpdatesPage() {
 	}
 	curHero := formatVersionWithCodename(curVer, curCode)
 	latHero := formatVersionWithCodename(latVer, latCode)
-	avail := st.Available || si.OTAAvailable
+	avail := (st.Available || si.OTAAvailable) && isVersionNewer(latVer, curVer)
+	offline := si.NetChecked && !si.InternetOK && !busy
+	// Hide stale "done" state when a newer update is ready or after moving on.
+	dispProg := prog
+	if !busy && dispProg.Phase == "done" && avail {
+		dispProg = OTAProgress{Phase: "idle"}
+	}
 	channel := firstNonEmpty(st.Channel, "stable")
 	pkgSize := formatOTASize(st.SizeBytes)
 
-	// 1. Version Hero card (y=138..310, H=172)
+	// Optional inline offline notice banner (keeps layout crisp without overlapping hero card)
+	yShift := 0
+	if offline {
+		offBar := Rect{X: 32, Y: 136, W: a.fb.Width - 64, H: 46}
+		DrawGlassCard(c, offBar.X, offBar.Y, offBar.W, offBar.H, 14, color.RGBA{120, 53, 15, 115}, color.RGBA{245, 158, 11, 130})
+		DrawText(c, offBar.X+18, offBar.Y+29, "No internet — connect Wi-Fi to check updates", 14, true, color.RGBA{253, 230, 138, 255})
+		wifiChip := Rect{X: offBar.X + offBar.W - 102, Y: offBar.Y + 7, W: 88, H: 32}
+		DrawPill(c, wifiChip.X, wifiChip.Y, "Wi-Fi ›", 13, ColAmber, color.RGBA{245, 158, 11, 44}, color.RGBA{245, 158, 11, 128})
+		a.addHit(wifiChip, func() {
+			saved := LoadSavedWifis(wpaConfPath)
+			a.mu.Lock()
+			a.prevPage = PageUpdates
+			a.wizardMode = false
+			a.savedWifis = saved
+			a.page = PageWifiList
+			a.mu.Unlock()
+			a.triggerWifiScan()
+		})
+		yShift = 56
+	}
+
+	// 1. Version Hero card
 	badgeTxt, badgeCol, badgeBg := "UP TO DATE", bootEmerald, color.RGBA{16, 185, 129, 32}
 	if busy {
-		badgeTxt, badgeCol, badgeBg = "UPDATING", bootCyan, color.RGBA{34, 211, 238, 36}
+		badgeTxt, badgeCol, badgeBg = "WORKING", bootCyan, color.RGBA{34, 211, 238, 36}
+	} else if offline {
+		badgeTxt, badgeCol, badgeBg = "OFFLINE", ColAmber, color.RGBA{245, 158, 11, 34}
 	} else if avail {
 		badgeTxt, badgeCol, badgeBg = "UPDATE READY", bootCyan, color.RGBA{34, 211, 238, 36}
 	}
-	DrawGlassCard(c, 32, 138, a.fb.Width-64, 172, 24, ogAccentFill, ogAccentBd)
-	DrawText(c, 56, 172, "INSTALLED", 13, true, ColMuted)
+	heroY := 138 + yShift
+	DrawGlassCard(c, 32, heroY, a.fb.Width-64, 170-yShift/3, 24, ogAccentFill, ogAccentBd)
+	DrawText(c, 56, heroY+34, "INSTALLED", 13, true, ColMuted)
 	bpW := MeasureText(badgeTxt, 12, true) + 22
-	DrawPill(c, a.fb.Width-56-bpW, 156, badgeTxt, 12, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
+	DrawPill(c, a.fb.Width-56-bpW, heroY+18, badgeTxt, 12, badgeCol, badgeBg, color.RGBA{badgeCol.R, badgeCol.G, badgeCol.B, 96})
 
 	sigTxt, sigCol, sigBg := "NO PUBKEY", ColAmber, color.RGBA{245, 158, 11, 30}
 	if st.SigPinned {
 		sigTxt, sigCol, sigBg = "ED25519 OK", bootEmerald, color.RGBA{16, 185, 129, 28}
 	}
 	spW := MeasureText(sigTxt, 12, true) + 20
-	DrawPill(c, a.fb.Width-56-spW, 194, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
+	DrawPill(c, a.fb.Width-56-spW, heroY+56, sigTxt, 12, sigCol, sigBg, color.RGBA{sigCol.R, sigCol.G, sigCol.B, 92})
 
 	heroMaxW := a.fb.Width - 112 - max(bpW, spW) - 16
-	DrawText(c, 56, 218, truncateText(curHero, max(160, heroMaxW), 32, true), 32, true, ColText)
+	DrawText(c, 56, heroY+80, truncateText(curHero, max(160, heroMaxW), 30, true), 30, true, ColText)
 
-	FillRoundRect(c, 56, 238, a.fb.Width-112, 1, 0, ogDivider)
-	DrawText(c, 56, 268, truncateText("Latest: "+latHero+"  ·  Size: "+pkgSize+"  ·  "+strings.ToUpper(channel), a.fb.Width-112, 15, true), 15, true, ColText)
-	chk := firstNonEmpty(st.CheckedAt, "Not checked yet")
-	if len(chk) > 25 {
-		chk = chk[:25]
-	}
-	DrawText(c, 56, 294, truncateText("Last check: "+chk+"  ·  "+firstNonEmpty(st.Repo, "hashir-one/portix-os"), a.fb.Width-112, 13, false), 13, false, ColDim)
+	FillRoundRect(c, 56, heroY+98, a.fb.Width-112, 1, 0, ogDivider)
+	DrawText(c, 56, heroY+124, truncateText("Latest: "+latHero+"  ·  Size: "+pkgSize+"  ·  "+strings.ToUpper(channel), a.fb.Width-112, 15, true), 15, true, ColText)
+	chkRel := formatRelativeTime(st.CheckedAt, time.Now())
+	DrawText(c, 56, heroY+148, truncateText("Last check: "+chkRel+"  ·  "+firstNonEmpty(st.Repo, "hashir-one/portix-os"), a.fb.Width-112, 13, false), 13, false, ColDim)
 
-	// 2. Release Notes card (y=324..446, H=122)
-	DrawGlassCard(c, 32, 324, a.fb.Width-64, 122, 22, ogCardFill, ogCardBorder)
-	DrawText(c, 56, 356, "WHAT'S NEW", 13, true, ColMuted)
-	notes := firstNonEmpty(st.Notes, "Tap 'Check for Updates' to check GitHub Releases for a newer signed in-place PortixOS bundle. Data, Docker & DBs stay untouched.")
+	// 2. Release Notes card (tappable for full release notes modal!)
+	notesY := heroY + 184 - yShift/3
+	notesRect := Rect{X: 32, Y: notesY, W: a.fb.Width - 64, H: 118}
+	DrawGlassCard(c, notesRect.X, notesRect.Y, notesRect.W, notesRect.H, 22, ogCardFill, ogCardBorder)
+	DrawText(c, 56, notesY+30, "WHAT'S NEW", 13, true, ColMuted)
+	DrawText(c, a.fb.Width-150, notesY+30, "Full notes ›", 13, true, bootCyan)
+	notes := firstNonEmpty(st.Notes, "Tap Check to query GitHub Releases for a newer signed in-place PortixOS bundle. Data, Docker & DBs stay untouched.")
 	for i, wl := range wrapText(notes, a.fb.Width-112, 15, false, 3) {
-		DrawText(c, 56, 384+i*22, wl, 15, false, ColText)
+		DrawText(c, 56, notesY+56+i*21, wl, 15, false, ColText)
 	}
+	a.addHit(notesRect, func() {
+		body := "Target: " + latHero + "\nPackage: " + pkgSize + "\nChannel: " + strings.ToUpper(channel) + "\nLast check: " + chkRel + "\n\n" + notes
+		a.showModal("Release Notes", body, []modalAction{{label: "Close", primary: true, fn: func() {}}})
+	})
 
-	// 3. Release Channel selector (y=460..554, H=94)
-	DrawGlassCard(c, 32, 460, a.fb.Width-64, 94, 20, ogCardFill, ogCardBorder)
-	DrawText(c, 56, 488, "CHANNEL", 12, true, ColMuted)
+	// 3. Release Channel selector
+	chY := notesY + 132
+	DrawGlassCard(c, 32, chY, a.fb.Width-64, 90, 20, ogCardFill, ogCardBorder)
+	DrawText(c, 56, chY+26, "CHANNEL", 12, true, ColMuted)
 	chw := (a.fb.Width - 128) / 2
 	chs := []struct{ id, lbl string }{{"stable", "Stable"}, {"beta", "Beta (Pre-release)"}}
 	for i, ch := range chs {
-		r := Rect{X: 56 + i*(chw+16), Y: 498, W: chw, H: 44}
+		r := Rect{X: 56 + i*(chw+16), Y: chY + 36, W: chw, H: 42}
 		act := channel == ch.id
 		fill, bd, fg := color.RGBA{255, 255, 255, 10}, ogCardBorder, ColMuted
 		if act {
 			fill, bd, fg = ogAccentFill, ogAccentBd, bootCyan
 		}
 		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 13, fill, bd)
-		DrawTextCenter(c, r.X+r.W/2, r.Y+28, ch.lbl, 16, act, fg)
+		DrawTextCenter(c, r.X+r.W/2, r.Y+27, ch.lbl, 16, act, fg)
 		if !busy && !act {
 			cid := ch.id
 			a.addHit(r, func() {
@@ -2265,75 +2329,89 @@ func (a *App) drawUpdatesPage() {
 		}
 	}
 
-	// 4. Android-Style Update Progress Card (y=568..700, H=132)
-	DrawGlassCard(c, 32, 568, a.fb.Width-64, 132, 22, ogCardFill, ogCardBorder)
-	pTitle, pCol := otaPhaseTitle(prog, busy, avail, latHero)
-	pct := prog.Percent
-	if !busy && prog.Phase == "done" {
+	// 4. Android-Style Update Progress Card (smooth indeterminate highlight when checking!)
+	progY := chY + 102
+	DrawGlassCard(c, 32, progY, a.fb.Width-64, 126, 22, ogCardFill, ogCardBorder)
+	pTitle, pCol := otaPhaseTitle(dispProg, busy, avail, latHero)
+	pct := dispProg.Percent
+	if !busy && dispProg.Phase == "done" {
 		pct = 100
 	}
+	isIndet := busy && (dispProg.Phase == "" || dispProg.Phase == "checking" || dispProg.Phase == "verifying" || dispProg.Phase == "verifying_sha" || dispProg.Phase == "extracting" || dispProg.Phase == "restarting")
 	pctStr := fmt.Sprintf("%d%%", pct)
-	if !busy && (prog.Phase == "" || prog.Phase == "idle") {
+	if isIndet {
+		pctStr = "•••"
+	} else if !busy && (dispProg.Phase == "" || dispProg.Phase == "idle") {
 		if avail && st.SizeBytes > 0 {
 			pctStr = pkgSize
 		} else {
 			pctStr = "—"
 		}
-	} else if !busy && prog.Phase == "done" {
+	} else if !busy && dispProg.Phase == "done" {
 		pctStr = "100%"
 	}
 	maxTitleW := a.fb.Width - 112 - MeasureText(pctStr, 18, true) - 20
-	DrawText(c, 56, 604, truncateText(pTitle, max(120, maxTitleW), 18, true), 18, true, pCol)
-	DrawText(c, a.fb.Width-56-MeasureText(pctStr, 18, true), 604, pctStr, 18, true, pCol)
+	DrawText(c, 56, progY+34, truncateText(pTitle, max(120, maxTitleW), 18, true), 18, true, pCol)
+	DrawText(c, a.fb.Width-56-MeasureText(pctStr, 18, true), progY+34, pctStr, 18, true, pCol)
 
-	barX, barY, barW, barH := 56, 624, a.fb.Width-112, 16
+	barX, barY, barW, barH := 56, progY+54, a.fb.Width-112, 16
 	FillRoundRect(c, barX, barY, barW, barH, 8, color.RGBA{255, 255, 255, 18})
-	fillPct := pct
-	if busy && fillPct < 4 {
-		fillPct = 4
-	}
-	if fillPct > 0 {
-		barCol := bootCyan
-		if prog.Phase == "done" {
-			barCol = bootEmerald
-		} else if prog.Phase == "error" {
-			barCol = color.RGBA{251, 113, 133, 255}
-		} else if prog.Phase == "rolling_back" {
-			barCol = ColAmber
+	if isIndet {
+		segW := barW / 3
+		sx := barX + int(float64(barW+segW)*(a.otaPulseT/1.6)) - segW
+		x0 := max(barX, sx)
+		x1 := min(barX+barW, sx+segW)
+		if x1 > x0 {
+			FillRoundRect(c, x0, barY, x1-x0, barH, 8, bootCyan)
 		}
-		fw := barW * fillPct / 100
-		if fw < 16 {
-			fw = 16
+	} else {
+		fillPct := pct
+		if busy && fillPct < 4 {
+			fillPct = 4
 		}
-		FillRoundRect(c, barX, barY, fw, barH, 8, barCol)
+		if fillPct > 0 {
+			barCol := bootCyan
+			if dispProg.Phase == "done" {
+				barCol = bootEmerald
+			} else if dispProg.Phase == "error" {
+				barCol = color.RGBA{251, 113, 133, 255}
+			} else if dispProg.Phase == "rolling_back" {
+				barCol = ColAmber
+			}
+			fw := barW * fillPct / 100
+			if fw < 16 {
+				fw = 16
+			}
+			FillRoundRect(c, barX, barY, fw, barH, 8, barCol)
+		}
 	}
 
-	subLine := firstNonEmpty(prog.Detail, a.otaMsg, "Signed with Ed25519 + SHA-256 · Automatic rollback on failure")
-	if prog.Phase == "downloading" && prog.TotalBytes > 0 {
-		subLine = formatOTASize(prog.DLBytes) + " / " + formatOTASize(prog.TotalBytes) + "  ·  " + firstNonEmpty(prog.Detail, "Downloading "+latVer)
-	}
-	DrawText(c, 56, 672, truncateText(subLine, a.fb.Width-112, 14, false), 14, false, ColMuted)
+	subLine := formatDownloadSubline(dispProg, firstNonEmpty(a.otaMsg, "Signed with Ed25519 + SHA-256 · Automatic rollback on failure"))
+	DrawText(c, 56, progY+100, truncateText(subLine, a.fb.Width-112, 14, false), 14, false, ColMuted)
 
-	// 5. Live Update Log Card (y=714..882, H=168)
-	DrawGlassCard(c, 32, 714, a.fb.Width-64, 168, 20, color.RGBA{6, 10, 18, 235}, ogCardBorder)
-	DrawText(c, 56, 744, "UPDATE LOG", 12, true, ColMuted)
+	// 5. Live Update Log Card
+	logY := progY + 140
+	logH := max(116, 898-logY-14)
+	DrawGlassCard(c, 32, logY, a.fb.Width-64, logH, 20, color.RGBA{6, 10, 18, 235}, ogCardBorder)
+	DrawText(c, 56, logY+28, "UPDATE LOG", 12, true, ColMuted)
 	logs := a.otaLogs
 	if len(logs) == 0 {
-		DrawText(c, 56, 782, "No OTA activity logged yet.", 13, false, ColDim)
-		DrawText(c, 56, 804, "Live download, Ed25519, SHA-256 & install logs appear here.", 13, false, ColDim)
+		DrawText(c, 56, logY+64, "No OTA activity logged yet.", 13, false, ColDim)
+		DrawText(c, 56, logY+86, "Live download, Ed25519, SHA-256 & install logs appear here.", 13, false, ColDim)
 	} else {
-		startY := 772
-		for i, ln := range logs {
-			if i >= 6 {
-				break
-			}
+		maxRows := max(1, (logH-46)/18)
+		startIdx := 0
+		if len(logs) > maxRows {
+			startIdx = len(logs) - maxRows
+		}
+		for i, ln := range logs[startIdx:] {
 			lCol := color.RGBA{186, 205, 224, 255}
 			if strings.Contains(ln, "ERROR") || strings.Contains(ln, "FAILED") {
 				lCol = color.RGBA{254, 154, 168, 255}
 			} else if strings.Contains(ln, "OK") || strings.Contains(ln, "verified") {
 				lCol = bootEmerald
 			}
-			DrawText(c, 56, startY+i*18, truncateText(ln, a.fb.Width-112, 13, false), 13, false, lCol)
+			DrawText(c, 56, logY+54+i*18, truncateText(ln, a.fb.Width-112, 13, false), 13, false, lCol)
 		}
 	}
 

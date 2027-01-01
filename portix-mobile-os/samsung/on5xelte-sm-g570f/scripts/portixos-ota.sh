@@ -595,6 +595,7 @@ cmd_check() {
     _mf="${CACHE_DIR}/ota-manifest.json"
     _sf="${CACHE_DIR}/ota-manifest.json.sig"
     rm -f "$_mf" "$_sf"
+    write_progress "checking" 20 0 0 "Contacting GitHub Releases..."
 
     set +e
     fetch_manifest_remote "$_mf" "$_sf"
@@ -607,8 +608,10 @@ cmd_check() {
         cmd_status $([ "$_json" -eq 1 ] && printf '%s' '--json')
         return 0
     elif [ "$_rc" -ne 0 ]; then
+        write_progress "error" 0 0 0 "Could not reach GitHub Releases ($OTA_REPO)"
         die "Could not reach GitHub Releases ($OTA_REPO)."
     fi
+    write_progress "checking" 80 0 0 "Validating release manifest..."
 
     _variant="$(json_str "$_mf" variant)"
     [ "$_variant" = "$VARIANT_WANT" ] || die "Manifest variant mismatch (got=$_variant want=$VARIANT_WANT)."
@@ -913,9 +916,17 @@ cmd_apply() {
     UPD_AVAIL="0"
     write_state
 
+    _prev_ver_done="$(awk -F= '/^PREV_VERSION=/{ print $2; exit }' "${ROLLBACK_BASE}/latest/meta.txt" 2>/dev/null || true)"
+    if [ "$_ui_changed" -eq 1 ] && [ -z "$ROOT_PREFIX" ] && [ -n "$CUR_VER" ] && [ "$CUR_VER" != "$_prev_ver_done" ]; then
+        _pu_tmp="/run/portixos-post-update.tmp.$$"
+        printf 'PREV=%s\nNEW=%s\nCODENAME=%s\n' "$_prev_ver_done" "$CUR_VER" "${CUR_CODE:-}" > "$_pu_tmp"
+        chmod 0644 "$_pu_tmp" 2>/dev/null || true
+        mv -f "$_pu_tmp" /run/portixos-post-update 2>/dev/null || true
+    fi
     LAST_PCT=96
     write_progress "restarting" 96 "$LAST_DL" "$BUNDLE_SIZE" "Restarting Portix panel & HUD..."
     if ! restart_updated_services "$_ui_changed" "$_panel_changed"; then
+        rm -f /run/portixos-post-update 2>/dev/null || true
         log_msg "ERROR: Service health check failed after OTA — rolling back"
         restore_from_rollback "${ROLLBACK_BASE}/latest" || true
         restart_updated_services "$_ui_changed" "$_panel_changed" || true

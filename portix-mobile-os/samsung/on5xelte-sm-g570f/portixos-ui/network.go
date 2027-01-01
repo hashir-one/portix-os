@@ -134,7 +134,7 @@ func RunNetworkIPC(action string) (NetworkSnapshot, error) {
 		return ReadFastNetworkSnapshot(), fmt.Errorf("panel IPC unavailable (ensure portix service is running)")
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(40 * time.Second))
+	_ = conn.SetDeadline(time.Now().Add(60 * time.Second))
 
 	if _, err := fmt.Fprintf(conn, `{"action":%q}`+"\n", action); err != nil {
 		return ReadFastNetworkSnapshot(), err
