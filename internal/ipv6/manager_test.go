@@ -372,3 +372,105 @@ func TestProbeNXDOMAINReportsOutboundNotBlocked(t *testing.T) {
 		t.Fatalf("expected status file written with outbound_only, err=%v body=%s", err, string(b))
 	}
 }
+
+func TestSetDomainDirectAddRemoveAndRevertLast(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "panel.db")
+	if err := database.Init(dbPath); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	defer database.Close()
+
+	_, _ = database.DB().Exec(`UPDATE cloudflare_config SET api_token='tok', account_id='acc', zone_id='zone', zone_name='hashir.one', tunnel_apps_id='tun123', panel_domain='panel.hashir.one' WHERE id=1`)
+	_, _ = database.DB().Exec(`INSERT INTO tunnel_ingress_rules (domain, target, app_type, enabled) VALUES ('a.hashir.one','http://127.0.0.1:8081','site',1), ('b.hashir.one','http://127.0.0.1:8082','site',1)`)
+
+	records := map[string]tunnel.DNSRecord{
+		"a.hashir.one": {ID: "rec-a", Type: "CNAME", Name: "a.hashir.one", Content: "tun123.cfargotunnel.com", Proxied: true},
+		"b.hashir.one": {ID: "rec-b", Type: "CNAME", Name: "b.hashir.one", Content: "tun123.cfargotunnel.com", Proxied: true},
+	}
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/dns_records"):
+			name := r.URL.Query().Get("name")
+			var out []tunnel.DNSRecord
+			if rec, ok := records[name]; ok {
+				out = append(out, rec)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": out})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/dns_records"):
+			var rec tunnel.DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = "rec-" + rec.Name
+			records[rec.Name] = rec
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": rec})
+		case r.Method == "PUT":
+			var rec tunnel.DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = filepath.Base(r.URL.Path)
+			records[rec.Name] = rec
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": rec})
+		case r.Method == "DELETE":
+			id := filepath.Base(r.URL.Path)
+			for k, v := range records {
+				if v.ID == id {
+					delete(records, k)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": map[string]string{"id": id}})
+		}
+	}))
+	defer cfSrv.Close()
+
+	mgr := NewManager(nil)
+	mgr.enabledFlagPath = filepath.Join(tmp, "enabled")
+	mgr.probeFlagPath = filepath.Join(tmp, "probe.active")
+	mgr.cfCIDRsPath = filepath.Join(tmp, "cf-ips-v6.conf")
+	mgr.edgeConfPath = filepath.Join(tmp, "edge.conf")
+	mgr.probeConfPath = filepath.Join(tmp, "probe.conf")
+	mgr.originCertPath = filepath.Join(tmp, "origin.crt")
+	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
+	mgr.selfCertPath = filepath.Join(tmp, "self.crt")
+	mgr.selfKeyPath = filepath.Join(tmp, "self.key")
+	mgr.statusFilePath = filepath.Join(tmp, "network-status.json")
+	mgr.ipcSocketPath = ""
+	mgr.firewallBin = filepath.Join(tmp, "fw-missing")
+	mgr.state = StateReadyUnblocked
+	mgr.detectIPv6Func = func() (string, string, string) { return "wlan0", "2409:40f3:147b:8bb6::1", "2409:40f3:147b:8bb6::/64" }
+	mgr.outboundV6Func = func() bool { return true }
+	mgr.fetchCFCIDRs = func() ([]string, error) { return []string{"2400:cb00::/32"}, nil }
+	mgr.runCmd = func(string, ...string) (string, error) { return "ok", nil }
+	mgr.cfClientFunc = func() (*tunnel.CloudflareClient, string, string, string) {
+		c := tunnel.NewCloudflareClient("tok", "acc", "zone", "hashir.one")
+		c.SetBaseURLForTest(cfSrv.URL)
+		return c, "hashir.one", "tun123", "panel.hashir.one"
+	}
+
+	// Enable site a, then add site b alongside a.
+	if _, err := mgr.SetDomainDirect("a.hashir.one", true); err != nil {
+		t.Fatalf("enable a: %v", err)
+	}
+	if _, err := mgr.SetDomainDirect("b.hashir.one", true); err != nil {
+		t.Fatalf("enable b: %v", err)
+	}
+	if records["a.hashir.one"].Type != "AAAA" || records["b.hashir.one"].Type != "AAAA" {
+		t.Fatalf("expected both AAAA, got a=%s b=%s", records["a.hashir.one"].Type, records["b.hashir.one"].Type)
+	}
+
+	// Disable site a -> b must stay active!
+	if _, err := mgr.SetDomainDirect("a.hashir.one", false); err != nil {
+		t.Fatalf("disable a: %v", err)
+	}
+	if records["a.hashir.one"].Type != "CNAME" || records["b.hashir.one"].Type != "AAAA" {
+		t.Fatalf("expected a=CNAME b=AAAA, got a=%s b=%s", records["a.hashir.one"].Type, records["b.hashir.one"].Type)
+	}
+
+	// Disable last site b -> auto-revert all & remove enabled flag.
+	st, err := mgr.SetDomainDirect("b.hashir.one", false)
+	if err != nil {
+		t.Fatalf("disable b: %v", err)
+	}
+	if st.Enabled || records["b.hashir.one"].Type != "CNAME" {
+		t.Fatalf("expected revert after disabling last domain, enabled=%v b=%s", st.Enabled, records["b.hashir.one"].Type)
+	}
+}

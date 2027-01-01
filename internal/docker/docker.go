@@ -220,9 +220,10 @@ func (c *Client) CreateContainerContext(ctx context.Context, req CreateContainer
 	}
 	body["ExposedPorts"] = exposedPorts
 
-	// Host config
+	// Host config — map host.docker.internal so containers can reach host MariaDB/services safely
 	hostConfig := map[string]interface{}{
 		"PortBindings": portBindings,
+		"ExtraHosts":   []string{"host.docker.internal:host-gateway"},
 	}
 
 	// Volumes / Binds

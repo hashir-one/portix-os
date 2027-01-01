@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/Muhammedhashirm009/portix/internal/api/handlers"
 	"github.com/Muhammedhashirm009/portix/internal/config"
+	"github.com/Muhammedhashirm009/portix/internal/ipv6"
 	"github.com/Muhammedhashirm009/portix/internal/sites"
 	"github.com/Muhammedhashirm009/portix/internal/tunnel"
 	"github.com/Muhammedhashirm009/portix/web"
@@ -50,6 +51,9 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 	fileHandler := handlers.NewFileManagerHandler()
 	siteMgr := sites.NewManager(tunnelMgr)
 	sitesHandler := handlers.NewSitesHandler(siteMgr)
+	if cfg.Mode != config.ModeAndroid {
+		sitesHandler.SetIPv6Manager(ipv6.Get(tunnelMgr))
+	}
 
 	// --- Public routes ---
 	r.GET("/favicon.ico", func(c *gin.Context) {
@@ -362,6 +366,7 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.GET("/sites/:id/nginx", sitesHandler.GetNginxConfig)
 		protectedAPI.PUT("/sites/:id/nginx", sitesHandler.UpdateNginxConfig)
 		protectedAPI.PUT("/sites/:id/preset", sitesHandler.ApplyPreset)
+		protectedAPI.PUT("/sites/:id/ingress", sitesHandler.UpdateIngress)
 
 		// Port Management
 		portHandler := handlers.NewPortHandler()

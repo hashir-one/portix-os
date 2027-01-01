@@ -260,6 +260,12 @@
                 <div class="form-group">
                     <label class="form-label">Host</label>
                     <input type="text" id="newUserHost" class="form-control" placeholder="localhost" value="localhost">
+                    <div style="display:flex;gap:0.4rem;flex-wrap:wrap;margin-top:0.45rem;">
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('newUserHost').value='localhost'">localhost (Native PHP)</button>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('newUserHost').value='172.17.%'">172.17.% (Docker)</button>
+                        <button type="button" class="btn btn-ghost btn-sm" onclick="document.getElementById('newUserHost').value='%'">% (Any host)</button>
+                    </div>
+                    <small style="display:block;margin-top:0.35rem;color:var(--text-muted);font-size:0.78rem;">Docker containers cannot reach host MariaDB via <code>localhost</code> — use host <code>172.17.%</code> and connect with <code>host.docker.internal</code> (or <code>172.17.0.1</code> for older containers).</small>
                 </div>
                 <div class="form-group">
                     <label class="form-label">Grant Access To Database <span

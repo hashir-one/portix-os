@@ -36,8 +36,13 @@ type Site struct {
 	RedirectCode    int       `json:"redirect_code"`
 	LogSourceID     string    `json:"log_source_id"`
 	TunnelWarning   string    `json:"tunnel_warning,omitempty"`
+	IPv6Direct      bool      `json:"ipv6_direct"`
+	IPv6Warning     string    `json:"ipv6_warning,omitempty"`
 	CreatedAt       time.Time `json:"created_at"`
 }
+
+// IPv6DomainHook toggles Direct IPv6 routing for a site domain (nil disables integration).
+type IPv6DomainHook func(domain string, enable bool) error
 
 // CreateOptions holds optional preset/proxy/redirect parameters when creating a site.
 type CreateOptions struct {
@@ -50,8 +55,14 @@ type CreateOptions struct {
 // Manager handles site lifecycle operations.
 type Manager struct {
 	tunnelMgr *tunnel.Manager
+	ipv6Hook  IPv6DomainHook
 	sitesRoot string // e.g., /var/www
 	nginxConf string // e.g., /etc/nginx/sites-enabled
+}
+
+// SetIPv6Hook registers the Direct IPv6 manager hook used when deleting opted-in sites.
+func (m *Manager) SetIPv6Hook(hook IPv6DomainHook) {
+	m.ipv6Hook = hook
 }
 
 // NewManager creates a new site manager.
@@ -270,9 +281,12 @@ func (m *Manager) loadTunnelManager() (*tunnel.Manager, error) {
 // ListSites returns all sites from the database.
 func (m *Manager) ListSites() ([]Site, error) {
 	rows, err := database.DB().Query(
-		`SELECT id, name, domain, document_root, php_version, port, nginx_config_path,
-		 COALESCE(dns_record_id,''), status, COALESCE(preset,'default'), COALESCE(proxy_port,0),
-		 COALESCE(redirect_url,''), COALESCE(redirect_code,301), created_at FROM sites ORDER BY id DESC`,
+		`SELECT s.id, s.name, s.domain, s.document_root, s.php_version, s.port, s.nginx_config_path,
+		 COALESCE(s.dns_record_id,''), s.status, COALESCE(s.preset,'default'), COALESCE(s.proxy_port,0),
+		 COALESCE(s.redirect_url,''), COALESCE(s.redirect_code,301), COALESCE(tir.ipv6_direct,0), s.created_at
+		 FROM sites s
+		 LEFT JOIN tunnel_ingress_rules tir ON LOWER(tir.domain) = LOWER(s.domain)
+		 ORDER BY s.id DESC`,
 	)
 	if err != nil {
 		return nil, err
@@ -282,9 +296,11 @@ func (m *Manager) ListSites() ([]Site, error) {
 	var sites []Site
 	for rows.Next() {
 		var s Site
-		if err := rows.Scan(&s.ID, &s.Name, &s.Domain, &s.DocumentRoot, &s.PHPVersion, &s.Port, &s.NginxConfigPath, &s.DNSRecordID, &s.Status, &s.Preset, &s.ProxyPort, &s.RedirectURL, &s.RedirectCode, &s.CreatedAt); err != nil {
+		var ipv6Int int
+		if err := rows.Scan(&s.ID, &s.Name, &s.Domain, &s.DocumentRoot, &s.PHPVersion, &s.Port, &s.NginxConfigPath, &s.DNSRecordID, &s.Status, &s.Preset, &s.ProxyPort, &s.RedirectURL, &s.RedirectCode, &ipv6Int, &s.CreatedAt); err != nil {
 			continue
 		}
+		s.IPv6Direct = ipv6Int != 0
 		s.LogSourceID = siteLogSourceID(s.Domain)
 		sites = append(sites, s)
 	}
@@ -294,14 +310,19 @@ func (m *Manager) ListSites() ([]Site, error) {
 // GetSite returns a single site by ID.
 func (m *Manager) GetSite(id int) (*Site, error) {
 	var s Site
+	var ipv6Int int
 	err := database.DB().QueryRow(
-		`SELECT id, name, domain, document_root, php_version, port, nginx_config_path,
-		 COALESCE(dns_record_id,''), status, COALESCE(preset,'default'), COALESCE(proxy_port,0),
-		 COALESCE(redirect_url,''), COALESCE(redirect_code,301), created_at FROM sites WHERE id = ?`, id,
-	).Scan(&s.ID, &s.Name, &s.Domain, &s.DocumentRoot, &s.PHPVersion, &s.Port, &s.NginxConfigPath, &s.DNSRecordID, &s.Status, &s.Preset, &s.ProxyPort, &s.RedirectURL, &s.RedirectCode, &s.CreatedAt)
+		`SELECT s.id, s.name, s.domain, s.document_root, s.php_version, s.port, s.nginx_config_path,
+		 COALESCE(s.dns_record_id,''), s.status, COALESCE(s.preset,'default'), COALESCE(s.proxy_port,0),
+		 COALESCE(s.redirect_url,''), COALESCE(s.redirect_code,301), COALESCE(tir.ipv6_direct,0), s.created_at
+		 FROM sites s
+		 LEFT JOIN tunnel_ingress_rules tir ON LOWER(tir.domain) = LOWER(s.domain)
+		 WHERE s.id = ?`, id,
+	).Scan(&s.ID, &s.Name, &s.Domain, &s.DocumentRoot, &s.PHPVersion, &s.Port, &s.NginxConfigPath, &s.DNSRecordID, &s.Status, &s.Preset, &s.ProxyPort, &s.RedirectURL, &s.RedirectCode, &ipv6Int, &s.CreatedAt)
 	if err != nil {
 		return nil, fmt.Errorf("site not found")
 	}
+	s.IPv6Direct = ipv6Int != 0
 	s.LogSourceID = siteLogSourceID(s.Domain)
 	return &s, nil
 }
@@ -417,6 +438,11 @@ func (m *Manager) DeleteSite(id int, deleteFiles bool) error {
 	site, err := m.GetSite(id)
 	if err != nil {
 		return err
+	}
+	if site.IPv6Direct && config.Get().Mode != config.ModeAndroid && m.ipv6Hook != nil {
+		if err := m.ipv6Hook(site.Domain, false); err != nil {
+			log.Printf("[sites] Warning: failed to revert Direct IPv6 for %s before delete: %v", site.Domain, err)
+		}
 	}
 	if m.tunnelMgr != nil {
 		m.tunnelMgr.RemoveIngressRule(site.Domain)

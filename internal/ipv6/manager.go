@@ -1112,7 +1112,59 @@ func (m *Manager) setState(state, errMsg string) {
 func (m *Manager) Configure(enabled bool, domains []string) (Status, error) {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
+	return m.configureLocked(enabled, domains)
+}
 
+// SetDomainDirect enables or disables Direct IPv6 (Cloudflare-proxied AAAA) for one app hostname
+// while preserving Cloudflare Tunnel rules and all other opted-in hostnames.
+func (m *Manager) SetDomainDirect(domain string, enable bool) (Status, error) {
+	domain = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if domain == "" {
+		return m.GetStatus(), fmt.Errorf("domain is required")
+	}
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+
+	_, _, _, panelDomain := m.cfClientFunc()
+	hosts := m.listHostnames(panelDomain)
+	hadDomain := false
+	found := false
+	eligible := false
+	nextDomains := make([]string, 0, len(hosts)+1)
+	for _, h := range hosts {
+		low := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h.Domain), "."))
+		if low == domain {
+			found = true
+			eligible = h.Eligible
+			if h.IPv6Direct {
+				hadDomain = true
+			}
+			continue
+		}
+		if h.IPv6Direct && h.Eligible {
+			nextDomains = append(nextDomains, h.Domain)
+		}
+	}
+	if enable {
+		if !found {
+			return m.GetStatus(), fmt.Errorf("hostname %s not found in tunnel ingress rules yet", domain)
+		}
+		if !eligible {
+			return m.GetStatus(), fmt.Errorf("hostname %s is not eligible for Direct IPv6 (panel and SSH remain tunnel-only)", domain)
+		}
+		nextDomains = append(nextDomains, domain)
+		return m.configureLocked(true, nextDomains)
+	}
+	if !hadDomain {
+		return m.GetStatus(), nil
+	}
+	if len(nextDomains) == 0 {
+		return m.revertAllLocked("Last Direct IPv6 site switched to Cloudflare Tunnel")
+	}
+	return m.configureLocked(true, nextDomains)
+}
+
+func (m *Manager) configureLocked(enabled bool, domains []string) (Status, error) {
 	if !enabled {
 		return m.revertAllLocked("Disabled by user — reverted to Cloudflare Tunnel")
 	}

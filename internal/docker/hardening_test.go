@@ -93,6 +93,34 @@ func TestCreateContainerVolumeBindsAndReadOnly(t *testing.T) {
 	}
 }
 
+func TestCreateContainerSetsHostGatewayExtraHost(t *testing.T) {
+	var gotExtraHosts []string
+	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/v1.43/containers/create"):
+			var body struct {
+				HostConfig struct {
+					ExtraHosts []string `json:"ExtraHosts"`
+				} `json:"HostConfig"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			gotExtraHosts = body.HostConfig.ExtraHosts
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]string{"Id": "aabbccddeeff0011"})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/start"):
+			w.WriteHeader(http.StatusNoContent)
+		}
+	})
+
+	_, err := c.CreateContainer(CreateContainerRequest{Name: "wp", Image: "wordpress:php8.3-apache"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(gotExtraHosts) != 1 || gotExtraHosts[0] != "host.docker.internal:host-gateway" {
+		t.Fatalf("expected host.docker.internal:host-gateway, got %#v", gotExtraHosts)
+	}
+}
+
 func TestPullImageStreamProgressAndError(t *testing.T) {
 	var lines []string
 	c, _ := newMockDockerClient(t, func(w http.ResponseWriter, r *http.Request) {

@@ -198,8 +198,24 @@
                     <div class="form-group">
                         <label>Domain</label>
                         <div id="siteDomainPicker"></div>
-                        <small style="color:var(--text-muted);">DNS CNAME + tunnel ingress will be created automatically</small>
+                        <small id="siteDomainHelp" style="color:var(--text-muted);">DNS CNAME + tunnel ingress will be created automatically</small>
                     </div>
+                    {{if not .IsAndroid}}
+                    <div class="form-group" id="siteIngressGroup">
+                        <label>Traffic Ingress</label>
+                        <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;">
+                            <label id="ingOptTunnel" style="display:flex; align-items:flex-start; gap:8px; padding:10px; border:1px solid var(--accent-primary); background:var(--glass-subcard); border-radius:var(--radius-sm); cursor:pointer; font-size:0.82rem; margin:0;">
+                                <input type="radio" name="siteIngressMode" value="tunnel" checked onchange="onIngressModeChange()" style="margin-top:2px;">
+                                <span><strong>Cloudflare Tunnel</strong><br><small style="color:var(--text-muted);">Default · works on any network</small></span>
+                            </label>
+                            <label id="ingOptIPv6" style="display:flex; align-items:flex-start; gap:8px; padding:10px; border:1px solid var(--border-color); background:var(--glass-subcard); border-radius:var(--radius-sm); cursor:pointer; font-size:0.82rem; margin:0;">
+                                <input type="radio" name="siteIngressMode" value="ipv6" id="ingRadioIPv6" onchange="onIngressModeChange()" style="margin-top:2px;">
+                                <span><strong>Direct IPv6</strong><br><small style="color:var(--text-muted);">CF-proxied AAAA + Tunnel fallback</small></span>
+                            </label>
+                        </div>
+                        <small id="siteIngressHint" style="display:block; margin-top:6px; color:var(--text-muted);">Checking Direct IPv6 readiness…</small>
+                    </div>
+                    {{end}}
                     <div class="form-group" {{if .IsAndroid}}style="display:none;"{{end}}>
                         <label>App / Rewrite Preset</label>
                         <select class="form-control" id="sitePreset" onchange="onCreatePresetChange()">
@@ -337,6 +353,17 @@
                     <button type="button" class="btn btn-success btn-sm" id="switchPhpBtn" onclick="switchSitePHP()">Switch PHP</button>
                     <a href="/store" class="btn btn-ghost btn-sm">Install 8.2 / 8.4 →</a>
                 </div>
+                <div id="cfgIngressRow" style="display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; margin-bottom:14px; padding-bottom:12px; border-bottom:1px solid var(--border-color);">
+                    <div class="form-group" style="margin:0; min-width:210px; flex:1;">
+                        <label for="cfgIngressMode">Traffic Ingress <span id="cfgIngressBadge" class="badge badge-info" style="font-size:0.65rem; margin-left:6px;">Tunnel</span></label>
+                        <select class="form-control" id="cfgIngressMode">
+                            <option value="tunnel">Cloudflare Tunnel (Default)</option>
+                            <option value="ipv6">Direct IPv6 (CF Proxied + Tunnel fallback)</option>
+                        </select>
+                    </div>
+                    <button type="button" class="btn btn-primary btn-sm" id="switchIngressBtn" onclick="applySiteIngress()">Apply Ingress</button>
+                    <a href="/tunnels" class="btn btn-ghost btn-sm">IPv6 Status →</a>
+                </div>
                 <div class="form-group" style="margin-bottom:0;">
                     <label>Nginx Server Block (validated via <code>nginx -t</code> with automatic rollback on error)</label>
                     <textarea id="cfgNginxText" class="form-control mono" spellcheck="false" style="min-height:300px; font-size:0.78rem; line-height:1.5; resize:vertical;"></textarea>
@@ -407,9 +434,12 @@
                 const logSrc = encodeURIComponent(s.log_source_id || 'nginx');
                 const phpLabel = s.php_version === 'static' ? 'Static / SPA' : (s.php_version === 'proxy' ? 'Proxy :' + escHtml(s.proxy_port || '') : (s.php_version === 'redirect' ? 'Redirect ' + escHtml(s.redirect_code || 301) : 'PHP ' + escHtml(s.php_version)));
                 const presetBadge = (s.preset && s.preset !== 'default') ? ` <span class="badge badge-warning" style="font-size:0.65rem;">${escHtml(s.preset)}</span>` : '';
+                const ingressBadge = s.ipv6_direct
+                    ? ` <span class="badge badge-success" style="font-size:0.65rem;" title="Direct IPv6 (CF-proxied AAAA) with Tunnel fallback">Direct IPv6</span>`
+                    : ` <span class="badge" style="font-size:0.65rem; opacity:0.85;">Tunnel</span>`;
                 return `<tr>
                 <td><strong>${nSafe}</strong>${presetBadge}</td>
-                <td><a href="https://${dSafe}" target="_blank" rel="noopener noreferrer" style="color:var(--text-accent);">${dSafe}</a></td>
+                <td><a href="https://${dSafe}" target="_blank" rel="noopener noreferrer" style="color:var(--text-accent);">${dSafe}</a>${ingressBadge}</td>
                 <td><span class="badge badge-info">${phpLabel}</span></td>
                 <td class="mono" style="font-size:0.85rem;">${escHtml(s.port)}</td>
                 <td><span class="badge ${s.status === 'active' ? 'badge-success' : 'badge-danger'}">${escHtml(s.status)}</span></td>
@@ -435,6 +465,9 @@
                     const logSrc = encodeURIComponent(s.log_source_id || 'nginx');
                     const phpLabel = s.php_version === 'static' ? 'Static / SPA' : (s.php_version === 'proxy' ? 'Proxy :' + escHtml(s.proxy_port || '') : (s.php_version === 'redirect' ? 'Redirect ' + escHtml(s.redirect_code || 301) : 'PHP ' + escHtml(s.php_version)));
                     const presetBadge = (s.preset && s.preset !== 'default') ? `<span class="badge badge-warning" style="font-size:0.65rem;">${escHtml(s.preset)}</span>` : '';
+                    const ingressBadge = s.ipv6_direct
+                        ? `<span class="badge badge-success" style="font-size:0.65rem;">Direct IPv6</span>`
+                        : `<span class="badge" style="font-size:0.65rem;">Tunnel</span>`;
                     return `<div class="m-card">
                         <div class="m-card-head">
                             <div style="min-width:0;">
@@ -445,6 +478,7 @@
                         </div>
                         <div class="m-card-meta">
                             <span class="badge badge-info">${phpLabel}</span>
+                            ${ingressBadge}
                             <span class="badge mono">:${escHtml(s.port)}</span>
                         </div>
                         <div class="m-card-actions">
@@ -509,9 +543,34 @@
             document.getElementById('cfgRedirUrl').value = s.redirect_url || '';
             document.getElementById('cfgRedirCode').value = s.redirect_code || 301;
             document.getElementById('cfgNginxText').value = res.data.config || '';
+            const ingSel = document.getElementById('cfgIngressMode');
+            const ingBadge = document.getElementById('cfgIngressBadge');
+            if (ingSel) ingSel.value = s.ipv6_direct ? 'ipv6' : 'tunnel';
+            if (ingBadge) {
+                ingBadge.textContent = s.ipv6_direct ? 'Direct IPv6' : 'Tunnel';
+                ingBadge.className = 'badge ' + (s.ipv6_direct ? 'badge-success' : 'badge-info');
+            }
             syncCfgPhpDropdown(s.php_version || '');
             onCfgPresetChange();
             document.getElementById('siteConfigModal').classList.add('active');
+        }
+        async function applySiteIngress() {
+            const id = Number(document.getElementById('cfgSiteId').value);
+            const mode = document.getElementById('cfgIngressMode').value;
+            const errBox = document.getElementById('cfgErrorBox');
+            const btn = document.getElementById('switchIngressBtn');
+            errBox.style.display = 'none';
+            btn.disabled = true;
+            const res = await API.put('/sites/' + id + '/ingress', { mode });
+            btn.disabled = false;
+            if (!res.success) {
+                errBox.textContent = res.error || 'Ingress update failed';
+                errBox.style.display = 'block';
+                return;
+            }
+            showToast(mode === 'ipv6' ? 'Switched to Direct IPv6 (Tunnel fallback active)' : 'Switched to Cloudflare Tunnel', 'success');
+            loadSites();
+            openSiteConfig(id);
         }
         async function switchSitePHP() {
             const id = Number(document.getElementById('cfgSiteId').value);
@@ -595,9 +654,56 @@
             btn.disabled = !(siteDomainPicker && siteDomainPicker.isValid());
         }
 
+        function onIngressModeChange() {
+            const sel = document.querySelector('input[name="siteIngressMode"]:checked');
+            const mode = sel ? sel.value : 'tunnel';
+            const tCard = document.getElementById('ingOptTunnel');
+            const iCard = document.getElementById('ingOptIPv6');
+            const help = document.getElementById('siteDomainHelp');
+            if (tCard) tCard.style.borderColor = mode === 'tunnel' ? 'var(--accent-primary)' : 'var(--border-color)';
+            if (iCard) iCard.style.borderColor = mode === 'ipv6' ? 'var(--accent-primary)' : 'var(--border-color)';
+            if (help) help.textContent = mode === 'ipv6'
+                ? 'Tunnel fallback rule is created first, then CF-proxied AAAA + Nginx edge block'
+                : 'DNS CNAME + tunnel ingress will be created automatically';
+        }
+
+        async function loadIPv6Readiness() {
+            const radio = document.getElementById('ingRadioIPv6');
+            const hint = document.getElementById('siteIngressHint');
+            const card = document.getElementById('ingOptIPv6');
+            if (!radio || !hint) return;
+            radio.disabled = false;
+            if (card) card.style.opacity = '1';
+            hint.innerHTML = 'Checking Direct IPv6 readiness…';
+            try {
+                const res = await API.get('/network/ipv6/status');
+                const st = res && res.success && res.data ? res.data : null;
+                const ready = st && (st.state === 'ready_unblocked' || st.state === 'active');
+                if (ready) {
+                    hint.innerHTML = '<span style="color:var(--accent-green);">Direct IPv6 verified ready</span> (' + escHtml(st.current_ipv6 || 'global IPv6') + '). Tunnel stays active as automatic fallback.';
+                } else {
+                    radio.disabled = true;
+                    const tRadio = document.querySelector('input[name="siteIngressMode"][value="tunnel"]');
+                    if (tRadio) tRadio.checked = true;
+                    if (card) card.style.opacity = '0.6';
+                    const reason = st ? (st.state || 'unavailable') : 'unavailable';
+                    hint.innerHTML = 'Direct IPv6 unavailable (<code>' + escHtml(reason) + '</code>). Run Check IPv6 in <a href="/tunnels" style="color:var(--text-accent);">Tunnels → Direct IPv6</a> first.';
+                }
+            } catch (e) {
+                radio.disabled = true;
+                if (card) card.style.opacity = '0.6';
+                hint.innerHTML = 'Could not check IPv6 status — defaulting to Cloudflare Tunnel.';
+            }
+            onIngressModeChange();
+        }
+
         function showCreateSiteModal() {
             document.getElementById('siteName').value = '';
             if (siteDomainPicker) siteDomainPicker.setValue('');
+            const tRadio = document.querySelector('input[name="siteIngressMode"][value="tunnel"]');
+            if (tRadio) tRadio.checked = true;
+            onIngressModeChange();
+            loadIPv6Readiness();
             document.getElementById('creationLog').innerHTML = '';
             document.getElementById('creationLog').classList.remove('active');
             document.getElementById('siteResult').classList.remove('active');
@@ -629,6 +735,8 @@
             const proxyPort = Number(document.getElementById('siteProxyPort').value) || 0;
             const redirectUrl = document.getElementById('siteRedirectUrl').value.trim();
             const redirectCode = Number(document.getElementById('siteRedirectCode').value) || 301;
+            const ingEl = document.querySelector('input[name="siteIngressMode"]:checked');
+            const ingressMode = ingEl ? ingEl.value : 'tunnel';
 
             if (!name || !domain) {
                 showToast('Name and a valid available subdomain are required', 'error');
@@ -650,13 +758,18 @@
             addCreationLog(`Submitting ${name} (${domain}) to server…`, 'pending');
 
             try {
-                const data = await API.post('/sites', { name, domain, php_version: phpVersion, preset, proxy_port: proxyPort, redirect_url: redirectUrl, redirect_code: redirectCode });
+                const data = await API.post('/sites', { name, domain, php_version: phpVersion, preset, proxy_port: proxyPort, redirect_url: redirectUrl, redirect_code: redirectCode, ingress_mode: ingressMode });
 
                 if (data.success) {
                     const site = data.data || {};
                     const finalDomain = site.domain || domain;
                     updateLastLog('Site provisioned on port ' + (site.port || '?'), 'success');
                     addCreationLog('Cloudflare DNS CNAME & tunnel rule wired for ' + finalDomain, 'success');
+                    if (site.ipv6_direct) {
+                        addCreationLog('Direct IPv6 (CF-proxied AAAA) enabled with Tunnel fallback', 'success');
+                    } else if (site.ipv6_warning) {
+                        addCreationLog(site.ipv6_warning, 'warning');
+                    }
 
                     document.getElementById('resultPort').textContent = site.port || '—';
                     document.getElementById('resultDocRoot').textContent = site.document_root || '—';

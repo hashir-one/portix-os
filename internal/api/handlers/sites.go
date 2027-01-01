@@ -4,9 +4,11 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/httputil"
+	"github.com/Muhammedhashirm009/portix/internal/ipv6"
 	"github.com/Muhammedhashirm009/portix/internal/sites"
 	"github.com/gin-gonic/gin"
 )
@@ -14,11 +16,23 @@ import (
 // SitesHandler handles site management endpoints.
 type SitesHandler struct {
 	manager *sites.Manager
+	ipv6Mgr *ipv6.Manager
 }
 
 // NewSitesHandler creates a new handler.
 func NewSitesHandler(mgr *sites.Manager) *SitesHandler {
 	return &SitesHandler{manager: mgr}
+}
+
+// SetIPv6Manager attaches the shared Direct IPv6 manager singleton for ingress switching & cleanup.
+func (h *SitesHandler) SetIPv6Manager(m *ipv6.Manager) {
+	h.ipv6Mgr = m
+	if m != nil && h.manager != nil {
+		h.manager.SetIPv6Hook(func(domain string, enable bool) error {
+			_, err := m.SetDomainDirect(domain, enable)
+			return err
+		})
+	}
 }
 
 // List handles GET /api/sites.
@@ -55,6 +69,7 @@ type CreateSiteRequest struct {
 	ProxyPort    int    `json:"proxy_port"`
 	RedirectURL  string `json:"redirect_url"`
 	RedirectCode int    `json:"redirect_code"`
+	IngressMode  string `json:"ingress_mode"`
 }
 
 // Create handles POST /api/sites.
@@ -62,6 +77,18 @@ func (h *SitesHandler) Create(c *gin.Context) {
 	var req CreateSiteRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		httputil.Error(c, http.StatusBadRequest, "name and domain are required")
+		return
+	}
+	ingressMode := strings.ToLower(strings.TrimSpace(req.IngressMode))
+	if ingressMode == "" {
+		ingressMode = "tunnel"
+	}
+	if ingressMode != "tunnel" && ingressMode != "ipv6" {
+		httputil.Error(c, http.StatusBadRequest, "ingress_mode must be 'tunnel' or 'ipv6'")
+		return
+	}
+	if ingressMode == "ipv6" && config.Get().Mode == config.ModeAndroid {
+		httputil.Error(c, http.StatusBadRequest, "Direct IPv6 ingress is only available in Linux/PortixOS mode")
 		return
 	}
 	fqdn, err := EnforceDomainAvailability(nil, req.Domain, "", false)
@@ -84,7 +111,60 @@ func (h *SitesHandler) Create(c *gin.Context) {
 		httputil.Error(c, http.StatusBadRequest, err.Error())
 		return
 	}
+	if ingressMode == "ipv6" {
+		if h.ipv6Mgr == nil {
+			site.IPv6Warning = "Direct IPv6 manager unavailable — site kept on Cloudflare Tunnel"
+		} else if _, ipErr := h.ipv6Mgr.SetDomainDirect(site.Domain, true); ipErr != nil {
+			site.IPv6Warning = "Kept on Cloudflare Tunnel: " + ipErr.Error()
+		} else {
+			site.IPv6Direct = true
+		}
+	}
 	httputil.Created(c, site)
+}
+
+// UpdateIngress handles PUT /api/sites/:id/ingress (switches between Cloudflare Tunnel and Direct IPv6).
+func (h *SitesHandler) UpdateIngress(c *gin.Context) {
+	if config.Get().Mode == config.ModeAndroid {
+		httputil.Error(c, http.StatusBadRequest, "Direct IPv6 ingress is only available in Linux/PortixOS mode")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil {
+		httputil.Error(c, http.StatusBadRequest, "invalid site ID")
+		return
+	}
+	var req struct {
+		Mode string `json:"mode" binding:"required"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		httputil.Error(c, http.StatusBadRequest, "mode is required ('tunnel' or 'ipv6')")
+		return
+	}
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if mode != "tunnel" && mode != "ipv6" {
+		httputil.Error(c, http.StatusBadRequest, "mode must be 'tunnel' or 'ipv6'")
+		return
+	}
+	site, err := h.manager.GetSite(id)
+	if err != nil {
+		httputil.Error(c, http.StatusNotFound, err.Error())
+		return
+	}
+	if h.ipv6Mgr == nil {
+		httputil.Error(c, http.StatusServiceUnavailable, "Direct IPv6 manager unavailable")
+		return
+	}
+	if _, err := h.ipv6Mgr.SetDomainDirect(site.Domain, mode == "ipv6"); err != nil {
+		httputil.Error(c, http.StatusBadRequest, err.Error())
+		return
+	}
+	updated, err := h.manager.GetSite(id)
+	if err != nil {
+		httputil.Error(c, http.StatusInternalServerError, err.Error())
+		return
+	}
+	httputil.Success(c, updated)
 }
 
 // Delete handles DELETE /api/sites/:id?delete_files=true|false (default false).
