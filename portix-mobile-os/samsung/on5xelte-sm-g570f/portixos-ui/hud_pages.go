@@ -988,41 +988,19 @@ func (a *App) drawSystemPage() {
 		subCol     color.RGBA
 		fn         func()
 	}{
-		{"Wi-Fi Manager", firstNonEmpty(a.info.WifiSSID, "Not connected"), ColDim, func() {
+		{"Wi-Fi Manager", fmt.Sprintf("%s · %d saved", firstNonEmpty(a.info.WifiSSID, "Offline"), a.info.SavedWifiCount), ColDim, func() {
+			saved := LoadSavedWifis(wpaConfPath)
 			a.mu.Lock()
 			a.prevPage = PageSystem
 			a.wizardMode = false
+			a.savedWifis = saved
+			a.info.SavedWifiCount = len(saved)
 			a.page = PageWifiList
 			a.mu.Unlock()
 			a.triggerWifiScan()
 		}},
-		{"Net Diagnostics", boolLabel(a.diagBusy, "Running...", "Ping · DNS · Tunnel"), ColDim, func() {
-			a.mu.Lock()
-			if a.diagBusy {
-				a.mu.Unlock()
-				return
-			}
-			a.diagBusy = true
-			a.setToastLocked("Running network test...", false)
-			a.mu.Unlock()
-			go func() {
-				rows := RunNetDiagnostics()
-				a.mu.Lock()
-				a.diagRows = rows
-				a.diagBusy = false
-				a.dirty = true
-				a.mu.Unlock()
-				lines := ""
-				for _, rw := range rows {
-					mark := "✗ "
-					if rw.OK {
-						mark = "✓ "
-					}
-					lines += mark + rw.Label + ": " + rw.Status + "\n"
-				}
-				a.showModal("Network Diagnostics", lines, []modalAction{{label: "Close", primary: true, fn: func() {}}})
-				a.kickRender()
-			}()
+		{"IPv6 & SIM WAN", boolLabel(a.info.DirectIPv6Active, "Direct IPv6 Active", boolLabel(a.info.IPv6Global != "", "IPv6 Ready · No SIM", "Tunnel · No Modem")), boolLabelCol(a.info.DirectIPv6Active, bootEmerald, ColDim), func() {
+			a.openNetworkPage()
 		}},
 		{"Safe Disk Clean", fmt.Sprintf("%.1fG free", math.Max(0, a.info.DiskTotGB-a.info.DiskUsedGB)), ColAmber, func() {
 			a.showConfirm("Safe Disk Cleanup", "Clears /var/cache/apk/* and /tmp files older than 24h.\nDocker volumes, DBs & configs stay untouched.", "Clean Now", false, func() {
@@ -1221,6 +1199,272 @@ func fmtDurShort(secs int) string {
 		return fmt.Sprintf("%dm", m)
 	}
 	return fmt.Sprintf("%dh %dm", m/60, m%60)
+}
+
+func (a *App) openNetworkPage() {
+	snap := ReadFastNetworkSnapshot()
+	a.mu.Lock()
+	a.netSnap = snap
+	a.netMsg = ""
+	a.page = PageNetwork
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+}
+
+func (a *App) runNetworkAction(action, busyMsg string) {
+	a.mu.Lock()
+	if a.netBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.netBusy = true
+	a.netMsg = busyMsg
+	a.dirty = true
+	a.mu.Unlock()
+	a.kickRender()
+
+	go func() {
+		snap, err := RunNetworkIPC(action)
+		a.mu.Lock()
+		a.netBusy = false
+		a.netSnap = snap
+		if err != nil {
+			a.netMsg = err.Error()
+			a.setToastLocked(err.Error(), true)
+		} else {
+			a.netMsg = "Done: " + snap.IPv6.State
+			a.setToastLocked("IPv6 status: "+snap.IPv6.State, false)
+		}
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) runNetDiagnosticsModal() {
+	a.mu.Lock()
+	if a.diagBusy {
+		a.mu.Unlock()
+		return
+	}
+	a.diagBusy = true
+	a.setToastLocked("Running network test...", false)
+	a.mu.Unlock()
+	go func() {
+		rows := RunNetDiagnostics()
+		a.mu.Lock()
+		a.diagRows = rows
+		a.diagBusy = false
+		a.dirty = true
+		a.mu.Unlock()
+		lines := ""
+		for _, rw := range rows {
+			mark := "✗ "
+			if rw.OK {
+				mark = "✓ "
+			}
+			lines += mark + rw.Label + ": " + rw.Status + "\n"
+		}
+		a.showModal("Network Diagnostics", lines, []modalAction{{label: "Close", primary: true, fn: func() {}}})
+		a.kickRender()
+	}()
+}
+
+func (a *App) drawNetworkPage() {
+	c := a.fb.Canvas
+	v6 := a.netSnap.IPv6
+	wan := a.netSnap.WAN
+
+	backBtn := Rect{X: 32, Y: 78, W: 112, H: 46}
+	DrawGlassCard(c, backBtn.X, backBtn.Y, backBtn.W, backBtn.H, 16, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, backBtn.X+backBtn.W/2, backBtn.Y+30, "‹ Back", 18, true, ColText)
+	a.addHit(backBtn, func() {
+		a.mu.Lock()
+		a.page = PageSystem
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	})
+	DrawText(c, 162, 112, "IPv6 & SIM WAN", 30, true, ColText)
+
+	// --- Direct IPv6 Card (Tunnel Always Active) ---
+	DrawGlassCard(c, 32, 148, a.fb.Width-64, 344, 26, ogAccentFill, ogAccentBd)
+	DrawText(c, 58, 190, "DIRECT IPv6 (OPTIONAL)", 14, true, bootCyan)
+	stLbl, stCol := "TUNNEL ONLY", ColMuted
+	switch v6.State {
+	case "ready_unblocked":
+		stLbl, stCol = "READY", bootEmerald
+	case "active":
+		stLbl, stCol = "ACTIVE", bootEmerald
+	case "blocked_inbound":
+		stLbl, stCol = "BLOCKED", ColAmber
+	case "outbound_only":
+		stLbl, stCol = "OUTBOUND", ColAmber
+	case "fallback_tunnel":
+		stLbl, stCol = "FALLBACK", ColAmber
+	case "error":
+		stLbl, stCol = "ERROR", ColRose
+	}
+	pw := MeasureText(stLbl, 12, true) + 22
+	DrawPill(c, a.fb.Width-58-pw, 166, stLbl, 12, stCol, color.RGBA{stCol.R, stCol.G, stCol.B, 32}, color.RGBA{stCol.R, stCol.G, stCol.B, 110})
+
+	ipLine := firstNonEmpty(v6.CurrentIPv6, "No global IPv6 address detected")
+	DrawText(c, 58, 234, truncateText(ipLine, a.fb.Width-116, 19, true), 19, true, ColText)
+	metaParts := []string{}
+	if v6.Interface != "" {
+		metaParts = append(metaParts, "iface: "+v6.Interface)
+	}
+	if v6.ProbeLatencyMs > 0 {
+		metaParts = append(metaParts, fmt.Sprintf("RTT: %dms", v6.ProbeLatencyMs))
+	}
+	if v6.LastProbeAt != "" {
+		metaParts = append(metaParts, v6.LastProbeAt)
+	}
+	if len(metaParts) == 0 {
+		metaParts = append(metaParts, "Cloudflare Tunnel stays active as default & fallback")
+	}
+	DrawText(c, 58, 266, truncateText(strings.Join(metaParts, "  •  "), a.fb.Width-116, 14, false), 14, false, ColMuted)
+
+	errTxt := a.netMsg
+	errCol := bootCyan
+	if errTxt == "" {
+		if v6.LastError != "" {
+			errTxt = v6.LastError
+			errCol = ColAmber
+		} else if v6.State == "ready_unblocked" {
+			errTxt = "Unblocked inbound IPv6 verified — tap Enable All or pick sites in Panel."
+			errCol = bootEmerald
+		} else if v6.State == "active" {
+			errTxt = fmt.Sprintf("CF %d IPv6 CIDRs only · Origin CA: %s", v6.CFCIDRsCount, boolLabel(v6.HasOriginCert, "Installed", "Self-signed"))
+			errCol = bootEmerald
+		} else {
+			errTxt = "Tap Check IPv6 to test Cloudflare-proxied inbound reachability."
+			errCol = ColDim
+		}
+	}
+	wrap := wrapWordsSimple(errTxt, a.fb.Width-116, 14, 2)
+	for i, ln := range wrap {
+		DrawText(c, 58, 300+i*22, ln, 14, false, errCol)
+	}
+	DrawText(c, 58, 366, "Per-site toggle & Origin CA cert: Web Panel → Tunnels", 14, false, ColDim)
+
+	hasSecond := v6.State == "ready_unblocked" || v6.Enabled
+	if hasSecond {
+		bw := (a.fb.Width - 132) / 2
+		probeBtn := Rect{X: 58, Y: 396, W: bw, H: 66}
+		probeLbl := boolLabel(a.netBusy, "Working...", "Check IPv6")
+		DrawButton(c, probeBtn, probeLbl, 18, false, false)
+		a.addHit(probeBtn, func() { a.runNetworkAction("probe", "Probing Cloudflare IPv6...") })
+
+		actBtn := Rect{X: 58 + bw + 16, Y: 396, W: bw, H: 66}
+		if v6.Enabled {
+			DrawButton(c, actBtn, "Revert to Tunnel", 18, false, true)
+			a.addHit(actBtn, func() {
+				a.showConfirm("Revert to Tunnel Only?", "Switches all Direct IPv6 hostnames back to Cloudflare Tunnel CNAMEs and closes IPv6 80/443.", "Revert", true, func() {
+					a.runNetworkAction("revert", "Reverting to tunnel...")
+				})
+			})
+		} else {
+			DrawButton(c, actBtn, "Enable All Apps", 18, true, false)
+			a.addHit(actBtn, func() {
+				a.showConfirm("Enable Direct IPv6?", "Routes eligible app hostnames via Cloudflare Proxied AAAA while keeping Tunnel active as fallback. Panel stays tunnel-only.", "Enable", false, func() {
+					a.runNetworkAction("enable_all", "Enabling Direct IPv6...")
+				})
+			})
+		}
+	} else {
+		probeBtn := Rect{X: 58, Y: 396, W: a.fb.Width - 116, H: 66}
+		DrawButton(c, probeBtn, boolLabel(a.netBusy, "Probing Cloudflare IPv6...", "Check IPv6"), 20, true, false)
+		a.addHit(probeBtn, func() { a.runNetworkAction("probe", "Probing Cloudflare IPv6...") })
+	}
+
+	// --- Cellular / SIM WAN Card (Future Phase) ---
+	DrawGlassCard(c, 32, 512, a.fb.Width-64, 316, 26, ogCardFill, ogCardBorder)
+	DrawText(c, 58, 554, "CELLULAR / SIM WAN (FUTURE PHASE)", 14, true, ColMuted)
+	wLbl, wCol := "NO MODEM", ColMuted
+	if wan.Supported {
+		wLbl, wCol = "MODEM READY", bootEmerald
+	}
+	wpw := MeasureText(wLbl, 12, true) + 22
+	DrawPill(c, a.fb.Width-58-wpw, 530, wLbl, 12, wCol, color.RGBA{wCol.R, wCol.G, wCol.B, 28}, color.RGBA{wCol.R, wCol.G, wCol.B, 96})
+
+	wWrap := wrapWordsSimple(firstNonEmpty(wan.Reason, "No cellular modem userspace on this device (Wi-Fi / USB RNDIS mode)."), a.fb.Width-116, 15, 2)
+	for i, ln := range wWrap {
+		DrawText(c, 58, 592+i*24, ln, 15, false, ColText)
+	}
+	upl := "none"
+	if len(wan.Uplinks) > 0 {
+		upl = strings.Join(wan.Uplinks, ", ")
+	}
+	DrawText(c, 58, 660, "Active uplinks: "+upl, 15, false, bootCyan)
+	DrawText(c, 58, 694, fmt.Sprintf("Mode: %s  ·  SIM Slot: %d  ·  Prefer IPv6: %s", firstNonEmpty(wan.Config.Mode, "wifi"), max(1, wan.Config.SIMSlot), boolLabel(wan.Config.PreferIPv6, "Yes", "No")), 15, false, ColMuted)
+	apnTxt := firstNonEmpty(wan.Config.APN, "(not set)")
+	mtuTxt := "Auto"
+	if wan.Config.MTU > 0 {
+		mtuTxt = fmt.Sprintf("%d", wan.Config.MTU)
+	}
+	DrawText(c, 58, 726, fmt.Sprintf("APN: %s  ·  MTU: %s  ·  Auto-reconnect: %s", apnTxt, mtuTxt, boolLabel(wan.Config.AutoReconnect, "Yes", "No")), 15, false, ColMuted)
+	DrawText(c, 58, 782, "Active SIM dial requires ModemManager (future LTE/5G hardware)", 14, false, ColDim)
+
+	// --- Bottom Quick Actions: Saved Wi-Fi + Net Diagnostics ---
+	halfW := (a.fb.Width - 82) / 2
+	wifiBtn := Rect{X: 32, Y: 850, W: halfW, H: 78}
+	DrawGlassCard(c, wifiBtn.X, wifiBtn.Y, wifiBtn.W, wifiBtn.H, 20, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, wifiBtn.X+wifiBtn.W/2, wifiBtn.Y+35, "Wi-Fi & Saved APs", 18, true, ColText)
+	DrawTextCenter(c, wifiBtn.X+wifiBtn.W/2, wifiBtn.Y+60, fmt.Sprintf("%d saved profile(s)", a.info.SavedWifiCount), 14, false, bootCyan)
+	a.addHit(wifiBtn, func() {
+		saved := LoadSavedWifis(wpaConfPath)
+		a.mu.Lock()
+		a.prevPage = PageNetwork
+		a.wizardMode = false
+		a.savedWifis = saved
+		a.wifiTab = 1
+		a.page = PageWifiList
+		a.mu.Unlock()
+		a.triggerWifiScan()
+	})
+
+	diagBtn := Rect{X: 32 + halfW + 18, Y: 850, W: halfW, H: 78}
+	DrawGlassCard(c, diagBtn.X, diagBtn.Y, diagBtn.W, diagBtn.H, 20, ogCardFill, ogCardBorder)
+	DrawTextCenter(c, diagBtn.X+diagBtn.W/2, diagBtn.Y+35, boolLabel(a.diagBusy, "Running...", "Net Diagnostics"), 18, true, ColText)
+	DrawTextCenter(c, diagBtn.X+diagBtn.W/2, diagBtn.Y+60, "Ping · IPv6 · DNS · Tunnel", 14, false, ColMuted)
+	a.addHit(diagBtn, func() { a.runNetDiagnosticsModal() })
+}
+
+func wrapWordsSimple(s string, maxW, fontSize, maxLines int) []string {
+	words := strings.Fields(s)
+	if len(words) == 0 {
+		return nil
+	}
+	var lines []string
+	cur := words[0]
+	for _, w := range words[1:] {
+		cand := cur + " " + w
+		if MeasureText(cand, fontSize, false) <= maxW {
+			cur = cand
+		} else {
+			lines = append(lines, cur)
+			cur = w
+			if len(lines) == maxLines-1 {
+				break
+			}
+		}
+	}
+	rem := cur
+	// If we stopped early, append remaining words and truncate last line cleanly
+	if len(lines) == maxLines-1 {
+		joined := strings.Join(words, " ")
+		prefix := strings.Join(lines, " ")
+		if strings.HasPrefix(joined, prefix) {
+			tail := strings.TrimSpace(strings.TrimPrefix(joined, prefix))
+			if tail != "" {
+				rem = tail
+			}
+		}
+	}
+	lines = append(lines, truncateText(rem, maxW, fontSize, false))
+	return lines
 }
 
 func (a *App) drawBatteryCarePage() {

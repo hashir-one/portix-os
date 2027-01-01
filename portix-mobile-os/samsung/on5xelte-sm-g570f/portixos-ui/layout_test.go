@@ -16,6 +16,7 @@ func TestPageNavIndexSubpages(t *testing.T) {
 		{PageBatteryCare, 3},
 		{PageStorage, 3},
 		{PageUpdates, 3},
+		{PageNetwork, 3},
 	}
 	for _, tc := range cases {
 		if got := pageNavIndex(tc.page); got != tc.want {

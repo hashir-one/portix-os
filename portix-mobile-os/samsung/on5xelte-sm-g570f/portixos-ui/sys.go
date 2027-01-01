@@ -162,6 +162,7 @@ type SysInfo struct {
 	WifiSSID         string
 	WifiSignal       int
 	WifiIP           string
+	SavedWifiCount   int
 	USBIP            string
 	IPv6Global       string
 	DirectIPv6Active bool
@@ -431,6 +432,7 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 		}
 	}
 	si.WifiIP = ifaceIPv4("wlan0")
+	si.SavedWifiCount = CountSavedWifis()
 	si.USBIP = ifaceIPv4("rndis0")
 	if si.USBIP == "" {
 		si.USBIP = ifaceIPv4("usb0")
@@ -843,14 +845,6 @@ func QuickCleanSafe() (int64, string) {
 	return freed, fmt.Sprintf("Cleared %d file(s) (%.1f MB)", removed, float64(freed)/(1024*1024))
 }
 
-func ForgetWifi() error {
-	_ = exec.Command("pkill", "-x", "wpa_supplicant").Run()
-	_ = exec.Command("pkill", "-f", "udhcpc.*wlan0").Run()
-	_ = os.Remove("/etc/portix/wpa_supplicant.conf")
-	_ = exec.Command("ip", "addr", "flush", "dev", "wlan0").Run()
-	return nil
-}
-
 func RunStackAction(action string) error {
 	out, err := exec.Command("/usr/local/bin/portixos-stack", action).CombinedOutput()
 	if err != nil {
@@ -939,38 +933,6 @@ func ScanWifi() ([]WifiNetwork, error) {
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Signal > list[j].Signal })
 	return list, nil
-}
-
-func ConnectWifi(ssid, password string) (string, error) {
-	_ = os.MkdirAll("/etc/portix", 0755)
-	var conf string
-	if password == "" {
-		conf = fmt.Sprintf("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n\tssid=%q\n\tkey_mgmt=NONE\n}\n", ssid)
-	} else {
-		conf = fmt.Sprintf("ctrl_interface=/run/wpa_supplicant\nupdate_config=1\n\nnetwork={\n\tssid=%q\n\tpsk=%q\n}\n", ssid, password)
-	}
-	if err := os.WriteFile("/etc/portix/wpa_supplicant.conf", []byte(conf), 0600); err != nil {
-		return "", err
-	}
-	_ = exec.Command("pkill", "-x", "wpa_supplicant").Run()
-	_ = exec.Command("pkill", "-f", "udhcpc.*wlan0").Run()
-	_ = exec.Command("ip", "link", "set", "wlan0", "up").Run()
-	time.Sleep(300 * time.Millisecond)
-	if out, err := exec.Command("wpa_supplicant", "-B", "-i", "wlan0", "-c", "/etc/portix/wpa_supplicant.conf").CombinedOutput(); err != nil {
-		return "", fmt.Errorf("wpa_supplicant: %s", strings.TrimSpace(string(out)))
-	}
-	time.Sleep(1500 * time.Millisecond)
-	_ = exec.Command("udhcpc", "-q", "-n", "-t", "6", "-i", "wlan0", "-p", "/run/udhcpc.wlan0.pid").Run()
-	for i := 0; i < 12; i++ {
-		if ip := ifaceIPv4("wlan0"); ip != "" {
-			go func() {
-				_ = exec.Command("ntpd", "-n", "-q", "-p", "pool.ntp.org").Run()
-			}()
-			return ip, nil
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	return "", fmt.Errorf("connected to AP but no IPv4 lease yet")
 }
 
 func SetRootPassword(pass string) error {

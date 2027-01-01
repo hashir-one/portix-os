@@ -31,6 +31,7 @@ const (
 	PageBatteryCare
 	PageStorage
 	PageUpdates
+	PageNetwork
 )
 
 type hitBox struct {
@@ -101,17 +102,25 @@ type App struct {
 	ramHist []float64
 
 	// Wi-Fi state
-	networks   []WifiNetwork
-	wifiStatus string
-	wifiPage   int
-	scanning   bool
-	selSSID    string
-	passInput  string
-	showPass   bool
-	shift      bool
-	symbols    bool
-	connecting bool
-	wifiErr    string
+	networks     []WifiNetwork
+	savedWifis   []SavedWifi
+	wifiTab      int // 0 = Nearby scan, 1 = Saved AP profiles
+	wifiPassMode int // 0 = connect+save, 1 = save-only, 2 = manual SSID entry
+	wifiStatus   string
+	wifiPage     int
+	scanning     bool
+	selSSID      string
+	passInput    string
+	showPass     bool
+	shift        bool
+	symbols      bool
+	connecting   bool
+	wifiErr      string
+
+	// Network (IPv6 & Cellular/SIM WAN) state (PageNetwork)
+	netSnap NetworkSnapshot
+	netBusy bool
+	netMsg  string
 
 	// Security page
 	newRootPass string
@@ -224,7 +233,7 @@ func pageNavIndex(p Page) int {
 		return 1
 	case PageLogs:
 		return 2
-	case PageSystem, PageBatteryCare, PageStorage, PageUpdates:
+	case PageSystem, PageBatteryCare, PageStorage, PageUpdates, PageNetwork:
 		return 3
 	default:
 		return 0
@@ -294,18 +303,22 @@ func (a *App) triggerWifiScan() {
 	a.scanning = true
 	a.wifiStatus = "Scanning 2.4 GHz networks..."
 	a.wifiPage = 0
+	a.savedWifis = LoadSavedWifis(wpaConfPath)
 	a.dirty = true
 	a.mu.Unlock()
 
 	go func() {
 		nets, err := ScanWifi()
+		saved := LoadSavedWifis(wpaConfPath)
 		a.mu.Lock()
 		a.scanning = false
+		a.savedWifis = saved
+		a.info.SavedWifiCount = len(saved)
 		if err != nil {
 			a.wifiStatus = "Scan error: " + err.Error()
 		} else {
 			a.networks = nets
-			a.wifiStatus = fmt.Sprintf("Found %d networks", len(nets))
+			a.wifiStatus = fmt.Sprintf("Found %d nearby · %d saved", len(nets), len(saved))
 		}
 		a.dirty = true
 		a.mu.Unlock()
@@ -314,26 +327,82 @@ func (a *App) triggerWifiScan() {
 
 func (a *App) connectSelectedWifi() {
 	a.mu.Lock()
-	if a.connecting || a.selSSID == "" {
+	if a.connecting {
+		a.mu.Unlock()
+		return
+	}
+	if a.wifiPassMode == 2 {
+		ssid := strings.TrimSpace(a.passInput)
+		if ssid == "" {
+			a.wifiErr = "Enter a network name (SSID)"
+			a.dirty = true
+			a.mu.Unlock()
+			return
+		}
+		a.selSSID = ssid
+		a.passInput = ""
+		a.wifiPassMode = 1
+		a.wifiErr = ""
+		a.dirty = true
+		a.mu.Unlock()
+		return
+	}
+	if a.selSSID == "" {
 		a.mu.Unlock()
 		return
 	}
 	ssid := a.selSSID
 	pass := a.passInput
 	isWiz := a.wizardMode
+	saveOnly := a.wifiPassMode == 1
 	a.connecting = true
-	a.wifiErr = "Connecting to " + ssid + "..."
+	if saveOnly {
+		a.wifiErr = "Saving " + ssid + "..."
+	} else {
+		a.wifiErr = "Connecting to " + ssid + "..."
+	}
 	a.dirty = true
-	a.mu.Unlock()
-
-	a.mu.Lock()
 	prevInfo := a.info
 	a.mu.Unlock()
+
+	if saveOnly {
+		go func() {
+			err := SaveWifiOnly(ssid, pass, true)
+			saved := LoadSavedWifis(wpaConfPath)
+			a.mu.Lock()
+			a.connecting = false
+			a.savedWifis = saved
+			a.info.SavedWifiCount = len(saved)
+			if err != nil {
+				a.wifiErr = err.Error()
+				a.dirty = true
+				a.mu.Unlock()
+				a.kickRender()
+				return
+			}
+			a.wifiErr = ""
+			a.passInput = ""
+			a.showPass = false
+			a.wifiPassMode = 0
+			a.wifiTab = 1
+			a.wifiPage = 0
+			a.page = PageWifiList
+			a.setToastLocked("Saved backup AP: "+ssid, false)
+			a.dirty = true
+			a.mu.Unlock()
+			a.kickRender()
+		}()
+		return
+	}
+
 	go func() {
 		ip, err := ConnectWifi(ssid, pass)
+		saved := LoadSavedWifis(wpaConfPath)
 		info := RefreshSlowSysInfo(prevInfo)
+		info.SavedWifiCount = len(saved)
 		a.mu.Lock()
 		a.connecting = false
+		a.savedWifis = saved
 		if err != nil {
 			a.wifiErr = err.Error()
 			a.dirty = true
@@ -344,6 +413,7 @@ func (a *App) connectSelectedWifi() {
 		a.wifiErr = ""
 		a.passInput = ""
 		a.showPass = false
+		a.wifiPassMode = 0
 		a.info = info
 		a.setToastLocked("Connected! IP "+ip, false)
 		if isWiz {
@@ -355,6 +425,53 @@ func (a *App) connectSelectedWifi() {
 		a.mu.Unlock()
 		a.kickRender()
 	}()
+}
+
+func (a *App) connectSavedWifiAsync(ssid string) {
+	a.mu.Lock()
+	if a.connecting {
+		a.mu.Unlock()
+		return
+	}
+	a.connecting = true
+	a.setToastLocked("Connecting to "+ssid+"...", false)
+	prevInfo := a.info
+	isWiz := a.wizardMode
+	a.mu.Unlock()
+	go func() {
+		ip, err := ConnectSavedWifi(ssid)
+		saved := LoadSavedWifis(wpaConfPath)
+		info := RefreshSlowSysInfo(prevInfo)
+		info.SavedWifiCount = len(saved)
+		a.mu.Lock()
+		a.connecting = false
+		a.savedWifis = saved
+		if err != nil {
+			a.setToastLocked(err.Error(), true)
+		} else {
+			a.info = info
+			a.setToastLocked("Connected! IP "+ip, false)
+			if isWiz {
+				a.page = PageSecurity
+			} else {
+				a.page = PageHUD
+			}
+		}
+		a.dirty = true
+		a.mu.Unlock()
+		a.kickRender()
+	}()
+}
+
+func (a *App) saveOnlySelectedWifi() {
+	a.mu.Lock()
+	if a.connecting || a.selSSID == "" {
+		a.mu.Unlock()
+		return
+	}
+	a.wifiPassMode = 1
+	a.mu.Unlock()
+	a.connectSelectedWifi()
 }
 
 func (a *App) startTelemetryLoop() {
@@ -391,7 +508,13 @@ func (a *App) startTelemetryLoop() {
 			if len(a.ramHist) > 18 {
 				a.ramHist = a.ramHist[len(a.ramHist)-18:]
 			}
-			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageStack)
+			shouldKick := a.awake && (a.page == PageHUD || a.page == PageServices || a.page == PageSummary || a.page == PageSystem || a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork || a.page == PageStack)
+			if a.awake && a.page == PageNetwork {
+				snap := ReadFastNetworkSnapshot()
+				a.mu.Lock()
+				a.netSnap = snap
+				a.mu.Unlock()
+			}
 			if shouldKick {
 				a.dirty = true
 			}
@@ -610,7 +733,7 @@ func (a *App) handleEvent(ev InputEvent) {
 			a.modal.open = false
 		} else if a.page == PageWifiPass && !a.connecting {
 			a.page = PageWifiList
-		} else if a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates {
+		} else if a.page == PageBatteryCare || a.page == PageStorage || a.page == PageUpdates || a.page == PageNetwork {
 			a.page = PageSystem
 		} else if !a.wizardMode && (a.page == PageWifiList || a.page == PageStack) {
 			a.page = a.prevPage
@@ -682,6 +805,9 @@ func (a *App) render() {
 			a.drawNavBar()
 		case PageUpdates:
 			a.drawUpdatesPage()
+			a.drawNavBar()
+		case PageNetwork:
+			a.drawNetworkPage()
 			a.drawNavBar()
 		}
 	}
@@ -893,7 +1019,7 @@ func (a *App) drawWelcome() {
 
 func (a *App) drawWifiList() {
 	c := a.fb.Canvas
-	title := "Wi-Fi Networks"
+	title := "Wi-Fi & Saved APs"
 	if a.wizardMode {
 		title = "Step 1 of 3  •  Wi-Fi Network"
 	}
@@ -908,92 +1034,236 @@ func (a *App) drawWifiList() {
 	DrawButton(c, scanBtn, scanLbl, 18, false, false)
 	a.addHit(scanBtn, func() { a.triggerWifiScan() })
 
-	y := 180
-	perPage := 6
-	totalPages := max(1, (len(a.networks)+perPage-1)/perPage)
+	// Nearby / Saved tabs + Add Manual AP button
+	nearbyTab := Rect{X: 40, Y: 168, W: 204, H: 48}
+	savedTab := Rect{X: 256, Y: 168, W: 224, H: 48}
+	addBtn := Rect{X: 492, Y: 168, W: 188, H: 48}
+	nFill, nBd, nFg := ogCardFill, ogCardBorder, ColMuted
+	sFill, sBd, sFg := ogCardFill, ogCardBorder, ColMuted
+	if a.wifiTab == 0 {
+		nFill, nBd, nFg = ogAccentFill, ogAccentBd, bootCyan
+	} else {
+		sFill, sBd, sFg = ogAccentFill, ogAccentBd, bootCyan
+	}
+	DrawGlassCard(c, nearbyTab.X, nearbyTab.Y, nearbyTab.W, nearbyTab.H, 14, nFill, nBd)
+	DrawTextCenter(c, nearbyTab.X+nearbyTab.W/2, nearbyTab.Y+31, fmt.Sprintf("Nearby (%d)", len(a.networks)), 17, a.wifiTab == 0, nFg)
+	a.addHit(nearbyTab, func() {
+		a.mu.Lock()
+		a.wifiTab = 0
+		a.wifiPage = 0
+		a.dirty = true
+		a.mu.Unlock()
+	})
+	DrawGlassCard(c, savedTab.X, savedTab.Y, savedTab.W, savedTab.H, 14, sFill, sBd)
+	DrawTextCenter(c, savedTab.X+savedTab.W/2, savedTab.Y+31, fmt.Sprintf("Saved (%d)", len(a.savedWifis)), 17, a.wifiTab == 1, sFg)
+	a.addHit(savedTab, func() {
+		saved := LoadSavedWifis(wpaConfPath)
+		a.mu.Lock()
+		a.savedWifis = saved
+		a.info.SavedWifiCount = len(saved)
+		a.wifiTab = 1
+		a.wifiPage = 0
+		a.dirty = true
+		a.mu.Unlock()
+	})
+	DrawGlassCard(c, addBtn.X, addBtn.Y, addBtn.W, addBtn.H, 14, color.RGBA{16, 185, 129, 28}, color.RGBA{52, 211, 153, 110})
+	DrawTextCenter(c, addBtn.X+addBtn.W/2, addBtn.Y+31, "+ Save AP", 17, true, bootEmerald)
+	a.addHit(addBtn, func() {
+		a.mu.Lock()
+		a.selSSID = ""
+		a.passInput = ""
+		a.showPass = true
+		a.shift = false
+		a.symbols = false
+		a.wifiErr = ""
+		a.wifiPassMode = 2
+		a.page = PageWifiPass
+		a.dirty = true
+		a.mu.Unlock()
+	})
+
+	y := 232
+	perPage := 5
+	itemCount := len(a.networks)
+	if a.wifiTab == 1 {
+		itemCount = len(a.savedWifis)
+	}
+	totalPages := max(1, (itemCount+perPage-1)/perPage)
 	if a.wifiPage >= totalPages {
 		a.wifiPage = totalPages - 1
 	}
 	startIdx := a.wifiPage * perPage
 
-	if len(a.networks) == 0 {
-		DrawGlassCard(c, 40, y, a.fb.Width-80, 120, 20, ColSurface, ColBorderDim)
-		emptyMsg := "No networks yet — tap Rescan"
-		if a.scanning {
-			emptyMsg = "Scanning 2.4 GHz networks..."
+	if a.wifiTab == 1 {
+		if len(a.savedWifis) == 0 {
+			DrawGlassCard(c, 40, y, a.fb.Width-80, 120, 20, ColSurface, ColBorderDim)
+			DrawTextCenter(c, a.fb.Width/2, y+68, "No saved APs — tap + Save AP or connect", 20, false, ColMuted)
 		}
-		DrawTextCenter(c, a.fb.Width/2, y+68, emptyMsg, 21, false, ColMuted)
-	}
-	for i := startIdx; i < len(a.networks) && i < startIdx+perPage; i++ {
-		netw := a.networks[i]
-		r := Rect{X: 40, Y: y, W: a.fb.Width - 80, H: 102}
-		isCurr := netw.SSID == a.info.WifiSSID && netw.SSID != ""
-		border := color.RGBA{255, 255, 255, 18}
-		barCol := ColCyan
-		if netw.Signal >= -62 {
-			barCol = bootEmerald
-		} else if netw.Signal < -78 {
-			barCol = ColAmber
-		}
-		if isCurr {
-			border = color.RGBA{52, 211, 153, 120}
-		}
-		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 20, color.RGBA{12, 18, 30, 205}, border)
-		DrawWifiBars(c, r.X+24, r.Y+38, netw.Signal, barCol)
-		DrawText(c, r.X+74, r.Y+45, truncateText(netw.SSID, 380, 23, true), 23, true, ColText)
-		sub := fmt.Sprintf("%d dBm", netw.Signal)
-		if netw.Secure {
-			sub += "  •  WPA2"
-		} else {
-			sub += "  •  Open"
-		}
-		if isCurr {
-			sub = "Connected  •  " + firstNonEmpty(a.info.WifiIP, "no IP")
-		}
-		DrawText(c, r.X+74, r.Y+76, sub, 16, false, ColMuted)
-		if isCurr {
-			DrawPill(c, r.X+r.W-128, r.Y+31, "Forget", 15, ColRose, color.RGBA{48, 12, 24, 220}, color.RGBA{244, 63, 94, 120})
-			ssidCopy := netw.SSID
-			a.addHit(Rect{r.X + r.W - 134, r.Y + 20, 118, 60}, func() {
-				a.showConfirm("Forget Wi-Fi?", "Disconnect from "+ssidCopy+" and remove saved credentials?", "Forget", true, func() {
+		for i := startIdx; i < len(a.savedWifis) && i < startIdx+perPage; i++ {
+			sw := a.savedWifis[i]
+			r := Rect{X: 40, Y: y, W: a.fb.Width - 80, H: 102}
+			isCurr := sw.SSID == a.info.WifiSSID && sw.SSID != ""
+			border := color.RGBA{255, 255, 255, 18}
+			if isCurr {
+				border = color.RGBA{52, 211, 153, 120}
+			}
+			DrawGlassCard(c, r.X, r.Y, r.W, r.H, 20, color.RGBA{12, 18, 30, 205}, border)
+			prioLbl := fmt.Sprintf("#%d", i+1)
+			prioCol := ColMuted
+			if i == 0 {
+				prioLbl = "#1 PRI"
+				prioCol = bootCyan
+			}
+			DrawPill(c, r.X+18, r.Y+33, prioLbl, 12, prioCol, color.RGBA{prioCol.R, prioCol.G, prioCol.B, 28}, color.RGBA{prioCol.R, prioCol.G, prioCol.B, 96})
+			DrawText(c, r.X+104, r.Y+45, truncateText(sw.SSID, 270, 22, true), 22, true, ColText)
+			secLbl := "WPA2"
+			if sw.PSK == "" && sw.KeyMgmt == "NONE" {
+				secLbl = "Open"
+			}
+			sub := secLbl + "  •  Tap to connect"
+			if isCurr {
+				sub = "Connected  •  " + firstNonEmpty(a.info.WifiIP, "no IP")
+			} else if sw.ScanSSID {
+				sub = secLbl + "  •  Hidden/Manual"
+			}
+			DrawText(c, r.X+104, r.Y+76, truncateText(sub, 270, 15, false), 15, false, ColMuted)
+
+			if i > 0 {
+				topHit := Rect{r.X + r.W - 216, r.Y + 22, 82, 58}
+				DrawPill(c, topHit.X+2, r.Y+33, "↑ Top", 13, bootCyan, color.RGBA{34, 211, 238, 24}, color.RGBA{34, 211, 238, 96})
+				ssidCopy := sw.SSID
+				a.addHit(topHit, func() {
+					go func() {
+						if err := PromoteWifi(ssidCopy); err != nil {
+							a.setToast(err.Error(), true)
+						} else {
+							saved := LoadSavedWifis(wpaConfPath)
+							a.mu.Lock()
+							a.savedWifis = saved
+							a.setToastLocked(ssidCopy+" set as Primary (#1)", false)
+							a.dirty = true
+							a.mu.Unlock()
+						}
+						a.kickRender()
+					}()
+				})
+			}
+			forgetHit := Rect{r.X + r.W - 126, r.Y + 22, 110, 58}
+			DrawPill(c, forgetHit.X+2, r.Y+33, "Forget", 14, ColRose, color.RGBA{48, 12, 24, 220}, color.RGBA{244, 63, 94, 120})
+			ssidCopy := sw.SSID
+			a.addHit(forgetHit, func() {
+				a.showConfirm("Forget "+ssidCopy+"?", "Removes only this AP. Other saved backup APs stay ready for auto-failover.", "Forget", true, func() {
 					a.mu.Lock()
 					prev := a.info
 					a.mu.Unlock()
 					go func() {
-						_ = ForgetWifi()
+						_ = ForgetWifi(ssidCopy)
+						saved := LoadSavedWifis(wpaConfPath)
 						info := RefreshSlowSysInfo(prev)
+						info.SavedWifiCount = len(saved)
 						a.mu.Lock()
+						a.savedWifis = saved
 						a.info = info
-						a.setToastLocked("Disconnected from "+ssidCopy, false)
+						a.setToastLocked("Removed "+ssidCopy, false)
 						a.dirty = true
 						a.mu.Unlock()
 						a.kickRender()
 					}()
 				})
 			})
-		} else {
-			DrawText(c, r.X+r.W-46, r.Y+58, "›", 32, false, ColDim)
+			if !isCurr {
+				tapRow := Rect{r.X, r.Y, r.W - 224, r.H}
+				a.addHit(tapRow, func() { a.connectSavedWifiAsync(ssidCopy) })
+			}
+			y += 116
 		}
-
-		ssid := netw.SSID
-		if !isCurr {
-			a.addHit(r, func() {
-				a.mu.Lock()
-				a.selSSID = ssid
-				a.passInput = ""
-				a.showPass = false
-				a.shift = false
-				a.symbols = false
-				a.wifiErr = ""
-				a.page = PageWifiPass
-				a.mu.Unlock()
-			})
+		DrawTextCenter(c, a.fb.Width/2, 912, "Auto-failover: drops reconnect to the next saved AP automatically", 15, false, ColDim)
+	} else {
+		if len(a.networks) == 0 {
+			DrawGlassCard(c, 40, y, a.fb.Width-80, 120, 20, ColSurface, ColBorderDim)
+			emptyMsg := "No networks yet — tap Rescan"
+			if a.scanning {
+				emptyMsg = "Scanning 2.4 GHz networks..."
+			}
+			DrawTextCenter(c, a.fb.Width/2, y+68, emptyMsg, 21, false, ColMuted)
 		}
-		y += 116
+		for i := startIdx; i < len(a.networks) && i < startIdx+perPage; i++ {
+			netw := a.networks[i]
+			r := Rect{X: 40, Y: y, W: a.fb.Width - 80, H: 102}
+			isCurr := netw.SSID == a.info.WifiSSID && netw.SSID != ""
+			isSaved := IsSavedWifi(a.savedWifis, netw.SSID)
+			border := color.RGBA{255, 255, 255, 18}
+			barCol := ColCyan
+			if netw.Signal >= -62 {
+				barCol = bootEmerald
+			} else if netw.Signal < -78 {
+				barCol = ColAmber
+			}
+			if isCurr {
+				border = color.RGBA{52, 211, 153, 120}
+			}
+			DrawGlassCard(c, r.X, r.Y, r.W, r.H, 20, color.RGBA{12, 18, 30, 205}, border)
+			DrawWifiBars(c, r.X+24, r.Y+38, netw.Signal, barCol)
+			DrawText(c, r.X+74, r.Y+45, truncateText(netw.SSID, 330, 22, true), 22, true, ColText)
+			sub := fmt.Sprintf("%d dBm", netw.Signal)
+			if netw.Secure {
+				sub += "  •  WPA2"
+			} else {
+				sub += "  •  Open"
+			}
+			if isCurr {
+				sub = "Connected  •  " + firstNonEmpty(a.info.WifiIP, "no IP")
+			} else if isSaved {
+				sub += "  •  Tap to switch"
+			}
+			DrawText(c, r.X+74, r.Y+76, sub, 15, false, ColMuted)
+			ssidCopy := netw.SSID
+			if isCurr {
+				DrawPill(c, r.X+r.W-128, r.Y+31, "Forget", 15, ColRose, color.RGBA{48, 12, 24, 220}, color.RGBA{244, 63, 94, 120})
+				a.addHit(Rect{r.X + r.W - 134, r.Y + 20, 118, 60}, func() {
+					a.showConfirm("Forget Wi-Fi?", "Remove "+ssidCopy+"? Backup saved APs remain active for failover.", "Forget", true, func() {
+						a.mu.Lock()
+						prev := a.info
+						a.mu.Unlock()
+						go func() {
+							_ = ForgetWifi(ssidCopy)
+							saved := LoadSavedWifis(wpaConfPath)
+							info := RefreshSlowSysInfo(prev)
+							info.SavedWifiCount = len(saved)
+							a.mu.Lock()
+							a.savedWifis = saved
+							a.info = info
+							a.setToastLocked("Removed "+ssidCopy, false)
+							a.dirty = true
+							a.mu.Unlock()
+							a.kickRender()
+						}()
+					})
+				})
+			} else if isSaved {
+				DrawPill(c, r.X+r.W-116, r.Y+33, "SAVED", 12, bootEmerald, color.RGBA{16, 185, 129, 28}, color.RGBA{52, 211, 153, 110})
+				a.addHit(r, func() { a.connectSavedWifiAsync(ssidCopy) })
+			} else {
+				DrawText(c, r.X+r.W-46, r.Y+58, "›", 32, false, ColDim)
+				a.addHit(r, func() {
+					a.mu.Lock()
+					a.selSSID = ssidCopy
+					a.passInput = ""
+					a.showPass = false
+					a.shift = false
+					a.symbols = false
+					a.wifiErr = ""
+					a.wifiPassMode = 0
+					a.page = PageWifiPass
+					a.mu.Unlock()
+				})
+			}
+			y += 116
+		}
 	}
 
 	if totalPages > 1 {
-		py := 896
+		py := 824
 		prevB := Rect{X: 40, Y: py, W: 150, H: 52}
 		if a.wifiPage > 0 {
 			DrawButton(c, prevB, "← Prev", 18, false, false)
@@ -1059,33 +1329,47 @@ func (a *App) drawWifiList() {
 
 func (a *App) drawWifiPassword() {
 	c := a.fb.Canvas
-	DrawText(c, 40, 114, "Connect to Wi-Fi", 28, true, ColText)
-	DrawText(c, 40, 152, truncateText(a.selSSID, a.fb.Width-80, 22, true), 22, true, ColCyan)
+	if a.wifiPassMode == 2 {
+		DrawText(c, 40, 114, "Add Saved Wi-Fi AP", 28, true, ColText)
+		DrawText(c, 40, 152, "Step 1: Enter Network Name (SSID)", 20, false, ColCyan)
+	} else if a.wifiPassMode == 1 {
+		DrawText(c, 40, 114, "Save Backup Wi-Fi AP", 28, true, ColText)
+		DrawText(c, 40, 152, truncateText(a.selSSID, a.fb.Width-80, 22, true), 22, true, ColCyan)
+	} else {
+		DrawText(c, 40, 114, "Connect to Wi-Fi", 28, true, ColText)
+		DrawText(c, 40, 152, truncateText(a.selSSID, a.fb.Width-80, 22, true), 22, true, ColCyan)
+	}
 
 	box := Rect{X: 40, Y: 185, W: a.fb.Width - 180, H: 78}
 	DrawGlassCard(c, box.X, box.Y, box.W, box.H, 16, ColSurfaceHi, ColBorder)
 	shown := a.passInput
-	if !a.showPass {
+	if a.wifiPassMode != 2 && !a.showPass {
 		shown = strings.Repeat("•", len([]rune(a.passInput)))
 	}
 	if shown == "" {
-		DrawText(c, box.X+22, box.Y+48, "Tap keys below (blank for open)", 19, false, ColDim)
+		hint := "Tap keys below (blank for open)"
+		if a.wifiPassMode == 2 {
+			hint = "e.g. HomeFiber_5G"
+		}
+		DrawText(c, box.X+22, box.Y+48, hint, 19, false, ColDim)
 	} else {
 		DrawText(c, box.X+22, box.Y+48, truncateText(shown, box.W-40, 24, false), 24, false, ColText)
 	}
 
-	eyeBtn := Rect{X: box.X + box.W + 14, Y: 185, W: 86, H: 78}
-	eyeLbl := "Show"
-	if a.showPass {
-		eyeLbl = "Hide"
+	if a.wifiPassMode != 2 {
+		eyeBtn := Rect{X: box.X + box.W + 14, Y: 185, W: 86, H: 78}
+		eyeLbl := "Show"
+		if a.showPass {
+			eyeLbl = "Hide"
+		}
+		DrawButton(c, eyeBtn, eyeLbl, 18, false, false)
+		a.addHit(eyeBtn, func() {
+			a.mu.Lock()
+			a.showPass = !a.showPass
+			a.dirty = true
+			a.mu.Unlock()
+		})
 	}
-	DrawButton(c, eyeBtn, eyeLbl, 18, false, false)
-	a.addHit(eyeBtn, func() {
-		a.mu.Lock()
-		a.showPass = !a.showPass
-		a.dirty = true
-		a.mu.Unlock()
-	})
 
 	if a.wifiErr != "" {
 		col := ColRose
@@ -1095,24 +1379,49 @@ func (a *App) drawWifiPassword() {
 		DrawText(c, 42, 304, truncateText(a.wifiErr, a.fb.Width-84, 18, false), 18, false, col)
 	}
 
-	cancelBtn := Rect{X: 40, Y: 332, W: 210, H: 66}
-	DrawButton(c, cancelBtn, "← Back", 20, false, false)
-	a.addHit(cancelBtn, func() {
-		a.mu.Lock()
-		if !a.connecting {
+	if a.wifiPassMode == 2 {
+		cancelBtn := Rect{X: 40, Y: 332, W: 210, H: 66}
+		DrawButton(c, cancelBtn, "← Back", 20, false, false)
+		a.addHit(cancelBtn, func() {
+			a.mu.Lock()
+			a.wifiPassMode = 0
 			a.page = PageWifiList
 			a.dirty = true
-		}
-		a.mu.Unlock()
-	})
+			a.mu.Unlock()
+		})
+		nextBtn := Rect{X: 270, Y: 332, W: a.fb.Width - 310, H: 66}
+		DrawButton(c, nextBtn, "Next: Password →", 21, true, false)
+		a.addHit(nextBtn, func() { a.connectSelectedWifi() })
+	} else {
+		cancelBtn := Rect{X: 40, Y: 332, W: 168, H: 66}
+		DrawButton(c, cancelBtn, "← Back", 19, false, false)
+		a.addHit(cancelBtn, func() {
+			a.mu.Lock()
+			if !a.connecting {
+				a.wifiPassMode = 0
+				a.page = PageWifiList
+				a.dirty = true
+			}
+			a.mu.Unlock()
+		})
 
-	connBtn := Rect{X: 270, Y: 332, W: a.fb.Width - 310, H: 66}
-	lbl := "Connect"
-	if a.connecting {
-		lbl = "Connecting..."
+		saveBtn := Rect{X: 222, Y: 332, W: 196, H: 66}
+		DrawButton(c, saveBtn, "Save Only", 19, false, false)
+		a.addHit(saveBtn, func() { a.saveOnlySelectedWifi() })
+
+		connBtn := Rect{X: 432, Y: 332, W: a.fb.Width - 472, H: 66}
+		lbl := "Connect"
+		if a.connecting {
+			lbl = "Working..."
+		}
+		DrawButton(c, connBtn, lbl, 21, true, false)
+		a.addHit(connBtn, func() {
+			a.mu.Lock()
+			a.wifiPassMode = 0
+			a.mu.Unlock()
+			a.connectSelectedWifi()
+		})
 	}
-	DrawButton(c, connBtn, lbl, 22, true, false)
-	a.addHit(connBtn, func() { a.connectSelectedWifi() })
 
 	a.drawKeyboard(435)
 }
