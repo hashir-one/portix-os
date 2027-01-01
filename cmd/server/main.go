@@ -16,6 +16,7 @@ import (
 	"github.com/Muhammedhashirm009/portix/internal/database"
 	"github.com/Muhammedhashirm009/portix/internal/docker"
 	"github.com/Muhammedhashirm009/portix/internal/filemanager"
+	"github.com/Muhammedhashirm009/portix/internal/ipv6"
 	"github.com/Muhammedhashirm009/portix/internal/netfix"
 	"github.com/Muhammedhashirm009/portix/internal/portmanager"
 	"github.com/Muhammedhashirm009/portix/internal/sites"
@@ -120,6 +121,14 @@ func main() {
 	watchdog := tunnel.NewWatchdog(tunnelMgr)
 	watchdog.Start()
 	tunnelHandler.SetWatchdog(watchdog)
+
+	// Start lightweight 15s local IPv6 watcher on Linux hosts (zero DNS writes when disabled / IPv4-only).
+	if cfg.Mode != config.ModeAndroid {
+		ipv6Mgr := ipv6.Init(tunnelMgr)
+		ipv6Mgr.StartWatcher()
+		defer ipv6Mgr.Stop()
+		log.Println("IPv6 capability watcher initialized (default: tunnel-only)")
+	}
 
 	// Start server
 	listenAddr := cfg.GetListenAddr()

@@ -1,0 +1,196 @@
+package ipv6
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/Muhammedhashirm009/portix/internal/database"
+	"github.com/Muhammedhashirm009/portix/internal/tunnel"
+)
+
+func TestParseProcIfInet6PrefersStableGlobal(t *testing.T) {
+	sample := strings.Join([]string{
+		"fe80000000000000aec33afffef35dba 0b 40 20 80 wlan0",
+		"fc000000000000000000000000000001 0b 40 00 80 wlan0",
+		"240940f3100dd9d11111222233334444 0b 40 00 01 wlan0", // temporary
+		"240940f3100dd9d1aec33afffef35dba 0b 40 00 80 wlan0", // stable permanent
+		"240940f3100dd9d10000000000000002 0f 40 00 80 rndis0",
+		"240940f3100dd9d10000000000000003 0b 40 00 40 wlan0", // tentative
+	}, "\n")
+
+	cands := parseProcIfInet6(sample)
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 global non-tentative candidates on wlan0, got %d: %#v", len(cands), cands)
+	}
+	if cands[0].ip != "2409:40f3:100d:d9d1:aec3:3aff:fef3:5dba" || cands[0].temporary {
+		t.Fatalf("expected stable permanent address first, got %#v", cands[0])
+	}
+	if cands[0].prefix != "2409:40f3:100d:d9d1::/64" {
+		t.Fatalf("unexpected prefix: %s", cands[0].prefix)
+	}
+}
+
+func TestParseIPv6CIDRListFiltersInvalidAndIPv4(t *testing.T) {
+	raw := "# comment\n173.245.48.0/20\n2400:cb00::/32\nnot-a-cidr\n2606:4700::/32\n2400:cb00::/32\n"
+	got := ParseIPv6CIDRList(raw)
+	if len(got) != 2 || got[0] != "2400:cb00::/32" || got[1] != "2606:4700::/32" {
+		t.Fatalf("unexpected CIDRs: %#v", got)
+	}
+}
+
+func TestRenderNginxEdgeConfigSecurityAndRoutes(t *testing.T) {
+	hosts := []HostnameStatus{
+		{Domain: "app.hashir.one", Port: 8082, Eligible: true, IPv6Direct: true},
+		{Domain: "panel.hashir.one", Port: 8443, Eligible: false, IPv6Direct: true}, // must be ignored!
+		{Domain: "off.hashir.one", Port: 8083, Eligible: true, IPv6Direct: false},
+	}
+	conf, err := RenderNginxEdgeConfig(hosts, []string{"2400:cb00::/32"}, "/etc/portix/c.pem", "/etc/portix/k.pem")
+	if err != nil {
+		t.Fatalf("RenderNginxEdgeConfig failed: %v", err)
+	}
+	if !strings.Contains(conf, "return 444;") || !strings.Contains(conf, "set_real_ip_from 2400:cb00::/32;") {
+		t.Fatalf("missing default_server 444 or real_ip config:\n%s", conf)
+	}
+	if !strings.Contains(conf, "server_name app.hashir.one;") || !strings.Contains(conf, "proxy_pass http://127.0.0.1:8082;") {
+		t.Fatalf("missing opted-in app route:\n%s", conf)
+	}
+	if strings.Contains(conf, "panel.hashir.one") || strings.Contains(conf, "off.hashir.one") {
+		t.Fatalf("unexpected panel or disabled route leaked into edge config:\n%s", conf)
+	}
+}
+
+func TestProbeConfigureAndAutoRevertFlow(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "panel.db")
+	if err := database.Init(dbPath); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	defer database.Close()
+
+	_, _ = database.DB().Exec(`UPDATE cloudflare_config SET api_token='tok', account_id='acc', zone_id='zone', zone_name='hashir.one', tunnel_apps_id='tun123', panel_domain='panel.hashir.one' WHERE id=1`)
+	_, _ = database.DB().Exec(`INSERT INTO tunnel_ingress_rules (domain, target, app_type, enabled) VALUES ('site1.hashir.one','http://127.0.0.1:8082','site',1)`)
+
+	// Mock Cloudflare DNS API
+	records := map[string]tunnel.DNSRecord{
+		"site1.hashir.one": {ID: "rec-cname", Type: "CNAME", Name: "site1.hashir.one", Content: "tun123.cfargotunnel.com", Proxied: true},
+	}
+	var lastNonce string
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && strings.Contains(r.URL.Path, "/dns_records"):
+			name := r.URL.Query().Get("name")
+			var out []tunnel.DNSRecord
+			if rec, ok := records[name]; ok {
+				out = append(out, rec)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": out})
+		case r.Method == "POST" && strings.HasSuffix(r.URL.Path, "/dns_records"):
+			var rec tunnel.DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = "rec-" + rec.Name
+			records[rec.Name] = rec
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": rec})
+		case r.Method == "PUT":
+			var rec tunnel.DNSRecord
+			_ = json.NewDecoder(r.Body).Decode(&rec)
+			rec.ID = filepath.Base(r.URL.Path)
+			records[rec.Name] = rec
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": rec})
+		case r.Method == "DELETE":
+			id := filepath.Base(r.URL.Path)
+			for k, v := range records {
+				if v.ID == id {
+					delete(records, k)
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": map[string]string{"id": id}})
+		}
+	}))
+	defer cfSrv.Close()
+
+	mgr := NewManager(nil)
+	mgr.enabledFlagPath = filepath.Join(tmp, "enabled")
+	mgr.probeFlagPath = filepath.Join(tmp, "probe.active")
+	mgr.cfCIDRsPath = filepath.Join(tmp, "cf-ips-v6.conf")
+	mgr.edgeConfPath = filepath.Join(tmp, "edge.conf")
+	mgr.probeConfPath = filepath.Join(tmp, "probe.conf")
+	mgr.originCertPath = filepath.Join(tmp, "origin.crt")
+	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
+	mgr.selfCertPath = filepath.Join(tmp, "self.crt")
+	mgr.selfKeyPath = filepath.Join(tmp, "self.key")
+	mgr.firewallBin = filepath.Join(tmp, "fw-missing")
+
+	curIPv6 := "2409:40f3:100d:d9d1:aec3:3aff:fef3:5dba"
+	mgr.detectIPv6Func = func() (string, string, string) {
+		if curIPv6 == "" {
+			return "", "", ""
+		}
+		return "wlan0", curIPv6, "2409:40f3:100d:d9d1::/64"
+	}
+	mgr.outboundV6Func = func() bool { return curIPv6 != "" }
+	mgr.fetchCFCIDRs = func() ([]string, error) { return []string{"2400:cb00::/32"}, nil }
+	mgr.runCmd = func(string, ...string) (string, error) { return "ok", nil }
+	mgr.cfClientFunc = func() (*tunnel.CloudflareClient, string, string, string) {
+		c := tunnel.NewCloudflareClient("tok", "acc", "zone", "hashir.one")
+		c.SetBaseURLForTest(cfSrv.URL)
+		return c, "hashir.one", "tun123", "panel.hashir.one"
+	}
+	mgr.probeHTTPFunc = func(fqdn string) (string, int64, error) {
+		b, err := os.ReadFile(mgr.probeConfPath)
+		if err != nil {
+			return "", 5, err
+		}
+		for _, ln := range strings.Split(string(b), "\n") {
+			if strings.Contains(ln, "return 200 \"") {
+				lastNonce = strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(ln), `return 200 "`), `";`)
+			}
+		}
+		return lastNonce, 180, nil
+	}
+
+	// 1. Probe succeeds & cleans up probe record/conf
+	st, err := mgr.ProbeInbound()
+	if err != nil || st.State != StateReadyUnblocked {
+		t.Fatalf("expected ready_unblocked, got state=%s err=%v (%s)", st.State, err, st.LastError)
+	}
+	if _, exists := records["portix-v6probe.hashir.one"]; exists {
+		t.Fatalf("probe DNS record was not cleaned up!")
+	}
+	if _, err := os.Stat(mgr.probeConfPath); !os.IsNotExist(err) {
+		t.Fatalf("probe nginx conf was not removed!")
+	}
+
+	// 2. Enable Direct IPv6 on site1.hashir.one
+	st, err = mgr.Configure(true, []string{"site1.hashir.one"})
+	if err != nil || st.State != StateActive || !st.Enabled {
+		t.Fatalf("Configure failed: state=%s enabled=%v err=%v", st.State, st.Enabled, err)
+	}
+	if got := records["site1.hashir.one"]; got.Type != "AAAA" || got.Content != curIPv6 || !got.Proxied {
+		t.Fatalf("expected proxied AAAA on site1, got %#v", got)
+	}
+
+	// 3. Prefix rotation updates AAAA automatically
+	curIPv6 = "2409:40f3:9999:8888:aec3:3aff:fef3:5dba"
+	mgr.watcherTick()
+	if got := records["site1.hashir.one"]; got.Type != "AAAA" || got.Content != curIPv6 {
+		t.Fatalf("expected rotated AAAA %s, got %#v", curIPv6, got)
+	}
+
+	// 4. Losing IPv6 for 6 ticks auto-reverts to tunnel CNAME and closes edge conf
+	curIPv6 = ""
+	for i := 0; i < 6; i++ {
+		mgr.watcherTick()
+	}
+	if got := records["site1.hashir.one"]; got.Type != "CNAME" || got.Content != "tun123.cfargotunnel.com" {
+		t.Fatalf("expected auto-revert to tunnel CNAME, got %#v", got)
+	}
+	if _, err := os.Stat(mgr.edgeConfPath); !os.IsNotExist(err) {
+		t.Fatalf("edge nginx conf should be removed after auto-revert!")
+	}
+}

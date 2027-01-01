@@ -263,19 +263,36 @@ func migrate() error {
 		created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
 		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 	);
+
+	CREATE TABLE IF NOT EXISTS wan_config (
+		id INTEGER PRIMARY KEY CHECK (id = 1),
+		mode TEXT NOT NULL DEFAULT 'wifi',
+		apn TEXT DEFAULT '',
+		auth_type TEXT DEFAULT 'none',
+		username TEXT DEFAULT '',
+		sim_slot INTEGER DEFAULT 1,
+		prefer_ipv6 INTEGER DEFAULT 1,
+		mtu INTEGER DEFAULT 0,
+		roaming INTEGER DEFAULT 0,
+		auto_reconnect INTEGER DEFAULT 1,
+		updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+	);
+	INSERT OR IGNORE INTO wan_config (id) VALUES (1);
 	`
 
 	if _, err := db.Exec(schema); err != nil {
 		return err
 	}
 
-	// Idempotent column migrations for enhanced site controls (Phase 2).
+	// Idempotent column migrations for enhanced site controls (Phase 2) & Direct IPv6 opt-in.
 	siteCols := []string{
 		"ALTER TABLE sites ADD COLUMN preset TEXT DEFAULT 'default'",
 		"ALTER TABLE sites ADD COLUMN proxy_port INTEGER DEFAULT 0",
 		"ALTER TABLE sites ADD COLUMN redirect_url TEXT DEFAULT ''",
 		"ALTER TABLE sites ADD COLUMN redirect_code INTEGER DEFAULT 301",
 		"ALTER TABLE deploy_apps ADD COLUMN volumes_json TEXT DEFAULT '[]'",
+		"ALTER TABLE tunnel_ingress_rules ADD COLUMN ipv6_direct INTEGER DEFAULT 0",
+		"ALTER TABLE tunnel_ingress_rules ADD COLUMN ipv6_last_ip TEXT DEFAULT ''",
 	}
 	for _, stmt := range siteCols {
 		_, _ = db.Exec(stmt)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -85,6 +86,11 @@ type CloudflareClient struct {
 	zoneName  string
 	baseURL   string
 	client    *http.Client
+}
+
+// SetBaseURLForTest overrides the Cloudflare API endpoint for integration tests.
+func (c *CloudflareClient) SetBaseURLForTest(url string) {
+	c.baseURL = url
 }
 
 // NewCloudflareClient creates a new Cloudflare API client
@@ -296,6 +302,103 @@ func (c *CloudflareClient) CreateDNSRecord(subdomain, tunnelID string) (*DNSReco
 func (c *CloudflareClient) DeleteDNSRecord(recordID string) error {
 	_, err := c.doRequest("DELETE", fmt.Sprintf("/zones/%s/dns_records/%s", c.zoneID, recordID), nil)
 	return err
+}
+
+// UpsertAAAARecord creates or updates a Cloudflare AAAA record for direct IPv6 hosting.
+// It refuses to silently overwrite unrelated A/TXT/MX or non-tunnel CNAME records.
+func (c *CloudflareClient) UpsertAAAARecord(fqdn, ipv6 string, proxied bool, allowReplaceTunnelCNAME bool) (*DNSRecord, error) {
+	fqdn = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(fqdn), "."))
+	ip := net.ParseIP(strings.TrimSpace(ipv6))
+	if ip == nil || ip.To4() != nil {
+		return nil, fmt.Errorf("invalid IPv6 address: %q", ipv6)
+	}
+	canonIP := ip.String()
+
+	records, err := c.ListDNSRecordsByName(fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect existing DNS records for %s: %w", fqdn, err)
+	}
+	for _, rec := range records {
+		switch rec.Type {
+		case "AAAA":
+			if rec.Content == canonIP && rec.Proxied == proxied {
+				return &rec, nil
+			}
+			update := DNSRecord{Type: "AAAA", Name: fqdn, Content: canonIP, TTL: 1, Proxied: proxied}
+			resp, uerr := c.doRequest("PUT", fmt.Sprintf("/zones/%s/dns_records/%s", c.zoneID, rec.ID), update)
+			if uerr != nil {
+				return nil, fmt.Errorf("failed to update AAAA record for %s: %w", fqdn, uerr)
+			}
+			var updated DNSRecord
+			if uerr := json.Unmarshal(resp.Result, &updated); uerr != nil {
+				return nil, uerr
+			}
+			return &updated, nil
+		case "CNAME":
+			if allowReplaceTunnelCNAME && strings.HasSuffix(strings.ToLower(rec.Content), ".cfargotunnel.com") {
+				// Replace tunnel CNAME cleanly with proxied AAAA (delete + create because CF API forbids changing type across CNAME->AAAA via PUT in some zones).
+				if derr := c.DeleteDNSRecord(rec.ID); derr != nil {
+					return nil, fmt.Errorf("failed to replace tunnel CNAME for %s: %w", fqdn, derr)
+				}
+				continue
+			}
+			return nil, fmt.Errorf("DNS conflict: %s already has a CNAME record (%s)", fqdn, rec.Content)
+		default:
+			return nil, fmt.Errorf("DNS conflict: %s already has a %s record (%s)", fqdn, rec.Type, rec.Content)
+		}
+	}
+
+	record := DNSRecord{Type: "AAAA", Name: fqdn, Content: canonIP, TTL: 1, Proxied: proxied}
+	resp, err := c.doRequest("POST", fmt.Sprintf("/zones/%s/dns_records", c.zoneID), record)
+	if err != nil {
+		return nil, err
+	}
+	var created DNSRecord
+	if err := json.Unmarshal(resp.Result, &created); err != nil {
+		return nil, err
+	}
+	return &created, nil
+}
+
+// RevertToTunnelCNAME safely switches a Portix-managed AAAA record back to <tunnelID>.cfargotunnel.com.
+func (c *CloudflareClient) RevertToTunnelCNAME(fqdn, tunnelID, expectedIPv6 string) (*DNSRecord, error) {
+	fqdn = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(fqdn), "."))
+	tunnelTarget := fmt.Sprintf("%s.cfargotunnel.com", strings.TrimSpace(tunnelID))
+	if tunnelID == "" {
+		return nil, fmt.Errorf("tunnel ID is required to revert %s", fqdn)
+	}
+	exp := strings.TrimSpace(expectedIPv6)
+	if ip := net.ParseIP(exp); ip != nil {
+		exp = ip.String()
+	}
+
+	records, err := c.ListDNSRecordsByName(fqdn)
+	if err != nil {
+		return nil, fmt.Errorf("failed to inspect existing DNS records for %s: %w", fqdn, err)
+	}
+	for _, rec := range records {
+		if rec.Type == "CNAME" && strings.EqualFold(strings.TrimSuffix(rec.Content, "."), tunnelTarget) {
+			return &rec, nil
+		}
+		if rec.Type == "AAAA" {
+			cur := rec.Content
+			if ip := net.ParseIP(cur); ip != nil {
+				cur = ip.String()
+			}
+			if exp != "" && cur != exp {
+				return nil, fmt.Errorf("refusing to overwrite foreign AAAA record on %s (%s != %s)", fqdn, cur, exp)
+			}
+			if derr := c.DeleteDNSRecord(rec.ID); derr != nil {
+				return nil, fmt.Errorf("failed to remove AAAA record for %s: %w", fqdn, derr)
+			}
+			continue
+		}
+		if rec.Type == "CNAME" && strings.HasSuffix(strings.ToLower(rec.Content), ".cfargotunnel.com") {
+			continue
+		}
+		return nil, fmt.Errorf("DNS conflict: %s already has a %s record (%s)", fqdn, rec.Type, rec.Content)
+	}
+	return c.CreateDNSRecord(fqdn, tunnelID)
 }
 
 // ListDNSRecordsByName finds all DNS records matching name across every record type (A, AAAA, CNAME, TXT, MX, etc.).

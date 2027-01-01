@@ -184,6 +184,68 @@
                 </div>
 
                 {{if not .IsAndroid}}
+                <!-- Optional Direct IPv6 Accelerator (Tunnel Always Stays Active) -->
+                <div class="card" style="margin-bottom:24px;" id="ipv6Card">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h3 style="margin:0;"><i data-lucide="zap"
+                                    style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                                Direct IPv6 (Optional &middot; Tunnel Always Active)</h3>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin-top:2px;">Always uses Cloudflare Tunnel by default. Offers proxied <code>AAAA</code> routing only when unblocked inbound IPv6 is verified.</p>
+                        </div>
+                        <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                            <span class="badge" id="ipv6StateBadge">Checking&hellip;</span>
+                            <button type="button" class="btn btn-ghost btn-sm" id="ipv6ProbeBtn" onclick="probeIPv6()">
+                                <i data-lucide="radar" style="width:14px;height:14px;"></i> Check IPv6
+                            </button>
+                            <button type="button" class="btn btn-danger btn-sm" id="ipv6RevertBtn" style="display:none;" onclick="revertIPv6()">
+                                Revert to Tunnel Only
+                            </button>
+                        </div>
+                    </div>
+                    <div class="card-body">
+                        <div id="ipv6SummaryLine" style="font-size:0.86rem; color:var(--text-secondary);">Detecting WAN IPv6 capability&hellip;</div>
+                        <div id="ipv6MetaLine" style="font-size:0.76rem; color:var(--text-muted); margin-top:4px;"></div>
+                        <div id="ipv6OptInPanel" style="display:none; margin-top:14px; padding:12px; border:1px solid var(--border-color); border-radius:10px; background:var(--glass-subcard);">
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                                <strong style="font-size:0.85rem;">Select app hostnames for Direct IPv6 (Cloudflare Proxied)</strong>
+                                <label style="font-size:0.78rem; color:var(--text-muted); display:flex; align-items:center; gap:6px; cursor:pointer;">
+                                    <input type="checkbox" id="ipv6SelectAll" onchange="toggleAllIPv6Hosts(this.checked)"> Select All Apps
+                                </label>
+                            </div>
+                            <div id="ipv6HostsList" style="display:grid; gap:6px; margin-bottom:12px;"></div>
+                            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                                <button type="button" class="btn btn-primary btn-sm" id="ipv6ApplyBtn" onclick="applyIPv6Config()">Enable Direct IPv6</button>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="toggleOriginCertBox()">Origin CA Cert (<span id="ipv6CertState">Self-signed</span>)</button>
+                            </div>
+                            <div id="ipv6CertBox" style="display:none; margin-top:12px; padding-top:12px; border-top:1px solid var(--border-color);">
+                                <p style="font-size:0.76rem; color:var(--text-muted); margin:0 0 8px 0;">Optional: paste a free 15-year Cloudflare Origin CA certificate &amp; private key to use <strong>Full (Strict)</strong> SSL mode. Private key is stored <code>0600</code> and never displayed again.</p>
+                                <div class="form-group"><label>Certificate PEM</label><textarea class="form-control mono" id="ipv6CertPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div>
+                                <div class="form-group"><label>Private Key PEM</label><textarea class="form-control mono" id="ipv6KeyPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div>
+                                <button type="button" class="btn btn-ghost btn-sm" onclick="saveOriginCert()">Save Origin CA Cert</button>
+                            </div>
+                        </div>
+                        <div id="ipv6RotationsBox" style="display:none; margin-top:10px; font-size:0.74rem; color:var(--text-muted);"></div>
+                    </div>
+                </div>
+
+                <!-- Cellular / SIM WAN Scaffolding (Future Phase) -->
+                <div class="card" style="margin-bottom:24px;" id="wanSimCard">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h3 style="margin:0;"><i data-lucide="smartphone"
+                                    style="width:18px;height:18px;display:inline-block;vertical-align:middle;margin-right:6px;"></i>
+                                Cellular / SIM WAN <span class="badge" style="font-size:0.68rem; vertical-align:middle; margin-left:6px;">Future Phase</span></h3>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin-top:2px;">Hardware-ready slot for direct SIM / APN configuration on ModemManager-supported LTE/5G devices.</p>
+                        </div>
+                        <span class="badge" id="wanSimBadge">Checking&hellip;</span>
+                    </div>
+                    <div class="card-body">
+                        <div id="wanSimInfo" style="font-size:0.84rem; color:var(--text-secondary);">Checking modem hardware&hellip;</div>
+                        <div id="wanSimUplinks" style="font-size:0.76rem; color:var(--text-muted); margin-top:4px;"></div>
+                    </div>
+                </div>
+
                 <!-- SSH over Cloudflare Tunnel & Access -->
                 <div class="card" style="margin-bottom:24px;" id="sshAccessCard">
                     <div class="card-header" style="flex-wrap:wrap; gap:10px;">
@@ -856,6 +918,174 @@
             else showToast(res.error || 'Unban failed', 'error');
         }
 
+        // --- Optional Direct IPv6 & Cellular/SIM WAN Scaffolding ---
+        let ipv6StatusCache = null;
+        let ipv6Dirty = false;
+
+        async function loadIPv6Status() {
+            if (isAndroid || !document.getElementById('ipv6Card')) return;
+            // Don't clobber active cert entry or unsaved checkbox selections during background poll.
+            const certBox = document.getElementById('ipv6CertBox');
+            if ((certBox && certBox.style.display === 'block') || ipv6Dirty) return;
+            const res = await API.get('/network/ipv6/status');
+            if (!res.success || !res.data) return;
+            renderIPv6Status(res.data);
+        }
+
+        function renderIPv6Status(d) {
+            ipv6StatusCache = d;
+            const badge = document.getElementById('ipv6StateBadge');
+            const summary = document.getElementById('ipv6SummaryLine');
+            const meta = document.getElementById('ipv6MetaLine');
+            const panel = document.getElementById('ipv6OptInPanel');
+            const revertBtn = document.getElementById('ipv6RevertBtn');
+            const applyBtn = document.getElementById('ipv6ApplyBtn');
+            const certState = document.getElementById('ipv6CertState');
+            const rotBox = document.getElementById('ipv6RotationsBox');
+
+            const labels = {
+                no_ipv6: ['Tunnel Only', 'badge'],
+                outbound_only: ['Outbound IPv6 Only', 'badge badge-warning'],
+                blocked_inbound: ['Inbound Blocked', 'badge badge-warning'],
+                ready_unblocked: ['Unblocked IPv6 Ready', 'badge badge-success'],
+                active: ['Direct IPv6 Active', 'badge badge-success'],
+                fallback_tunnel: ['Fallback: Tunnel', 'badge badge-warning'],
+                error: ['Probe Error', 'badge badge-danger'],
+            };
+            const [lbl, cls] = labels[d.state] || ['Tunnel Only', 'badge'];
+            badge.className = cls;
+            badge.textContent = lbl;
+            revertBtn.style.display = d.enabled ? 'inline-flex' : 'none';
+            certState.textContent = d.has_origin_cert ? 'Origin CA installed' : 'Self-signed';
+
+            if (d.state === 'no_ipv6') {
+                summary.textContent = 'No public global IPv6 address detected on this network — Cloudflare Tunnel handles all traffic automatically.';
+            } else if (d.state === 'ready_unblocked') {
+                summary.textContent = `Unblocked public IPv6 detected (${d.current_ipv6}) — you may optionally route selected apps directly through Cloudflare Proxied AAAA while keeping tunnels active.`;
+            } else if (d.state === 'active') {
+                summary.textContent = `Direct IPv6 active on ${d.current_ipv6 || d.last_ipv6} (Cloudflare ${d.cf_cidrs_count} IPv6 CIDRs only; SSH/Panel/DB stay dropped).`;
+            } else if (d.state === 'blocked_inbound') {
+                summary.textContent = `Global IPv6 detected (${d.current_ipv6}), but inbound Cloudflare TCP 443 is blocked on this network — staying on Cloudflare Tunnel.`;
+            } else if (d.state === 'outbound_only') {
+                summary.textContent = `Global IPv6 detected (${d.current_ipv6}) — click "Check IPv6" to verify whether inbound Cloudflare traffic is unblocked.`;
+            } else if (d.state === 'fallback_tunnel') {
+                summary.textContent = 'Automatically reverted to Cloudflare Tunnel for safety.';
+            } else {
+                summary.textContent = d.last_error || 'Tunnel Only.';
+            }
+
+            const parts = [];
+            if (d.interface) parts.push(`Interface: ${d.interface}`);
+            if (d.probe_latency_ms > 0) parts.push(`Probe RTT: ${d.probe_latency_ms} ms`);
+            if (d.last_probe_at) parts.push(`Last check: ${d.last_probe_at}`);
+            if (d.last_sync_at) parts.push(`Last DDNS sync: ${d.last_sync_at}`);
+            if (d.last_error && d.state !== 'ready_unblocked') parts.push(d.last_error);
+            meta.textContent = parts.join(' • ');
+
+            const showOptIn = d.state === 'ready_unblocked' || d.state === 'active';
+            panel.style.display = showOptIn ? 'block' : 'none';
+            if (showOptIn) {
+                const list = document.getElementById('ipv6HostsList');
+                const hosts = d.hostnames || [];
+                if (hosts.length === 0) {
+                    list.innerHTML = '<div style="font-size:0.8rem; color:var(--text-muted);">No ingress hostnames configured yet.</div>';
+                } else {
+                    list.innerHTML = hosts.map(h => {
+                        const dis = h.eligible ? '' : 'disabled';
+                        const chk = h.ipv6_direct ? 'checked' : '';
+                        const tag = h.is_panel ? 'Panel (Tunnel-only)' : (!h.eligible ? 'Non-HTTP / SSH' : (h.ipv6_direct ? 'Direct IPv6 (CF)' : 'Tunnel'));
+                        return `<label style="display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 10px; border:1px solid var(--border-color); border-radius:8px; opacity:${h.eligible ? '1' : '0.6'};">
+                            <span style="display:flex; align-items:center; gap:8px; min-width:0;">
+                                <input type="checkbox" class="ipv6-host-cb" value="${escHtml(h.domain)}" ${chk} ${dis} onchange="ipv6Dirty=true">
+                                <span class="mono" style="font-size:0.8rem; word-break:break-all;">${escHtml(h.domain)}</span>
+                            </span>
+                            <span class="badge ${h.ipv6_direct ? 'badge-success' : ''}" style="font-size:0.7rem; white-space:nowrap;">${escHtml(tag)}</span>
+                        </label>`;
+                    }).join('');
+                }
+                applyBtn.textContent = d.enabled ? 'Update Direct IPv6 Hosts' : 'Enable Direct IPv6';
+            }
+
+            if (d.rotations && d.rotations.length > 0) {
+                rotBox.style.display = 'block';
+                rotBox.textContent = 'Recent events: ' + d.rotations.slice(0, 3).join(' | ');
+            } else {
+                rotBox.style.display = 'none';
+            }
+            lucide.createIcons();
+        }
+
+        function toggleAllIPv6Hosts(checked) {
+            ipv6Dirty = true;
+            document.querySelectorAll('.ipv6-host-cb:not(:disabled)').forEach(cb => { cb.checked = checked; });
+        }
+
+        function toggleOriginCertBox() {
+            const box = document.getElementById('ipv6CertBox');
+            box.style.display = box.style.display === 'none' ? 'block' : 'none';
+        }
+
+        async function probeIPv6() {
+            const btn = document.getElementById('ipv6ProbeBtn');
+            btn.disabled = true;
+            btn.textContent = 'Probing…';
+            const res = await API.post('/network/ipv6/probe', {});
+            btn.disabled = false;
+            btn.innerHTML = '<i data-lucide="radar" style="width:14px;height:14px;"></i> Check IPv6';
+            if (res.data) renderIPv6Status(res.data);
+            if (res.success) { ipv6Dirty = false; showToast('IPv6 probe complete: ' + (res.data?.state || 'done'), 'success'); }
+            else showToast(res.error || 'IPv6 probe failed', 'error');
+        }
+
+        async function applyIPv6Config() {
+            const domains = Array.from(document.querySelectorAll('.ipv6-host-cb:checked:not(:disabled)')).map(cb => cb.value);
+            if (domains.length === 0) { showToast('Select at least one app hostname', 'error'); return; }
+            const btn = document.getElementById('ipv6ApplyBtn');
+            btn.disabled = true;
+            btn.textContent = 'Applying…';
+            const res = await API.put('/network/ipv6/config', { enabled: true, domains });
+            btn.disabled = false;
+            if (res.data) renderIPv6Status(res.data);
+            if (res.success) { ipv6Dirty = false; showToast('Direct IPv6 updated (Cloudflare Tunnel stays active as fallback)', 'success'); }
+            else showToast(res.error || 'Failed to enable Direct IPv6', 'error');
+        }
+
+        async function revertIPv6() {
+            if (!confirm('Revert all Direct IPv6 hostnames back to Cloudflare Tunnel CNAMEs and close ports 80/443 on IPv6?')) return;
+            const res = await API.post('/network/ipv6/revert', {});
+            if (res.data) renderIPv6Status(res.data);
+            if (res.success) { ipv6Dirty = false; showToast('Reverted to Tunnel Only', 'success'); }
+            else showToast(res.error || 'Revert failed', 'error');
+        }
+
+        async function saveOriginCert() {
+            const cert_pem = document.getElementById('ipv6CertPem').value.trim();
+            const key_pem = document.getElementById('ipv6KeyPem').value.trim();
+            if (!cert_pem || !key_pem) { showToast('Paste both Certificate and Private Key PEM', 'error'); return; }
+            const res = await API.post('/network/ipv6/cert', { cert_pem, key_pem });
+            if (res.success) {
+                document.getElementById('ipv6KeyPem').value = '';
+                document.getElementById('ipv6CertBox').style.display = 'none';
+                showToast('Origin CA certificate saved', 'success');
+                loadIPv6Status();
+            } else {
+                showToast(res.error || 'Invalid certificate/key pair', 'error');
+            }
+        }
+
+        async function loadWANStatus() {
+            if (isAndroid || !document.getElementById('wanSimCard')) return;
+            const res = await API.get('/network/wan/status');
+            if (!res.success || !res.data) return;
+            const d = res.data;
+            const badge = document.getElementById('wanSimBadge');
+            badge.className = d.supported ? 'badge badge-success' : 'badge';
+            badge.textContent = d.supported ? d.backend : 'No Modem';
+            document.getElementById('wanSimInfo').textContent = d.reason || 'Wi-Fi / USB RNDIS only';
+            const upl = (d.uplinks || []).length ? d.uplinks.join(', ') : 'none';
+            document.getElementById('wanSimUplinks').textContent = `Active uplinks: ${upl} • Preferred IPv6: ${d.config?.prefer_ipv6 ? 'Yes' : 'No'}`;
+        }
+
         // Init
         ingressDomainPicker = PortixDomainPicker.mount('#ingressDomainPicker', {
             placeholder: 'app',
@@ -872,7 +1102,9 @@
         loadTunnelStatus();
         loadCFConfig();
         loadIngressRules();
+        if (!isAndroid) { loadIPv6Status(); loadWANStatus(); }
         setInterval(loadTunnelStatus, 15000);
+        if (!isAndroid) setInterval(loadIPv6Status, 30000);
         lucide.createIcons();
     </script>
 </body>

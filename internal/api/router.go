@@ -261,6 +261,16 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.GET("/domains/zone", domainHandler.GetZoneInfo)
 		protectedAPI.GET("/domains/check", domainHandler.CheckDomain)
 
+		// Optional Direct IPv6 (Cloudflare Proxied) & future Cellular/SIM WAN scaffolding
+		netHandler := handlers.NewNetworkHandler(tunnelMgr)
+		protectedAPI.GET("/network/ipv6/status", netHandler.GetIPv6Status)
+		protectedAPI.POST("/network/ipv6/probe", netHandler.ProbeIPv6)
+		protectedAPI.PUT("/network/ipv6/config", netHandler.ConfigureIPv6)
+		protectedAPI.POST("/network/ipv6/revert", netHandler.RevertIPv6)
+		protectedAPI.POST("/network/ipv6/cert", netHandler.SaveOriginCert)
+		protectedAPI.GET("/network/wan/status", netHandler.GetWANStatus)
+		protectedAPI.PUT("/network/wan/config", netHandler.UpdateWANConfig)
+
 		// SSH Tunnel & Access (Linux/PortixOS only — returns 400 in Android mode)
 		sshHandler := handlers.NewSSHHandler(tunnelMgr)
 		protectedAPI.GET("/ssh/status", sshHandler.GetStatus)
