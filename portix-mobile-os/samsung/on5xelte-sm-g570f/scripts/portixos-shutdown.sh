@@ -111,7 +111,27 @@ if [ "$NOEXEC" = "noexec" ]; then
 fi
 
 case "$MODE" in
-    reboot)   exec /sbin/reboot ;;
-    recovery) exec /sbin/reboot recovery ;;
-    *)        exec /sbin/poweroff ;;
+    reboot)
+        exec /sbin/reboot
+        ;;
+    recovery)
+        # BusyBox reboot drops extra args, so invoke Linux SYS_REBOOT(RESTART2, "recovery") directly.
+        if [ -x /usr/local/bin/portixos-ui ]; then
+            /usr/local/bin/portixos-ui --mode reboot-recovery && exit 0
+            log "ERROR: portixos-ui --mode reboot-recovery failed, trying python3 syscall fallback"
+        fi
+        if [ -x /usr/bin/python3 ]; then
+            /usr/bin/python3 -c 'import ctypes, os, sys
+os.sync()
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+rc = libc.syscall(142, 0xfee1dead, 0x28121969, 0xa1b2c3d4, b"recovery")
+sys.exit(0 if rc == 0 else (ctypes.get_errno() or 1))' && exit 0
+            log "ERROR: python3 SYS_REBOOT recovery fallback failed"
+        fi
+        log "ERROR: Unable to trigger recovery reboot reason; aborting instead of silently restarting into PortixOS"
+        exit 1
+        ;;
+    *)
+        exec /sbin/poweroff
+        ;;
 esac

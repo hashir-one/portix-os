@@ -7,10 +7,19 @@ import (
 )
 
 func main() {
-	mode := flag.String("mode", "auto", "bootanim | postupdate | setup | hud | shutdown | reboot | recovery | auto")
+	mode := flag.String("mode", "auto", "bootanim | postupdate | setup | hud | shutdown | reboot | recovery | reboot-recovery | auto")
 	demo := flag.Bool("demo", false, "play live-check preview boot animation")
 	fbPath := flag.String("fb", "/dev/fb0", "framebuffer device path")
 	flag.Parse()
+
+	// Direct Exynos SYS_REBOOT(RESTART2, "recovery") path — runs before opening /dev/fb0.
+	if *mode == "reboot-recovery" {
+		if err := rebootWithArg("recovery"); err != nil {
+			fmt.Fprintf(os.Stderr, "portixos-ui: reboot-recovery failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	fb, err := OpenFB(*fbPath)
 	if err != nil {

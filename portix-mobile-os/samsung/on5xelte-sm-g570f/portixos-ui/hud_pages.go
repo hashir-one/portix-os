@@ -1057,16 +1057,26 @@ func (a *App) drawSystemPage() {
 	DrawGlassCard(c, offBtn.X, offBtn.Y, offBtn.W, offBtn.H, 18, color.RGBA{58, 16, 30, 230}, color.RGBA{244, 63, 94, 110})
 	DrawTextCenter(c, offBtn.X+offBtn.W/2, offBtn.Y+42, "Power Off", 20, true, color.RGBA{254, 205, 211, 255})
 	a.addHit(offBtn, func() {
-		a.showConfirm("Power Off Device?", "Flushes all services & databases safely, then powers off.", "Power Off", true, func() {
+		a.showConfirm("Power Off Device?", "Flushes all services & databases safely, then powers off. Cold power off needs the hardware power button to turn back on — use Sleep Screen or Reboot otherwise.", "Power Off", true, func() {
 			go triggerPowerAction("poweroff")
 		})
 	})
 
-	recBtn := Rect{X: 58, Y: 780, W: a.fb.Width - 116, H: 66}
+	sleepBtn := Rect{X: 58, Y: 780, W: rebBtn.W, H: 66}
+	DrawGlassCard(c, sleepBtn.X, sleepBtn.Y, sleepBtn.W, sleepBtn.H, 18, ogAccentFill, ogAccentBd)
+	DrawTextCenter(c, sleepBtn.X+sleepBtn.W/2, sleepBtn.Y+42, "Sleep Screen", 19, true, bootCyan)
+	a.addHit(sleepBtn, func() {
+		a.mu.Lock()
+		a.awake = false
+		a.fb.Sleep()
+		a.mu.Unlock()
+	})
+
+	recBtn := Rect{X: 58 + rebBtn.W + 16, Y: 780, W: rebBtn.W, H: 66}
 	DrawGlassCard(c, recBtn.X, recBtn.Y, recBtn.W, recBtn.H, 18, ogCardFill, ogCardBorder)
-	DrawTextCenter(c, recBtn.X+recBtn.W/2, recBtn.Y+42, "Boot into TWRP Recovery", 19, true, ColText)
+	DrawTextCenter(c, recBtn.X+recBtn.W/2, recBtn.Y+42, "Boot to TWRP", 19, true, ColText)
 	a.addHit(recBtn, func() {
-		a.showConfirm("Boot into TWRP?", "Stops all services cleanly, then boots into recovery.", "Enter TWRP", true, func() {
+		a.showConfirm("Boot into TWRP?", "Stops all services cleanly, then boots into recovery (touch-driven; tap Reboot → System to return).", "Enter TWRP", true, func() {
 			go triggerPowerAction("recovery")
 		})
 	})
@@ -2473,7 +2483,7 @@ func (a *App) drawUpdatesPage() {
 	}
 
 	DrawTextCenter(c, a.fb.Width/2, 1088, "Zero-wipe OTA · Data, Docker, DBs & SSH stay untouched", 14, false, ColDim)
-	DrawTextCenter(c, a.fb.Width/2, 1114, "No power button? Hold Home (1.6s) or press Vol keys to wake", 14, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1114, "Hold Back (1.2s) Sleep · Hold Home (1.6s) Power Menu", 14, false, ColDim)
 }
 
 func boolLabelCol(cond bool, t, f color.RGBA) color.RGBA {

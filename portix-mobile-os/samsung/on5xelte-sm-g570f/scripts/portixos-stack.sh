@@ -98,14 +98,14 @@ install_db() {
   [ -x /etc/init.d/mariadb ] && ln -sf /etc/init.d/mariadb /etc/init.d/mysql
   [ -x /etc/init.d/mariadb ] && ln -sf /etc/init.d/mariadb /etc/init.d/mysqld
 
-  # Bind ONLY to 127.0.0.1:3306 (safe + satisfies Portix TCP port check)
+  # Bind IPv4 0.0.0.0:3306 so Docker bridge (172.17.0.1) can reach MariaDB; PORTIX_INPUT drops wlan0/public :3306
   MYCNF="/etc/my.cnf.d/mariadb-server.cnf"
   if [ -f "$MYCNF" ]; then
     sed -i 's|^skip-networking|#skip-networking|' "$MYCNF"
   fi
   cat > /etc/my.cnf.d/portixos.cnf <<'CNF'
 [mariadbd]
-bind-address = 127.0.0.1
+bind-address = 0.0.0.0
 innodb_buffer_pool_size = 64M
 max_connections = 40
 performance_schema = OFF

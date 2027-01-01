@@ -652,6 +652,7 @@ func (a *App) Run() {
 			}
 		}
 		a.mu.Unlock()
+		touchUIHeartbeat()
 
 		if shouldRender {
 			a.render()
@@ -690,14 +691,14 @@ func triggerPowerAction(mode string) {
 	case "poweroff":
 		_ = exec.Command("poweroff").Run()
 	case "recovery":
-		_ = exec.Command("reboot", "recovery").Run()
+		_ = rebootWithArg("recovery")
 	default:
 		_ = exec.Command("reboot").Run()
 	}
 }
 
 func (a *App) openPowerMenu() {
-	a.showModal("Power Options", "Choose a graceful action.\nAll services, Docker & MariaDB stop cleanly before halt.", []modalAction{
+	a.showModal("Power Options", "Choose a graceful action.\nServices, Docker & MariaDB stop cleanly before halt.\nNote: Cold Power Off needs the hardware power button to turn back on.", []modalAction{
 		{label: "Sleep Screen", primary: true, fn: func() {
 			a.mu.Lock()
 			a.awake = false
@@ -714,7 +715,7 @@ func (a *App) openPowerMenu() {
 func (a *App) handleEvent(ev InputEvent) {
 	a.mu.Lock()
 	if !a.awake {
-		if ev.Kind == EventKeyPower || ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHome || ev.Kind == EventKeyHomeLong || ev.Kind == EventKeyVolUp || ev.Kind == EventKeyVolDown || ev.Kind == EventTap {
+		if ev.Kind == EventKeyPower || ev.Kind == EventKeyPowerLong || ev.Kind == EventKeyHome || ev.Kind == EventKeyHomeLong || ev.Kind == EventKeyBackLong || ev.Kind == EventKeyVolUp || ev.Kind == EventKeyVolDown || ev.Kind == EventTap {
 			a.awake = true
 			a.lastAct = time.Now()
 			a.fb.Wake(a.prefs.Brightness)
@@ -734,7 +735,7 @@ func (a *App) handleEvent(ev InputEvent) {
 		return
 	}
 	switch ev.Kind {
-	case EventKeyPower:
+	case EventKeyPower, EventKeyBackLong:
 		if !a.connecting && !a.stackBusy && !a.otaBusy && !a.stBusy {
 			a.awake = false
 			a.fb.Sleep()

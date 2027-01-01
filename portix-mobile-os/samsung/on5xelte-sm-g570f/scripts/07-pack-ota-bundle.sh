@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.12}"
+VERSION="${VERSION:-v1.1.13}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.12: Fixes Nginx duplicate default_server [::]:80 error on Direct IPv6 with transactional Nginx-before-DNS apply, startup self-heal, Origin CA cert metadata/upload/removal, and unified IPv6 singleton (fixes mobile Check IPv6 button); makes boot animation truthful (never fakes Online when offline); adds smooth post-update celebration animation + 0.45s fade transition; polishes Updates page with live check progress, offline banner, relative timestamps, and full notes modal.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.13: Fixes Boot to TWRP Recovery via direct Linux SYS_REBOOT(RESTART2, recovery) syscall (replacing BusyBox reboot which ignored the recovery arg); adds Traffic Ingress selection (Cloudflare Tunnel default vs Direct IPv6 CF-proxied with Tunnel fallback) on /sites Create & Config modals; adds automated go/ast mutex-deadlock guard plus 45s UI heartbeat watchdog with SIGQUIT stack capture; adds power-button replacement controls (Hold Back 1.2s sleep/wake toggle + 1-tap Sleep Screen button + cold Power Off warning); fixes WordPress/Docker-to-MariaDB connectivity (firewalled IPv4 bind-address=0.0.0.0, host.docker.internal:host-gateway, and 172.17.% Docker host preset).}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -206,10 +206,16 @@ if [ -f /etc/local.d/01-portixos-stack.start ] && ! grep -q 'php8.2-fpm.sock' /e
     printf '\n# Backwards-compat symlink for legacy PHP 8.2 nginx configs\n[ -S /var/run/php/php8.3-fpm.sock ] && ln -sf /var/run/php/php8.3-fpm.sock /var/run/php/php8.2-fpm.sock || true\n' >> /etc/local.d/01-portixos-stack.start
 fi
 [ -S /var/run/php/php8.3-fpm.sock ] && ln -sf /var/run/php/php8.3-fpm.sock /var/run/php/php8.2-fpm.sock || true
-# Tune MariaDB config idempotently ([mariadbd] + performance_schema = OFF)
+# Tune MariaDB config idempotently ([mariadbd] + performance_schema = OFF + Docker-reachable IPv4 bind protected by PORTIX_INPUT DROP)
 if [ -f /etc/my.cnf.d/portixos.cnf ]; then
     sed -i 's/^\[mysqld\]/[mariadbd]/' /etc/my.cnf.d/portixos.cnf
     grep -q '^performance_schema' /etc/my.cnf.d/portixos.cnf || printf 'performance_schema = OFF\n' >> /etc/my.cnf.d/portixos.cnf
+    if grep -qE '^bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1' /etc/my.cnf.d/portixos.cnf; then
+        sed -i 's/^bind-address[[:space:]]*=[[:space:]]*127\.0\.0\.1/bind-address = 0.0.0.0/' /etc/my.cnf.d/portixos.cnf
+        if command -v rc-service >/dev/null 2>&1 && rc-service mariadb status >/dev/null 2>&1; then
+            rc-service mariadb restart >/dev/null 2>&1 || true
+        fi
+    fi
 fi
 if [ -x /usr/local/bin/containerd-fuse-overlayfs-grpc ] && [ -f /etc/containerd/config.toml ]; then
     if ! grep -q "proxy_plugins\.'fuse-overlayfs'" /etc/containerd/config.toml; then
@@ -267,7 +273,7 @@ if [ -d /var/cache/portixos-ota ]; then
     for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
         [ -f "$_old_b" ] || continue
         case "$_old_b" in
-            */bundle-v1.1.12.tar.gz) continue ;;
+            */bundle-v1.1.13.tar.gz) continue ;;
         esac
         rm -f "$_old_b" 2>/dev/null || true
     done

@@ -52,6 +52,13 @@ UNPLUG_RESET_SECS=120  # 2-min cable-swap grace before resetting plugged/full ti
 PROBE_INTERVAL=600     # 10-min 3s probe to detect dumb-wall-charger unplug while slate=1
 FULL_THRESH_CAP=95     # >=95% counts as "full" for fast Server Mode entry
 INTERVAL=5
+UI_HB_FILE="/run/portixos-ui.hb"
+UI_WD_TIMEOUT=45
+UI_WD_COOLDOWN=60
+UI_WD_WINDOW=300
+UI_WD_MAX=3
+UI_WD_LAST=0
+UI_WD_HIST=""
 
 mkdir -p /var/log/portix /etc/portix /run
 
@@ -93,6 +100,50 @@ fmt_dc() {
     _f=$((_n % 10))
     [ "$_f" -lt 0 ] && _f=$((-_f))
     printf '%d.%d' "$_w" "$_f"
+}
+
+check_ui_watchdog() {
+    [ -e /run/portixos-ota.lock ] && return 0
+    [ -e /run/portixos-shutdown.lock ] && return 0
+    [ -f "$UI_HB_FILE" ] || return 0
+    _uipid="$(pidof portixos-ui 2>/dev/null || true)"
+    [ -n "$_uipid" ] || return 0
+    _hb_ts="$(read_val "$UI_HB_FILE" "")"
+    is_uint "$_hb_ts" || return 0
+    _now="$(date +%s 2>/dev/null || echo 0)"
+    is_uint "$_now" || return 0
+    _age=$((_now - _hb_ts))
+    [ "$_age" -le "$UI_WD_TIMEOUT" ] && return 0
+
+    # Rate-limit recoveries (60s cooldown, max 3 restarts per 5 min window)
+    if [ "$UI_WD_LAST" -gt 0 ] && [ $((_now - UI_WD_LAST)) -lt "$UI_WD_COOLDOWN" ]; then
+        return 0
+    fi
+    _kept=""
+    _cnt=0
+    for _t in $UI_WD_HIST; do
+        if is_uint "$_t" && [ $((_now - _t)) -lt "$UI_WD_WINDOW" ]; then
+            _kept="${_kept} ${_t}"
+            _cnt=$((_cnt + 1))
+        fi
+    done
+    if [ "$_cnt" -ge "$UI_WD_MAX" ]; then
+        log_msg "WARN UI watchdog paused after ${_cnt} restarts in ${UI_WD_WINDOW}s (age=${_age}s)"
+        return 0
+    fi
+
+    log_msg "WARN UI heartbeat stale (${_age}s > ${UI_WD_TIMEOUT}s) — sending SIGQUIT to capture deadlock stack and restarting portixos-ui"
+    kill -QUIT $_uipid 2>/dev/null || true
+    sleep 2
+    _left="$(pidof portixos-ui 2>/dev/null || true)"
+    [ -n "$_left" ] && kill -9 $_left 2>/dev/null || true
+    rm -f "$UI_HB_FILE"
+    if [ -x /usr/local/bin/portixos-ui ] && [ -c /dev/fb0 ]; then
+        nohup /usr/local/bin/portixos-ui --mode hud >>/var/log/portixos-ui.log 2>&1 </dev/null &
+        echo $! > /run/portixos-ui.pid
+    fi
+    UI_WD_LAST="$_now"
+    UI_WD_HIST="${_kept} ${_now}"
 }
 
 init_bc_conf() {
@@ -677,4 +728,5 @@ while true; do
     fi
 
     write_state
+    check_ui_watchdog
 done

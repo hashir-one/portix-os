@@ -366,11 +366,11 @@ if [ -f "$WORK/rootfs/etc/nginx/nginx.conf" ] && ! grep -q 'sites-enabled' "$WOR
   sed -i 's|include /etc/nginx/http.d/\*.conf;|include /etc/nginx/http.d/*.conf;\n\tinclude /etc/nginx/sites-enabled/*.conf;|' "$WORK/rootfs/etc/nginx/nginx.conf"
 fi
 
-# MariaDB tuned for 1.8 GB RAM & localhost-only binding
+# MariaDB tuned for 1.8 GB RAM & IPv4 binding (protected from LAN/WAN by PORTIX_INPUT DROP; allows Docker bridge 172.17.0.1)
 mkdir -p "$WORK/rootfs/etc/my.cnf.d"
 cat > "$WORK/rootfs/etc/my.cnf.d/portixos.cnf" <<'EOF'
 [mariadbd]
-bind-address = 127.0.0.1
+bind-address = 0.0.0.0
 innodb_buffer_pool_size = 64M
 max_connections = 40
 performance_schema = OFF

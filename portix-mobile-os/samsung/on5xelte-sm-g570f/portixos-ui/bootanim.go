@@ -639,6 +639,7 @@ func RunBootAnim(fb *Framebuffer, demo bool) {
 	defer ticker.Stop()
 
 	for range ticker.C {
+		touchUIHeartbeat()
 		elapsed := time.Since(start).Seconds()
 		var targetPct float64
 		var statusText string
@@ -909,6 +910,7 @@ func RunPostUpdateAnim(fb *Framebuffer, info PostUpdateInfo, in *InputManager) {
 	defer ticker.Stop()
 
 	for now := range ticker.C {
+		touchUIHeartbeat()
 		elapsed := now.Sub(start).Seconds()
 		if in != nil {
 			select {
@@ -1021,6 +1023,7 @@ func RunExitAnim(fb *Framebuffer, mode string) {
 	defer ticker.Stop()
 
 	for now := range ticker.C {
+		touchUIHeartbeat()
 		elapsed := now.Sub(start).Seconds()
 		if lastPoll.IsZero() || now.Sub(lastPoll) >= 180*time.Millisecond {
 			lastPoll = now

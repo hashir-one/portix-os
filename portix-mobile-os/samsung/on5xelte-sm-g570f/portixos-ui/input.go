@@ -41,6 +41,7 @@ const (
 	EventKeyHome
 	EventKeyHomeLong
 	EventKeyBack
+	EventKeyBackLong
 )
 
 type InputEvent struct {
@@ -185,6 +186,9 @@ func (m *InputManager) readKeys(devPath string) {
 	var homeMu sync.Mutex
 	var homeTimer *time.Timer
 	homeLongFired := false
+	var backMu sync.Mutex
+	var backTimer *time.Timer
+	backLongFired := false
 	for {
 		select {
 		case <-m.stop:
@@ -259,6 +263,35 @@ func (m *InputManager) readKeys(devPath string) {
 			}
 			continue
 		}
+		if code == keyBack {
+			if val == 1 {
+				backMu.Lock()
+				backLongFired = false
+				if backTimer != nil {
+					backTimer.Stop()
+				}
+				backTimer = time.AfterFunc(1200*time.Millisecond, func() {
+					backMu.Lock()
+					backLongFired = true
+					backMu.Unlock()
+					m.emit(InputEvent{Kind: EventKeyBackLong})
+				})
+				backMu.Unlock()
+			} else if val == 0 {
+				backMu.Lock()
+				if backTimer != nil {
+					backTimer.Stop()
+					backTimer = nil
+				}
+				wasLong := backLongFired
+				backLongFired = false
+				backMu.Unlock()
+				if !wasLong {
+					m.emit(InputEvent{Kind: EventKeyBack})
+				}
+			}
+			continue
+		}
 		if val != 1 {
 			continue
 		}
@@ -267,8 +300,6 @@ func (m *InputManager) readKeys(devPath string) {
 			m.emit(InputEvent{Kind: EventKeyVolUp})
 		case keyVolDown:
 			m.emit(InputEvent{Kind: EventKeyVolDown})
-		case keyBack:
-			m.emit(InputEvent{Kind: EventKeyBack})
 		}
 	}
 }
