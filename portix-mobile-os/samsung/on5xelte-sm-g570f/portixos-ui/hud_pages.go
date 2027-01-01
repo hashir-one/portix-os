@@ -201,15 +201,15 @@ func (a *App) ensureHUDStaticBg(alertMode int) {
 	DrawGlassCard(bg, 32, sdy, w-64, 84, 22, ogAccentFill, ogAccentBd)
 	DrawText(bg, 58, sdy+33, "SD CARD", 15, true, ColMuted)
 
-	// Gateway Topology card shell + static labels + dividers
+	// Gateway Topology card shell + static endpoint labels + dividers (live Dual-Lane Arc Pipeline drawn in topology.go)
 	gy := sdy + 100
 	gh := 236
+	lay := calcTopologyLayout(w, gy)
 	DrawGlassCard(bg, 32, gy, w-64, gh, 28, ogAccentFill, ogAccentBd)
-	DrawText(bg, 58, gy+40, "WAN", 15, true, ColMuted)
-	DrawText(bg, w-86, gy+40, "J5", 15, true, bootCyan)
+	FillRoundRect(bg, 58, lay.divY, w-116, 1, 0, ogDivider)
 	rowLabels := []string{"Panel", "SSH", "LAN / USB"}
 	for i, lbl := range rowLabels {
-		ry := gy + 98 + i*48
+		ry := lay.rowBaseY + i*lay.rowStep
 		DrawText(bg, 58, ry, lbl, 18, false, ColMuted)
 		if i < len(rowLabels)-1 {
 			FillRoundRect(bg, 58, ry+17, w-116, 1, 0, ogDivider)
@@ -617,80 +617,11 @@ func (a *App) drawHUD() {
 		a.openStoragePage()
 	})
 
-	// === GATEWAY TOPOLOGY CARD (truthful 4-state WAN -> CF TUNNEL -> J5 animation) ===
+	// === GATEWAY TOPOLOGY CARD (Concept A: Dual-Lane Arc Pipeline) ===
 	gy := sdy + 100
 	gh := 236
-
-	tunnelOk := si.SvcPanelTunnel && si.SvcAppsTunnel
-	pillTxt := "● CF TUNNEL"
-	flowLeft, flowRight := true, true
-	leftCol, rightCol := bootCyan, bootCyan
-	pillFg, pillBg, pillBd := bootEmerald, color.RGBA{16, 185, 129, 32}, color.RGBA{52, 211, 153, 88}
-	flowGlow := a.glowCyan
-	if offline {
-		pillTxt = "● NO INTERNET"
-		if si.WifiIP == "" && si.IPv6Global == "" {
-			pillTxt = "● NO WI-FI"
-		}
-		flowLeft, flowRight = false, false
-		leftCol, rightCol = ColRose, ColRose
-		pillFg, pillBg, pillBd = color.RGBA{253, 164, 175, 255}, color.RGBA{244, 63, 94, 42}, color.RGBA{244, 63, 94, 120}
-		flowGlow = a.glowRose
-	} else if !tunnelOk {
-		pillTxt = "● TUNNEL OFF"
-		flowLeft, flowRight = true, false
-		leftCol, rightCol = ColAmber, ColRose
-		pillFg, pillBg, pillBd = color.RGBA{253, 224, 71, 255}, color.RGBA{245, 158, 11, 36}, color.RGBA{245, 158, 11, 120}
-		flowGlow = a.glowAmber
-	} else if si.DirectIPv6Active && si.IPv6Global != "" {
-		pillTxt = "● CF + IPv6"
-		flowGlow = a.glowEmerald
-	}
-
-	pillW := MeasureText(pillTxt, 14, true) + 24
-	pillX := a.fb.Width/2 - pillW/2
-	DrawPill(c, pillX, gy+17, pillTxt, 14, pillFg, pillBg, pillBd)
-
-	// Rails + traveling data pulse dots (broken dashed rail & zero motion when link is down)
-	railY := gy + 34
-	r1x0, r1x1 := 112, pillX-14
-	r2x0, r2x1 := pillX+pillW+14, a.fb.Width-102
-	drawRail := func(x0, x1 int, active bool, col color.RGBA) {
-		if x1 <= x0 {
-			return
-		}
-		if active {
-			FillRoundRect(c, x0, railY, x1-x0, 2, 1, color.RGBA{255, 255, 255, 36})
-		} else {
-			for dx := x0; dx < x1; dx += 12 {
-				seg := min(6, x1-dx)
-				FillRoundRect(c, dx, railY, seg, 2, 1, color.RGBA{col.R, col.G, col.B, 92})
-			}
-		}
-	}
-	drawRail(r1x0, r1x1, flowLeft, leftCol)
-	drawRail(r2x0, r2x1, flowRight, rightCol)
-
-	p1 := math.Mod(elapsed*0.52, 1.0)
-	p2 := math.Mod(elapsed*0.52+0.5, 1.0)
-	if flowLeft && r1x1 > r1x0 {
-		dx1 := float64(r1x0) + float64(r1x1-r1x0)*p1
-		dx2 := float64(r1x0) + float64(r1x1-r1x0)*p2
-		flowGlow.blitAdd(c, int(dx1), railY+1, 0.25)
-		drawDotAA(c, dx1, float64(railY+1), 5.0, leftCol)
-		drawDotAA(c, dx2, float64(railY+1), 3.6, color.RGBA{leftCol.R, leftCol.G, leftCol.B, 175})
-	} else if offline {
-		blinkA := uint8(95 + 160*(0.5+0.5*math.Sin(elapsed*4.2)))
-		a.glowRose.blitAdd(c, r1x0+4, railY+1, 0.22)
-		drawDotAA(c, float64(r1x0+4), float64(railY+1), 5.0, color.RGBA{244, 63, 94, blinkA})
-	}
-	if flowRight && r2x1 > r2x0 {
-		dx3 := float64(r2x0) + float64(r2x1-r2x0)*p1
-		dx4 := float64(r2x0) + float64(r2x1-r2x0)*p2
-		flowGlow.blitAdd(c, int(dx3), railY+1, 0.25)
-		drawDotAA(c, dx3, float64(railY+1), 5.0, rightCol)
-		drawDotAA(c, dx4, float64(railY+1), 3.6, color.RGBA{rightCol.R, rightCol.G, rightCol.B, 175})
-	}
+	lay := calcTopologyLayout(a.fb.Width, gy)
+	a.drawTopologyPipeline(c, gy, elapsed, si, offline)
 
 	// Endpoint dynamic values (measure AFTER truncation so right-alignment never clips)
 	panelVal := firstNonEmpty(si.PanelDomain, "local :8443")
@@ -709,7 +640,7 @@ func (a *App) drawHUD() {
 		{lanVal, ColMuted},
 	}
 	for i, rw := range rows {
-		ry := gy + 98 + i*48
+		ry := lay.rowBaseY + i*lay.rowStep
 		disp := truncateText(rw.val, 440, 18, i == 0)
 		vw := MeasureText(disp, 18, i == 0)
 		DrawText(c, a.fb.Width-58-vw, ry, disp, 18, i == 0, rw.col)

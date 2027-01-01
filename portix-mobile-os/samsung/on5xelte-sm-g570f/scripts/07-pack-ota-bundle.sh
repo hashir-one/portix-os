@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.15}"
+VERSION="${VERSION:-v1.1.16}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.15: Mobile UI live-audit polish — fixes neon-green pulsing clock colon (NRGBA DrawText), switches DejaVuSans to HintingNone to eliminate merged small glyphs (HEALTHY, Kernel, rndis0, Tap), subtracts idle Exynos TEE D-state threads from displayed LoadAvg, fixes Thermal log filter dropping powerd/BatteryCare lines, adds UI & OTA live log tabs, fixes Wi-Fi Back routing + nav bar consistency + ACTIVE badge on Nearby, updates stale MariaDB/Root Password/IPv6/Battery Care labels, removes 0% SD dot artifact, balances Services spacing & WAN rail animation, and streamlines Updates busy labels.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.16: Redesigned HUD WAN-to-J5 gateway topology with the Dual-Lane Arc Pipeline — crisp WAN Globe, Edge Cloud, and J5 Phone-Server (pulsing LED) vector nodes, dual curved Bezier lanes with glowing comet tails when Direct IPv6 + Cloudflare Tunnel are both active, graceful single-lane Tunnel mode, dashed X break on Tunnel Off, expanding WAN radar ring when Offline, and direct tap-to-open IPv6 & SIM WAN.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -273,7 +273,7 @@ if [ -d /var/cache/portixos-ota ]; then
     for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
         [ -f "$_old_b" ] || continue
         case "$_old_b" in
-            */bundle-v1.1.15.tar.gz) continue ;;
+            */bundle-v1.1.16.tar.gz) continue ;;
         esac
         rm -f "$_old_b" 2>/dev/null || true
     done
