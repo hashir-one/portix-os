@@ -98,10 +98,22 @@ func (h *NetworkHandler) SaveOriginCert(c *gin.Context) {
 		return
 	}
 	if err := h.ipv6Mgr.SaveOriginCert(req.CertPEM, req.KeyPEM); err != nil {
-		httputil.Error(c, http.StatusBadRequest, err.Error())
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "error": err.Error(), "data": h.ipv6Mgr.GetStatus()})
 		return
 	}
-	httputil.Success(c, gin.H{"message": "Cloudflare Origin CA certificate installed"})
+	httputil.Success(c, h.ipv6Mgr.GetStatus())
+}
+
+// DeleteOriginCert handles DELETE /api/network/ipv6/cert.
+func (h *NetworkHandler) DeleteOriginCert(c *gin.Context) {
+	if !requireNetworkLinux(c) {
+		return
+	}
+	if err := h.ipv6Mgr.RemoveOriginCert(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "error": err.Error(), "data": h.ipv6Mgr.GetStatus()})
+		return
+	}
+	httputil.Success(c, h.ipv6Mgr.GetStatus())
 }
 
 // GetWANStatus handles GET /api/network/wan/status (read-only Cellular/SIM scaffolding).

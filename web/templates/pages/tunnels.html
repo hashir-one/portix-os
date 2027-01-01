@@ -206,7 +206,41 @@
                     <div class="card-body">
                         <div id="ipv6SummaryLine" style="font-size:0.86rem; color:var(--text-secondary);">Detecting WAN IPv6 capability&hellip;</div>
                         <div id="ipv6MetaLine" style="font-size:0.76rem; color:var(--text-muted); margin-top:4px;"></div>
-                        <div id="ipv6OptInPanel" style="display:none; margin-top:14px; padding:12px; border:1px solid var(--border-color); border-radius:10px; background:var(--glass-subcard);">
+                        <div id="ipv6ErrorBanner" style="display:none; margin-top:10px; padding:10px 12px; border-radius:8px; border:1px solid rgba(244,63,94,0.4); background:rgba(244,63,94,0.1); color:#fda4af; font-size:0.78rem; word-break:break-word;"></div>
+
+                        <!-- Always-accessible TLS / Origin CA Cert section (can pre-upload before enabling Direct IPv6) -->
+                        <div style="margin-top:12px; padding:10px 12px; border:1px solid var(--border-color); border-radius:10px; background:var(--glass-subcard);">
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                                <div style="min-width:0;">
+                                    <div style="font-size:0.82rem; font-weight:600;">TLS Certificate: <span id="ipv6CertState" style="color:var(--text-accent);">Self-signed</span></div>
+                                    <div id="ipv6CertMeta" style="font-size:0.74rem; color:var(--text-muted); margin-top:2px;">Use Cloudflare SSL <strong>Full</strong> with self-signed, or install an Origin CA cert for <strong>Full (Strict)</strong>.</div>
+                                </div>
+                                <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                                    <button type="button" class="btn btn-ghost btn-sm" onclick="toggleOriginCertBox()">Manage Cert</button>
+                                    <button type="button" class="btn btn-danger btn-sm" id="ipv6RemoveCertBtn" style="display:none;" onclick="removeOriginCert()">Remove Cert</button>
+                                </div>
+                            </div>
+                            <div id="ipv6CertBox" style="display:none; margin-top:12px; padding-top:12px; border-top:1px solid var(--border-color);">
+                                <p style="font-size:0.76rem; color:var(--text-muted); margin:0 0 8px 0;">Paste or load a free 15-year Cloudflare Origin CA certificate &amp; private key (<code>SSL/TLS → Origin Server</code>). Private key is stored <code>0600</code> and never displayed again. Validates with <code>nginx -t</code> before replacing.</p>
+                                <div class="form-group">
+                                    <label style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                        <span>Certificate PEM</span>
+                                        <input type="file" accept=".pem,.crt,.cer,.txt" onchange="loadPEMFile(this, 'ipv6CertPem')" style="font-size:0.72rem; max-width:200px;">
+                                    </label>
+                                    <textarea class="form-control mono" id="ipv6CertPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+                                </div>
+                                <div class="form-group">
+                                    <label style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                                        <span>Private Key PEM</span>
+                                        <input type="file" accept=".pem,.key,.txt" onchange="loadPEMFile(this, 'ipv6KeyPem')" style="font-size:0.72rem; max-width:200px;">
+                                    </label>
+                                    <textarea class="form-control mono" id="ipv6KeyPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN PRIVATE KEY-----"></textarea>
+                                </div>
+                                <button type="button" class="btn btn-primary btn-sm" id="ipv6SaveCertBtn" onclick="saveOriginCert()">Validate &amp; Save Origin CA Cert</button>
+                            </div>
+                        </div>
+
+                        <div id="ipv6OptInPanel" style="display:none; margin-top:12px; padding:12px; border:1px solid var(--border-color); border-radius:10px; background:var(--glass-subcard);">
                             <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
                                 <strong style="font-size:0.85rem;">Select app hostnames for Direct IPv6 (Cloudflare Proxied)</strong>
                                 <label style="font-size:0.78rem; color:var(--text-muted); display:flex; align-items:center; gap:6px; cursor:pointer;">
@@ -216,13 +250,6 @@
                             <div id="ipv6HostsList" style="display:grid; gap:6px; margin-bottom:12px;"></div>
                             <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
                                 <button type="button" class="btn btn-primary btn-sm" id="ipv6ApplyBtn" onclick="applyIPv6Config()">Enable Direct IPv6</button>
-                                <button type="button" class="btn btn-ghost btn-sm" onclick="toggleOriginCertBox()">Origin CA Cert (<span id="ipv6CertState">Self-signed</span>)</button>
-                            </div>
-                            <div id="ipv6CertBox" style="display:none; margin-top:12px; padding-top:12px; border-top:1px solid var(--border-color);">
-                                <p style="font-size:0.76rem; color:var(--text-muted); margin:0 0 8px 0;">Optional: paste a free 15-year Cloudflare Origin CA certificate &amp; private key to use <strong>Full (Strict)</strong> SSL mode. Private key is stored <code>0600</code> and never displayed again.</p>
-                                <div class="form-group"><label>Certificate PEM</label><textarea class="form-control mono" id="ipv6CertPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN CERTIFICATE-----"></textarea></div>
-                                <div class="form-group"><label>Private Key PEM</label><textarea class="form-control mono" id="ipv6KeyPem" rows="4" style="font-size:0.74rem;" placeholder="-----BEGIN PRIVATE KEY-----"></textarea></div>
-                                <button type="button" class="btn btn-ghost btn-sm" onclick="saveOriginCert()">Save Origin CA Cert</button>
                             </div>
                         </div>
                         <div id="ipv6RotationsBox" style="display:none; margin-top:10px; font-size:0.74rem; color:var(--text-muted);"></div>
@@ -591,9 +618,10 @@
 
             body.innerHTML = data.data.map(r => {
                 const dSafe = escHtml(r.domain);
+                const v6Badge = r.ipv6_direct ? ' <span class="badge badge-success" style="font-size:0.65rem; margin-left:4px;">Direct IPv6</span>' : '';
                 return `
                 <tr>
-                    <td><span class="domain">${dSafe}</span></td>
+                    <td><span class="domain">${dSafe}</span>${v6Badge}</td>
                     <td><span class="target">${escHtml(r.target)}</span></td>
                     <td><span class="badge badge-info">${escHtml(r.app_type)}</span></td>
                     <td><span class="badge ${r.enabled ? 'badge-success' : 'badge-danger'}">${r.enabled ? 'Active' : 'Disabled'}</span></td>
@@ -941,6 +969,9 @@
             const revertBtn = document.getElementById('ipv6RevertBtn');
             const applyBtn = document.getElementById('ipv6ApplyBtn');
             const certState = document.getElementById('ipv6CertState');
+            const certMeta = document.getElementById('ipv6CertMeta');
+            const rmCertBtn = document.getElementById('ipv6RemoveCertBtn');
+            const errBanner = document.getElementById('ipv6ErrorBanner');
             const rotBox = document.getElementById('ipv6RotationsBox');
 
             const labels = {
@@ -956,7 +987,27 @@
             badge.className = cls;
             badge.textContent = lbl;
             revertBtn.style.display = d.enabled ? 'inline-flex' : 'none';
-            certState.textContent = d.has_origin_cert ? 'Origin CA installed' : 'Self-signed';
+            const ci = d.cert_info || {};
+            if (d.has_origin_cert) {
+                const sans = (ci.dns_names && ci.dns_names.length) ? ci.dns_names.slice(0, 3).join(', ') : (ci.common_name || 'Origin CA');
+                certState.textContent = ci.expired ? 'Origin CA (EXPIRED!)' : 'Origin CA Installed';
+                certState.style.color = ci.expired ? '#fda4af' : '#34d399';
+                certMeta.innerHTML = `${escHtml(sans)}${ci.expires_at ? ' &middot; expires ' + escHtml(ci.expires_at) : ''} &middot; Ready for Cloudflare <strong>Full (Strict)</strong>.`;
+                if (rmCertBtn) rmCertBtn.style.display = 'inline-flex';
+            } else {
+                certState.textContent = 'Self-signed (fallback)';
+                certState.style.color = '#fbbf24';
+                certMeta.innerHTML = 'Works with Cloudflare <strong>Full</strong> mode. Upload a free 15-year Origin CA cert for <strong>Full (Strict)</strong>.';
+                if (rmCertBtn) rmCertBtn.style.display = 'none';
+            }
+            if (errBanner) {
+                if (d.last_error && d.state !== 'ready_unblocked') {
+                    errBanner.textContent = d.last_error;
+                    errBanner.style.display = 'block';
+                } else {
+                    errBanner.style.display = 'none';
+                }
+            }
 
             if (d.state === 'no_ipv6') {
                 summary.textContent = 'No public global IPv6 address detected on this network — Cloudflare Tunnel handles all traffic automatically.';
@@ -1058,19 +1109,44 @@
             else showToast(res.error || 'Revert failed', 'error');
         }
 
+        function loadPEMFile(input, targetId) {
+            const f = input && input.files && input.files[0];
+            if (!f) return;
+            const reader = new FileReader();
+            reader.onload = () => {
+                document.getElementById(targetId).value = String(reader.result || '').trim();
+                showToast('Loaded ' + f.name, 'info');
+            };
+            reader.readAsText(f);
+        }
+
         async function saveOriginCert() {
             const cert_pem = document.getElementById('ipv6CertPem').value.trim();
             const key_pem = document.getElementById('ipv6KeyPem').value.trim();
-            if (!cert_pem || !key_pem) { showToast('Paste both Certificate and Private Key PEM', 'error'); return; }
+            if (!cert_pem || !key_pem) { showToast('Paste or load both Certificate and Private Key PEM', 'error'); return; }
+            const btn = document.getElementById('ipv6SaveCertBtn');
+            btn.disabled = true; btn.textContent = 'Validating…';
             const res = await API.post('/network/ipv6/cert', { cert_pem, key_pem });
+            btn.disabled = false; btn.textContent = 'Validate & Save Origin CA Cert';
+            if (res.data) renderIPv6Status(res.data);
             if (res.success) {
+                document.getElementById('ipv6CertPem').value = '';
                 document.getElementById('ipv6KeyPem').value = '';
                 document.getElementById('ipv6CertBox').style.display = 'none';
-                showToast('Origin CA certificate saved', 'success');
-                loadIPv6Status();
+                showToast('Origin CA certificate validated & installed', 'success');
             } else {
                 showToast(res.error || 'Invalid certificate/key pair', 'error');
+                const errBanner = document.getElementById('ipv6ErrorBanner');
+                if (errBanner && res.error) { errBanner.textContent = res.error; errBanner.style.display = 'block'; }
             }
+        }
+
+        async function removeOriginCert() {
+            if (!confirm('Remove installed Origin CA certificate and fall back to self-signed?')) return;
+            const res = await API.delete('/network/ipv6/cert');
+            if (res.data) renderIPv6Status(res.data);
+            if (res.success) showToast('Origin CA certificate removed (using self-signed fallback)', 'success');
+            else showToast(res.error || 'Failed to remove certificate', 'error');
         }
 
         async function loadWANStatus() {

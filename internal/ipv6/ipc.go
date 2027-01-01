@@ -146,6 +146,7 @@ func (m *Manager) handleIPCConn(conn net.Conn) {
 	}
 
 	_ = m.WriteStatusFile()
+	log.Printf("[ipv6-ipc] action=%s ok=%v err=%v", req.Action, opErr == nil, opErr)
 	resp := ipcResponse{OK: opErr == nil, Snapshot: m.Snapshot()}
 	if opErr != nil {
 		resp.Error = opErr.Error()

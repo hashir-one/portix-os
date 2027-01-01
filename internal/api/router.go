@@ -268,6 +268,7 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.PUT("/network/ipv6/config", netHandler.ConfigureIPv6)
 		protectedAPI.POST("/network/ipv6/revert", netHandler.RevertIPv6)
 		protectedAPI.POST("/network/ipv6/cert", netHandler.SaveOriginCert)
+		protectedAPI.DELETE("/network/ipv6/cert", netHandler.DeleteOriginCert)
 		protectedAPI.GET("/network/wan/status", netHandler.GetWANStatus)
 		protectedAPI.PUT("/network/wan/config", netHandler.UpdateWANConfig)
 

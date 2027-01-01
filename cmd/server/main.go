@@ -102,6 +102,12 @@ func main() {
 		log.Println("Tunnel manager initialized (Cloudflare not configured)")
 	}
 
+	// Initialize single IPv6 manager BEFORE SetupRouter so Web UI, watcher, and HUD IPC share one instance.
+	var ipv6Mgr *ipv6.Manager
+	if cfg.Mode != config.ModeAndroid {
+		ipv6Mgr = ipv6.Init(tunnelMgr)
+	}
+
 	// Setup router (web assets are embedded via web.FS inside the router)
 	router, tunnelHandler := api.SetupRouter(cfg, tunnelMgr)
 
@@ -123,8 +129,7 @@ func main() {
 	tunnelHandler.SetWatchdog(watchdog)
 
 	// Start lightweight 15s local IPv6 watcher on Linux hosts (zero DNS writes when disabled / IPv4-only).
-	if cfg.Mode != config.ModeAndroid {
-		ipv6Mgr := ipv6.Init(tunnelMgr)
+	if ipv6Mgr != nil {
 		ipv6Mgr.StartWatcher()
 		defer ipv6Mgr.Stop()
 		log.Println("IPv6 capability watcher initialized (default: tunnel-only)")

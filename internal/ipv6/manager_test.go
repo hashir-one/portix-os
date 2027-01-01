@@ -50,7 +50,7 @@ func TestRenderNginxEdgeConfigSecurityAndRoutes(t *testing.T) {
 		{Domain: "panel.hashir.one", Port: 8443, Eligible: false, IPv6Direct: true}, // must be ignored!
 		{Domain: "off.hashir.one", Port: 8083, Eligible: true, IPv6Direct: false},
 	}
-	conf, err := RenderNginxEdgeConfig(hosts, []string{"2400:cb00::/32"}, "/etc/portix/c.pem", "/etc/portix/k.pem")
+	conf, err := RenderNginxEdgeConfig(hosts, []string{"2400:cb00::/32"}, "/etc/portix/c.pem", "/etc/portix/k.pem", true, true)
 	if err != nil {
 		t.Fatalf("RenderNginxEdgeConfig failed: %v", err)
 	}
@@ -62,6 +62,121 @@ func TestRenderNginxEdgeConfigSecurityAndRoutes(t *testing.T) {
 	}
 	if strings.Contains(conf, "panel.hashir.one") || strings.Contains(conf, "off.hashir.one") {
 		t.Fatalf("unexpected panel or disabled route leaked into edge config:\n%s", conf)
+	}
+}
+
+func TestRenderNginxEdgeConfigSkipsExistingDefault80(t *testing.T) {
+	tmp := t.TempDir()
+	defConf := filepath.Join(tmp, "default.conf")
+	_ = os.WriteFile(defConf, []byte("server {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n}\n"), 0644)
+
+	has80, has443 := detectExistingIPv6Defaults([]string{tmp}, filepath.Join(tmp, "portix-ipv6-edge.conf"))
+	if !has80 || has443 {
+		t.Fatalf("expected has80=true has443=false, got %v %v", has80, has443)
+	}
+	hosts := []HostnameStatus{{Domain: "wp.hashir.one", Port: 8081, Eligible: true, IPv6Direct: true}}
+	conf, err := RenderNginxEdgeConfig(hosts, []string{"2400:cb00::/32"}, "/etc/portix/c.pem", "/etc/portix/k.pem", !has80, !has443)
+	if err != nil {
+		t.Fatalf("render failed: %v", err)
+	}
+	if strings.Contains(conf, "listen [::]:80 default_server;") {
+		t.Fatalf("must not emit duplicate [::]:80 default_server:\n%s", conf)
+	}
+	if !strings.Contains(conf, "listen [::]:443 ssl default_server;") || !strings.Contains(conf, "server_name wp.hashir.one;") {
+		t.Fatalf("expected [::]:443 default_server and wp.hashir.one block:\n%s", conf)
+	}
+}
+
+func TestConfigureTransactionalNginxFailNeverMutatesDNS(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "panel.db")
+	if err := database.Init(dbPath); err != nil {
+		t.Fatalf("db init: %v", err)
+	}
+	defer database.Close()
+
+	_, _ = database.DB().Exec(`UPDATE cloudflare_config SET api_token='tok', account_id='acc', zone_id='zone', zone_name='hashir.one', tunnel_apps_id='tun123', panel_domain='panel.hashir.one' WHERE id=1`)
+	_, _ = database.DB().Exec(`INSERT INTO tunnel_ingress_rules (domain, target, app_type, enabled) VALUES ('wp.hashir.one','http://127.0.0.1:8081','docker',1)`)
+
+	dnsMutated := false
+	cfSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" || r.Method == "PUT" || r.Method == "DELETE" {
+			dnsMutated = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{"success": true, "result": []tunnel.DNSRecord{}})
+	}))
+	defer cfSrv.Close()
+
+	mgr := NewManager(nil)
+	mgr.enabledFlagPath = filepath.Join(tmp, "enabled")
+	mgr.probeFlagPath = filepath.Join(tmp, "probe.active")
+	mgr.cfCIDRsPath = filepath.Join(tmp, "cf-ips-v6.conf")
+	mgr.edgeConfPath = filepath.Join(tmp, "edge.conf")
+	mgr.originCertPath = filepath.Join(tmp, "origin.crt")
+	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
+	mgr.selfCertPath = filepath.Join(tmp, "self.crt")
+	mgr.selfKeyPath = filepath.Join(tmp, "self.key")
+	mgr.nginxScanDirs = []string{tmp}
+	mgr.statusFilePath = filepath.Join(tmp, "network-status.json")
+	mgr.ipcSocketPath = ""
+	mgr.state = StateReadyUnblocked
+	mgr.detectIPv6Func = func() (string, string, string) { return "wlan0", "2409:40f3:147b:8bb6::1", "2409:40f3:147b:8bb6::/64" }
+	mgr.fetchCFCIDRs = func() ([]string, error) { return []string{"2400:cb00::/32"}, nil }
+	mgr.runCmd = func(name string, args ...string) (string, error) {
+		if name == "nginx" && len(args) > 0 && args[0] == "-t" {
+			return "nginx: [emerg] duplicate default server", fmt.Errorf("exit 1")
+		}
+		return "ok", nil
+	}
+	mgr.cfClientFunc = func() (*tunnel.CloudflareClient, string, string, string) {
+		c := tunnel.NewCloudflareClient("tok", "acc", "zone", "hashir.one")
+		c.SetBaseURLForTest(cfSrv.URL)
+		return c, "hashir.one", "tun123", "panel.hashir.one"
+	}
+
+	if _, err := mgr.Configure(true, []string{"wp.hashir.one"}); err == nil {
+		t.Fatalf("expected Configure to fail when nginx -t fails")
+	}
+	if dnsMutated {
+		t.Fatalf("Configure mutated Cloudflare DNS even though nginx -t failed!")
+	}
+	if mgr.isEnabled() {
+		t.Fatalf("ipv6_direct_enabled must stay false after nginx -t rollback")
+	}
+}
+
+func TestSaveAndRemoveOriginCertMetadata(t *testing.T) {
+	tmp := t.TempDir()
+	crt := filepath.Join(tmp, "self.crt")
+	key := filepath.Join(tmp, "self.key")
+	if err := generateSelfSignedCert(crt, key); err != nil {
+		t.Fatalf("gen cert: %v", err)
+	}
+	cBytes, _ := os.ReadFile(crt)
+	kBytes, _ := os.ReadFile(key)
+
+	mgr := NewManager(nil)
+	mgr.originCertPath = filepath.Join(tmp, "origin.crt")
+	mgr.originKeyPath = filepath.Join(tmp, "origin.key")
+	mgr.selfCertPath = crt
+	mgr.selfKeyPath = key
+	mgr.statusFilePath = filepath.Join(tmp, "status.json")
+	mgr.ipcSocketPath = ""
+
+	if err := mgr.SaveOriginCert(string(cBytes), string(kBytes)); err != nil {
+		t.Fatalf("SaveOriginCert failed: %v", err)
+	}
+	ci := mgr.readCertInfo()
+	if !ci.Installed || ci.SelfSigned || ci.ExpiresAt == "" || ci.Expired {
+		t.Fatalf("unexpected CertInfo after install: %#v", ci)
+	}
+	if err := mgr.RemoveOriginCert(); err != nil {
+		t.Fatalf("RemoveOriginCert failed: %v", err)
+	}
+	ci2 := mgr.readCertInfo()
+	if ci2.Installed || !ci2.SelfSigned {
+		t.Fatalf("expected fallback to self-signed after remove: %#v", ci2)
 	}
 }
 

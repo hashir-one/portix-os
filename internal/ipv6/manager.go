@@ -74,6 +74,17 @@ type HostnameStatus struct {
 	IPv6LastIP  string `json:"ipv6_last_ip"`
 }
 
+// CertInfo describes non-secret metadata for the active IPv6 TLS certificate.
+type CertInfo struct {
+	Installed  bool     `json:"installed"`
+	SelfSigned bool     `json:"self_signed"`
+	CommonName string   `json:"common_name"`
+	DNSNames   []string `json:"dns_names"`
+	Issuer     string   `json:"issuer"`
+	ExpiresAt  string   `json:"expires_at"`
+	Expired    bool     `json:"expired"`
+}
+
 // Status is returned by GET /api/network/ipv6/status.
 type Status struct {
 	State          string           `json:"state"`
@@ -86,6 +97,7 @@ type Status struct {
 	LastSyncAt     string           `json:"last_sync_at"`
 	LastError      string           `json:"last_error"`
 	HasOriginCert  bool             `json:"has_origin_cert"`
+	CertInfo       CertInfo         `json:"cert_info"`
 	CFConfigured   bool             `json:"cf_configured"`
 	ZoneName       string           `json:"zone_name"`
 	CFCIDRsCount   int              `json:"cf_cidrs_count"`
@@ -114,6 +126,7 @@ type Manager struct {
 	selfKeyPath      string
 	firewallBin      string
 
+	nginxScanDirs    []string
 	statusFilePath   string
 	ipcSocketPath    string
 	ipcListener      net.Listener
@@ -148,13 +161,15 @@ var (
 	defaultMgr   *Manager
 )
 
-// Init initializes and returns the singleton IPv6 manager.
+// Init initializes and returns the singleton IPv6 manager (idempotent — never replaces an existing instance).
 func Init(tm *tunnel.Manager) *Manager {
-	m := NewManager(tm)
 	defaultMgrMu.Lock()
-	defaultMgr = m
-	defaultMgrMu.Unlock()
-	return m
+	defer defaultMgrMu.Unlock()
+	if defaultMgr != nil {
+		return defaultMgr
+	}
+	defaultMgr = NewManager(tm)
+	return defaultMgr
 }
 
 // Get returns the singleton IPv6 manager (initializing lazily if needed).
@@ -182,6 +197,7 @@ func NewManager(tm *tunnel.Manager) *Manager {
 		selfCertPath:    defaultSelfCert,
 		selfKeyPath:     defaultSelfKey,
 		firewallBin:     defaultFirewallBin,
+		nginxScanDirs:   []string{"/etc/nginx/http.d", "/etc/nginx/sites-enabled"},
 		statusFilePath:  DefaultStatusFile,
 		ipcSocketPath:   DefaultSocketPath,
 		state:           StateNoIPv6,
@@ -587,18 +603,27 @@ func generateSelfSignedCert(certPath, keyPath string) error {
 }
 
 // SaveOriginCert validates and installs a user-provided Cloudflare Origin CA cert/key (for Full Strict TLS).
+// Rolls back cert/key files if Nginx rejects the updated config.
 func (m *Manager) SaveOriginCert(certPEM, keyPEM string) error {
 	certPEM = strings.TrimSpace(certPEM)
 	keyPEM = strings.TrimSpace(keyPEM)
 	if certPEM == "" || keyPEM == "" {
 		return fmt.Errorf("both certificate and private key PEM are required")
 	}
-	if _, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM)); err != nil {
+	pair, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
+	if err != nil {
 		return fmt.Errorf("invalid TLS certificate/key pair: %w", err)
+	}
+	if len(pair.Certificate) > 0 {
+		if leaf, err := x509.ParseCertificate(pair.Certificate[0]); err == nil && time.Now().After(leaf.NotAfter) {
+			return fmt.Errorf("certificate expired on %s", leaf.NotAfter.Format("2006-01-02"))
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(m.originCertPath), 0755); err != nil {
 		return err
 	}
+	prevCert, hadCert := os.ReadFile(m.originCertPath)
+	prevKey, hadKey := os.ReadFile(m.originKeyPath)
 	if err := os.WriteFile(m.originCertPath, []byte(certPEM+"\n"), 0644); err != nil {
 		return err
 	}
@@ -608,9 +633,71 @@ func (m *Manager) SaveOriginCert(certPEM, keyPEM string) error {
 	m.opMu.Lock()
 	defer m.opMu.Unlock()
 	if m.isEnabled() {
-		return m.syncNginxEdgeLocked()
+		if err := m.syncNginxEdgeLocked(nil, false); err != nil {
+			if hadCert == nil {
+				_ = os.WriteFile(m.originCertPath, prevCert, 0644)
+			} else {
+				_ = os.Remove(m.originCertPath)
+			}
+			if hadKey == nil {
+				_ = os.WriteFile(m.originKeyPath, prevKey, 0600)
+			} else {
+				_ = os.Remove(m.originKeyPath)
+			}
+			return err
+		}
 	}
+	_ = m.WriteStatusFile()
 	return nil
+}
+
+// RemoveOriginCert removes a custom Origin CA cert/key and falls back cleanly to the self-signed cert.
+func (m *Manager) RemoveOriginCert() error {
+	_ = os.Remove(m.originCertPath)
+	_ = os.Remove(m.originKeyPath)
+	m.opMu.Lock()
+	defer m.opMu.Unlock()
+	if m.isEnabled() {
+		if err := m.syncNginxEdgeLocked(nil, false); err != nil {
+			return err
+		}
+	}
+	_ = m.WriteStatusFile()
+	return nil
+}
+
+func (m *Manager) readCertInfo() CertInfo {
+	if m.hasOriginCert() {
+		return parseCertInfoFile(m.originCertPath, true, false)
+	}
+	if st, err := os.Stat(m.selfCertPath); err == nil && !st.IsDir() {
+		return parseCertInfoFile(m.selfCertPath, false, true)
+	}
+	return CertInfo{Installed: false, SelfSigned: true, DNSNames: []string{}}
+}
+
+func parseCertInfoFile(path string, installed, selfSigned bool) CertInfo {
+	ci := CertInfo{Installed: installed, SelfSigned: selfSigned, DNSNames: []string{}}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ci
+	}
+	block, _ := pem.Decode(b)
+	if block == nil {
+		return ci
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return ci
+	}
+	ci.CommonName = cert.Subject.CommonName
+	if len(cert.DNSNames) > 0 {
+		ci.DNSNames = append([]string(nil), cert.DNSNames...)
+	}
+	ci.Issuer = cert.Issuer.CommonName
+	ci.ExpiresAt = cert.NotAfter.Format("2006-01-02")
+	ci.Expired = time.Now().After(cert.NotAfter)
+	return ci
 }
 
 func (m *Manager) hasOriginCert() bool {
@@ -668,9 +755,46 @@ func (m *Manager) listHostnames(panelDomain string) []HostnameStatus {
 	return list
 }
 
+// detectExistingIPv6Defaults checks existing Nginx configs (excluding skipPath) for [::]:80 or [::]:443 default_server.
+// Prevents Alpine's stock /etc/nginx/http.d/default.conf from colliding with portix-ipv6-edge.conf.
+func detectExistingIPv6Defaults(dirs []string, skipPath string) (has80, has443 bool) {
+	skipClean := filepath.Clean(skipPath)
+	for _, dir := range dirs {
+		matches, err := filepath.Glob(filepath.Join(dir, "*.conf"))
+		if err != nil {
+			continue
+		}
+		for _, p := range matches {
+			if filepath.Clean(p) == skipClean {
+				continue
+			}
+			b, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			for _, raw := range strings.Split(string(b), "\n") {
+				ln := strings.TrimSpace(raw)
+				if ln == "" || strings.HasPrefix(ln, "#") {
+					continue
+				}
+				low := strings.ToLower(ln)
+				if strings.HasPrefix(low, "listen ") && strings.Contains(low, "default_server") && strings.Contains(low, "[::]:") {
+					if strings.Contains(low, "[::]:80") {
+						has80 = true
+					}
+					if strings.Contains(low, "[::]:443") {
+						has443 = true
+					}
+				}
+			}
+		}
+	}
+	return has80, has443
+}
+
 // RenderNginxEdgeConfig builds the dual-stack Nginx front-door config for opted-in hostnames only.
-// Includes default_server returning 444 so scanners hitting raw IPv6 get dropped silently.
-func RenderNginxEdgeConfig(hosts []HostnameStatus, cfCIDRs []string, certPath, keyPath string) (string, error) {
+// Only emits default_server on [::]:80 or [::]:443 when no other Nginx config already owns it.
+func RenderNginxEdgeConfig(hosts []HostnameStatus, cfCIDRs []string, certPath, keyPath string, emitDefault80, emitDefault443 bool) (string, error) {
 	var b strings.Builder
 	b.WriteString("# Portix managed — optional Direct IPv6 front-door (Cloudflare Proxied only)\n")
 	if len(cfCIDRs) > 0 {
@@ -679,14 +803,21 @@ func RenderNginxEdgeConfig(hosts []HostnameStatus, cfCIDRs []string, certPath, k
 		}
 		b.WriteString("real_ip_header CF-Connecting-IP;\n")
 	}
-	b.WriteString("\nserver {\n")
-	b.WriteString("    listen [::]:80 default_server;\n")
-	b.WriteString("    listen [::]:443 ssl default_server;\n")
-	b.WriteString("    server_name _;\n")
-	fmt.Fprintf(&b, "    ssl_certificate %s;\n", certPath)
-	fmt.Fprintf(&b, "    ssl_certificate_key %s;\n", keyPath)
-	b.WriteString("    return 444;\n")
-	b.WriteString("}\n")
+	if emitDefault80 || emitDefault443 {
+		b.WriteString("\nserver {\n")
+		if emitDefault80 {
+			b.WriteString("    listen [::]:80 default_server;\n")
+		}
+		if emitDefault443 {
+			b.WriteString("    listen [::]:443 ssl default_server;\n")
+			fmt.Fprintf(&b, "    ssl_certificate %s;\n", certPath)
+			fmt.Fprintf(&b, "    ssl_certificate_key %s;\n", keyPath)
+			b.WriteString("    ssl_protocols TLSv1.2 TLSv1.3;\n")
+		}
+		b.WriteString("    server_name _;\n")
+		b.WriteString("    return 444;\n")
+		b.WriteString("}\n")
+	}
 
 	for _, h := range hosts {
 		if !h.IPv6Direct || !h.Eligible {
@@ -704,6 +835,8 @@ func RenderNginxEdgeConfig(hosts []HostnameStatus, cfCIDRs []string, certPath, k
 		fmt.Fprintf(&b, "    server_name %s;\n", h.Domain)
 		fmt.Fprintf(&b, "    ssl_certificate %s;\n", certPath)
 		fmt.Fprintf(&b, "    ssl_certificate_key %s;\n", keyPath)
+		b.WriteString("    ssl_protocols TLSv1.2 TLSv1.3;\n")
+		b.WriteString("    ssl_prefer_server_ciphers on;\n")
 		b.WriteString("    client_max_body_size 100M;\n")
 		b.WriteString("    location / {\n")
 		fmt.Fprintf(&b, "        proxy_pass http://127.0.0.1:%d;\n", h.Port)
@@ -721,9 +854,14 @@ func RenderNginxEdgeConfig(hosts []HostnameStatus, cfCIDRs []string, certPath, k
 	return b.String(), nil
 }
 
-func (m *Manager) syncNginxEdgeLocked() error {
-	_, _, _, panelDomain := m.cfClientFunc()
-	hosts := m.listHostnames(panelDomain)
+// syncNginxEdgeLocked writes & validates portix-ipv6-edge.conf.
+// When overrideHosts is non-nil (and forceWrite is true), uses overrideHosts before DB/DNS flips (transactional apply).
+func (m *Manager) syncNginxEdgeLocked(overrideHosts []HostnameStatus, forceWrite bool) error {
+	hosts := overrideHosts
+	if hosts == nil {
+		_, _, _, panelDomain := m.cfClientFunc()
+		hosts = m.listHostnames(panelDomain)
+	}
 	hasAny := false
 	for _, h := range hosts {
 		if h.IPv6Direct && h.Eligible {
@@ -731,7 +869,7 @@ func (m *Manager) syncNginxEdgeLocked() error {
 			break
 		}
 	}
-	if !m.isEnabled() || !hasAny {
+	if (!forceWrite && !m.isEnabled()) || !hasAny {
 		if err := os.Remove(m.edgeConfPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -744,8 +882,10 @@ func (m *Manager) syncNginxEdgeLocked() error {
 	}
 	m.mu.RLock()
 	cidrs := append([]string(nil), m.cfCIDRs...)
+	scanDirs := append([]string(nil), m.nginxScanDirs...)
 	m.mu.RUnlock()
-	conf, err := RenderNginxEdgeConfig(hosts, cidrs, certPath, keyPath)
+	has80, has443 := detectExistingIPv6Defaults(scanDirs, m.edgeConfPath)
+	conf, err := RenderNginxEdgeConfig(hosts, cidrs, certPath, keyPath, !has80, !has443)
 	if err != nil {
 		return err
 	}
@@ -765,7 +905,12 @@ func (m *Manager) syncNginxEdgeLocked() error {
 		return fmt.Errorf("nginx -t failed (rolled back): %s", out)
 	}
 	if out, err := m.runCmd("nginx", "-s", "reload"); err != nil {
-		return fmt.Errorf("nginx reload failed: %s", out)
+		if hadPrev == nil {
+			_ = os.WriteFile(m.edgeConfPath, prev, 0644)
+		} else {
+			_ = os.Remove(m.edgeConfPath)
+		}
+		return fmt.Errorf("nginx reload failed (rolled back): %s", out)
 	}
 	return nil
 }
@@ -811,6 +956,7 @@ func (m *Manager) GetStatus() Status {
 		LastSyncAt:     lastSync,
 		LastError:      lastErr,
 		HasOriginCert:  m.hasOriginCert(),
+		CertInfo:       m.readCertInfo(),
 		CFConfigured:   cf != nil && zoneName != "",
 		ZoneName:       zoneName,
 		CFCIDRsCount:   cidrsCnt,
@@ -1004,6 +1150,32 @@ func (m *Manager) Configure(enabled bool, domains []string) (Status, error) {
 
 	db := database.DB()
 	hosts := m.listHostnames(panelDomain)
+	candidateHosts := make([]HostnameStatus, len(hosts))
+	eligibleSelected := 0
+	for i, h := range hosts {
+		candidateHosts[i] = h
+		want := selected[strings.ToLower(h.Domain)] && h.Eligible
+		candidateHosts[i].IPv6Direct = want
+		if want {
+			eligibleSelected++
+		}
+	}
+	if eligibleSelected == 0 {
+		return m.GetStatus(), fmt.Errorf("no eligible app hostnames matched (panel domain and SSH remain tunnel-only)")
+	}
+
+	// Transactional step 1: validate & reload Nginx front-door BEFORE switching any Cloudflare DNS records!
+	prevEdge, hadPrevEdge := os.ReadFile(m.edgeConfPath)
+	if err := m.syncNginxEdgeLocked(candidateHosts, true); err != nil {
+		m.mu.Lock()
+		m.lastError = err.Error()
+		m.mu.Unlock()
+		setSettingVal("ipv6_last_error", err.Error())
+		_ = m.WriteStatusFile()
+		return m.GetStatus(), err
+	}
+
+	// Transactional step 2: flip selected hostnames to proxied AAAA (and revert unselected ones to tunnel CNAME).
 	changed := 0
 	for _, h := range hosts {
 		low := strings.ToLower(h.Domain)
@@ -1012,6 +1184,15 @@ func (m *Manager) Configure(enabled bool, domains []string) (Status, error) {
 				continue
 			}
 			if _, err := cf.UpsertAAAARecord(h.Domain, ipv6, true, true); err != nil {
+				if changed == 0 {
+					// Restore previous Nginx edge config if zero DNS records were modified.
+					if hadPrevEdge == nil {
+						_ = os.WriteFile(m.edgeConfPath, prevEdge, 0644)
+					} else {
+						_ = os.Remove(m.edgeConfPath)
+					}
+					_, _ = m.runCmd("nginx", "-s", "reload")
+				}
 				return m.GetStatus(), fmt.Errorf("%s: %w", h.Domain, err)
 			}
 			_, _ = db.Exec("UPDATE tunnel_ingress_rules SET ipv6_direct = 1, ipv6_last_ip = ? WHERE domain = ?", ipv6, h.Domain)
@@ -1020,9 +1201,6 @@ func (m *Manager) Configure(enabled bool, domains []string) (Status, error) {
 			_, _ = cf.RevertToTunnelCNAME(h.Domain, appsTunnelID, h.IPv6LastIP)
 			_, _ = db.Exec("UPDATE tunnel_ingress_rules SET ipv6_direct = 0, ipv6_last_ip = '' WHERE domain = ?", h.Domain)
 		}
-	}
-	if changed == 0 {
-		return m.GetStatus(), fmt.Errorf("no eligible app hostnames matched (panel domain and SSH remain tunnel-only)")
 	}
 
 	setSettingVal("ipv6_direct_enabled", "true")
@@ -1040,9 +1218,6 @@ func (m *Manager) Configure(enabled bool, domains []string) (Status, error) {
 
 	_ = os.MkdirAll(filepath.Dir(m.enabledFlagPath), 0755)
 	_ = os.WriteFile(m.enabledFlagPath, []byte(nowStr+"\n"), 0644)
-	if err := m.syncNginxEdgeLocked(); err != nil {
-		return m.GetStatus(), err
-	}
 	m.applyFirewall()
 	m.setState(StateActive, "")
 	return m.GetStatus(), nil
@@ -1073,7 +1248,7 @@ func (m *Manager) revertAllLocked(reason string) (Status, error) {
 	}
 	setSettingVal("ipv6_direct_enabled", "false")
 	_ = os.Remove(m.enabledFlagPath)
-	_ = m.syncNginxEdgeLocked()
+	_ = m.syncNginxEdgeLocked(nil, false)
 	m.applyFirewall()
 	nextState := StateNoIPv6
 	if _, v6, _ := m.detectIPv6Func(); v6 != "" {
@@ -1089,6 +1264,19 @@ func (m *Manager) revertAllLocked(reason string) (Status, error) {
 // StartWatcher runs a lightweight 15s local netlink loop (zero DNS calls on IPv4-only home modems)
 // and publishes local non-secret status + a root-only Unix IPC socket for portixos-ui.
 func (m *Manager) StartWatcher() {
+	// Self-heal missing edge config after upgrades (e.g. v1.1.11 duplicate default_server rollback).
+	if m.isEnabled() {
+		if _, err := os.Stat(m.edgeConfPath); os.IsNotExist(err) {
+			m.opMu.Lock()
+			if err := m.syncNginxEdgeLocked(nil, false); err != nil {
+				log.Printf("[ipv6] startup self-heal failed: %v", err)
+			} else {
+				log.Printf("[ipv6] startup self-heal restored %s", m.edgeConfPath)
+				m.applyFirewall()
+			}
+			m.opMu.Unlock()
+		}
+	}
 	_ = m.WriteStatusFile()
 	m.StartIPCServer()
 	go func() {
