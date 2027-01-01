@@ -236,7 +236,7 @@ func pageNavIndex(p Page) int {
 		return 1
 	case PageLogs:
 		return 2
-	case PageSystem, PageBatteryCare, PageStorage, PageUpdates, PageNetwork:
+	case PageSystem, PageBatteryCare, PageStorage, PageUpdates, PageNetwork, PageWifiList:
 		return 3
 	default:
 		return 0
@@ -816,6 +816,9 @@ func (a *App) render() {
 			a.drawWelcome()
 		case PageWifiList:
 			a.drawWifiList()
+			if !a.wizardMode {
+				a.drawNavBar()
+			}
 		case PageWifiPass:
 			a.drawWifiPassword()
 		case PageSecurity:
@@ -1058,14 +1061,28 @@ func (a *App) drawWelcome() {
 
 func (a *App) drawWifiList() {
 	c := a.fb.Canvas
-	title := "Wi-Fi & Saved APs"
 	if a.wizardMode {
-		title = "Step 1 of 3  •  Wi-Fi Network"
+		DrawText(c, 40, 114, "Step 1 of 3  •  Wi-Fi Network", 27, true, ColText)
+	} else {
+		backBtn := Rect{X: 32, Y: 78, W: 112, H: 46}
+		DrawGlassCard(c, backBtn.X, backBtn.Y, backBtn.W, backBtn.H, 16, ogCardFill, ogCardBorder)
+		DrawTextCenter(c, backBtn.X+backBtn.W/2, backBtn.Y+30, "‹ Back", 18, true, ColText)
+		a.addHit(backBtn, func() {
+			a.mu.Lock()
+			dest := a.prevPage
+			if dest == PageWifiList || dest == PageWifiPass {
+				dest = PageSystem
+			}
+			a.page = dest
+			a.dirty = true
+			a.mu.Unlock()
+			a.kickRender()
+		})
+		DrawText(c, 162, 112, "Wi-Fi & Saved APs", 28, true, ColText)
 	}
-	DrawText(c, 40, 114, title, 27, true, ColText)
 	DrawText(c, 40, 148, truncateText(a.wifiStatus, a.fb.Width-250, 17, false), 17, false, ColMuted)
 
-	scanBtn := Rect{X: a.fb.Width - 186, Y: 88, W: 146, H: 52}
+	scanBtn := Rect{X: a.fb.Width - 186, Y: 78, W: 146, H: 46}
 	scanLbl := "Rescan"
 	if a.scanning {
 		scanLbl = "Scanning..."
@@ -1258,27 +1275,8 @@ func (a *App) drawWifiList() {
 			DrawText(c, r.X+74, r.Y+76, sub, 15, false, ColMuted)
 			ssidCopy := netw.SSID
 			if isCurr {
-				DrawPill(c, r.X+r.W-128, r.Y+31, "Forget", 15, ColRose, color.RGBA{48, 12, 24, 220}, color.RGBA{244, 63, 94, 120})
-				a.addHit(Rect{r.X + r.W - 134, r.Y + 20, 118, 60}, func() {
-					a.showConfirm("Forget Wi-Fi?", "Remove "+ssidCopy+"? Backup saved APs remain active for failover.", "Forget", true, func() {
-						a.mu.Lock()
-						prev := a.info
-						a.mu.Unlock()
-						go func() {
-							_ = ForgetWifi(ssidCopy)
-							saved := LoadSavedWifis(wpaConfPath)
-							info := RefreshSlowSysInfo(prev)
-							info.SavedWifiCount = len(saved)
-							a.mu.Lock()
-							a.savedWifis = saved
-							a.info = info
-							a.setToastLocked("Removed "+ssidCopy, false)
-							a.dirty = true
-							a.mu.Unlock()
-							a.kickRender()
-						}()
-					})
-				})
+				// Keep Forget inside the Saved tab so accidental taps on Nearby never drop the live link.
+				DrawPill(c, r.X+r.W-120, r.Y+33, "ACTIVE", 12, bootEmerald, color.RGBA{16, 185, 129, 32}, color.RGBA{52, 211, 153, 120})
 			} else if isSaved {
 				DrawPill(c, r.X+r.W-116, r.Y+33, "SAVED", 12, bootEmerald, color.RGBA{16, 185, 129, 28}, color.RGBA{52, 211, 153, 110})
 				a.addHit(r, func() { a.connectSavedWifiAsync(ssidCopy) })
@@ -1351,15 +1349,6 @@ func (a *App) drawWifiList() {
 		a.addHit(nextBtn, func() {
 			a.mu.Lock()
 			a.page = PageSecurity
-			a.dirty = true
-			a.mu.Unlock()
-		})
-	} else {
-		backBtn := Rect{X: 40, Y: a.fb.Height - 108, W: a.fb.Width - 80, H: 70}
-		DrawButton(c, backBtn, "← Back to System", 21, false, false)
-		a.addHit(backBtn, func() {
-			a.mu.Lock()
-			a.page = PageSystem
 			a.dirty = true
 			a.mu.Unlock()
 		})

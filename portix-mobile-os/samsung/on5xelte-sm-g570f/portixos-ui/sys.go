@@ -225,10 +225,81 @@ type SysInfo struct {
 }
 
 var (
-	cpuMu       sync.Mutex
-	prevCPUIdle uint64
-	prevCPUTot  uint64
+	cpuMu         sync.Mutex
+	prevCPUIdle   uint64
+	prevCPUTot    uint64
+	teeCacheMu    sync.Mutex
+	teeCachedCnt  int
+	teeCachedTime time.Time
 )
+
+// countTEEBlockedThreads counts permanent Samsung Exynos TEE D-state kernel threads
+// (secure-logger, tee_irq_bh, tee_scheduler) that inflate /proc/loadavg by +3.00 while idle.
+func countTEEBlockedThreads() int {
+	teeCacheMu.Lock()
+	if !teeCachedTime.IsZero() && time.Since(teeCachedTime) < 15*time.Second {
+		cnt := teeCachedCnt
+		teeCacheMu.Unlock()
+		return cnt
+	}
+	teeCacheMu.Unlock()
+
+	cnt := 0
+	if entries, err := os.ReadDir("/proc"); err == nil {
+		for _, e := range entries {
+			name := e.Name()
+			if len(name) == 0 || name[0] < '0' || name[0] > '9' {
+				continue
+			}
+			commB, err := os.ReadFile("/proc/" + name + "/comm")
+			if err != nil {
+				continue
+			}
+			comm := strings.TrimSpace(string(commB))
+			if comm != "secure-logger" && comm != "tee_irq_bh" && comm != "tee_scheduler" {
+				continue
+			}
+			statB, err := os.ReadFile("/proc/" + name + "/stat")
+			if err != nil {
+				continue
+			}
+			statStr := string(statB)
+			if rp := strings.LastIndexByte(statStr, ')'); rp > 0 && rp+2 < len(statStr) && statStr[rp+2] == 'D' {
+				cnt++
+			}
+		}
+	}
+
+	teeCacheMu.Lock()
+	teeCachedCnt = cnt
+	teeCachedTime = time.Now()
+	teeCacheMu.Unlock()
+	return cnt
+}
+
+func adjustLoadAvgForTEE(rawLoad string, teeBlocked int) string {
+	f := strings.Fields(rawLoad)
+	if len(f) < 3 {
+		return rawLoad
+	}
+	if teeBlocked <= 0 {
+		return f[0] + " " + f[1] + " " + f[2]
+	}
+	out := make([]string, 3)
+	for i := 0; i < 3; i++ {
+		v, err := strconv.ParseFloat(f[i], 64)
+		if err != nil {
+			out[i] = f[i]
+			continue
+		}
+		v -= float64(teeBlocked)
+		if v < 0 {
+			v = 0
+		}
+		out[i] = fmt.Sprintf("%.2f", v)
+	}
+	return out[0] + " " + out[1] + " " + out[2]
+}
 
 func sampleCPUPct() float64 {
 	b, err := os.ReadFile("/proc/stat")
@@ -323,7 +394,7 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 	if b, err := os.ReadFile("/proc/loadavg"); err == nil {
 		f := strings.Fields(string(b))
 		if len(f) >= 3 {
-			si.LoadAvg = f[0] + " " + f[1] + " " + f[2]
+			si.LoadAvg = adjustLoadAvgForTEE(f[0]+" "+f[1]+" "+f[2], countTEEBlockedThreads())
 		}
 	}
 	si.CPUPct = sampleCPUPct()
@@ -612,32 +683,38 @@ func readTailBytes(path string, maxBytes int64) ([]byte, bool, error) {
 }
 
 func ReadLogTail(key string, maxLines int) []string {
-	var paths []string
-	filter := ""
+	type logSrc struct {
+		path   string
+		filter string
+	}
+	var srcs []logSrc
 	switch key {
 	case "portix":
-		paths = []string{"/var/log/portix/portix.log", "/var/log/portix.log"}
+		srcs = []logSrc{{path: "/var/log/portix/portix.log"}, {path: "/var/log/portix.log"}}
 	case "apps":
-		paths = []string{"/var/log/portix/portix-apps-tunnel.log"}
+		srcs = []logSrc{{path: "/var/log/portix/portix-apps-tunnel.log"}}
 	case "panel":
-		paths = []string{"/var/log/portix/portix-panel-tunnel.log"}
+		srcs = []logSrc{{path: "/var/log/portix/portix-panel-tunnel.log"}}
 	case "nginx":
-		paths = []string{"/var/log/nginx/error.log"}
+		srcs = []logSrc{{path: "/var/log/nginx/error.log"}}
 	case "ssh":
-		paths = []string{"/var/log/messages", "/var/log/auth.log"}
-		filter = "sshd"
+		srcs = []logSrc{{path: "/var/log/messages", filter: "sshd"}, {path: "/var/log/auth.log", filter: "sshd"}}
 	case "thermal":
-		paths = []string{"/var/log/portix/thermal.log", "/var/log/messages"}
-		filter = "thermal"
+		// Do NOT filter /var/log/portix/thermal.log — powerd/BatteryCare/watchdog lines lack the word "thermal".
+		srcs = []logSrc{{path: "/var/log/portix/thermal.log"}, {path: "/var/log/messages", filter: "thermal"}}
+	case "ui":
+		srcs = []logSrc{{path: "/var/log/portixos-ui.log"}}
+	case "ota":
+		srcs = []logSrc{{path: "/var/log/portixos-ota.log"}}
 	default:
 		return []string{"(unknown log source)"}
 	}
-	var tailLimit int64 = 32 * 1024
-	if filter != "" {
-		tailLimit = 128 * 1024
-	}
-	for _, p := range paths {
-		b, truncated, err := readTailBytes(p, tailLimit)
+	for _, src := range srcs {
+		var tailLimit int64 = 32 * 1024
+		if src.filter != "" {
+			tailLimit = 128 * 1024
+		}
+		b, truncated, err := readTailBytes(src.path, tailLimit)
 		if err != nil {
 			continue
 		}
@@ -654,12 +731,12 @@ func ReadLogTail(key string, maxLines int) []string {
 			if ln == "" {
 				continue
 			}
-			if filter != "" && !strings.Contains(strings.ToLower(ln), filter) {
+			if src.filter != "" && !strings.Contains(strings.ToLower(ln), src.filter) {
 				continue
 			}
 			out = append(out, ln)
 		}
-		if len(out) == 0 && filter != "" {
+		if len(out) == 0 && src.filter != "" {
 			continue
 		}
 		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {

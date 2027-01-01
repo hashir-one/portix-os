@@ -598,6 +598,9 @@ func (a *App) drawHUD() {
 			sdCol, sdBg = ColAmber, color.RGBA{245, 158, 11, 34}
 		}
 		sdRight = fmt.Sprintf("%.0f%%  ·  %.1fG free ›", a.dispSD, sdFreeGB)
+		if a.dispSD < 1.0 && si.SDUsedGB > 0 {
+			sdRight = fmt.Sprintf("<1%%  ·  %.1fG free ›", sdFreeGB)
+		}
 		sdFoot = fmt.Sprintf("%.1f / %.1f GB used  ·  %d routed  ·  Tap to manage", si.SDUsedGB, si.SDTotGB, si.SDActiveTargets)
 	} else if si.SDRawAvail {
 		sdBadge, sdCol, sdBg = "NEW SD", bootCyan, color.RGBA{34, 211, 238, 36}
@@ -683,7 +686,10 @@ func (a *App) drawHUD() {
 	}
 	if flowRight && r2x1 > r2x0 {
 		dx3 := float64(r2x0) + float64(r2x1-r2x0)*p1
+		dx4 := float64(r2x0) + float64(r2x1-r2x0)*p2
+		flowGlow.blitAdd(c, int(dx3), railY+1, 0.25)
 		drawDotAA(c, dx3, float64(railY+1), 5.0, rightCol)
+		drawDotAA(c, dx4, float64(railY+1), 3.6, color.RGBA{rightCol.R, rightCol.G, rightCol.B, 175})
 	}
 
 	// Endpoint dynamic values (measure AFTER truncation so right-alignment never clips)
@@ -807,11 +813,11 @@ func (a *App) drawServicesPage() {
 	}{
 		{"Portix Panel", ":8443", "portix", "portix", si.SvcPortix},
 		{"Docker", fmt.Sprintf("%d live", si.ContainersCount), "docker", "", si.SvcDocker},
-		{"Panel Tunnel", ":20241", "portix-panel-tunnel", "panel", si.SvcPanelTunnel},
-		{"Apps Tunnel", ":20242", "portix-apps-tunnel", "apps", si.SvcAppsTunnel},
+		{"Panel Tunnel", "CF · :20241", "portix-panel-tunnel", "panel", si.SvcPanelTunnel},
+		{"Apps Tunnel", "CF · :20242", "portix-apps-tunnel", "apps", si.SvcAppsTunnel},
 		{"Nginx", fmt.Sprintf("%d site%s", si.SitesCount, boolLabel(si.SitesCount == 1, "", "s")), "nginx", "nginx", si.SvcNginx},
 		{firstNonEmpty(si.PHPLabel, "PHP FPM"), firstNonEmpty(si.PHPUnit, "php-fpm83"), firstNonEmpty(si.PHPUnit, "php-fpm83"), "", si.SvcPHP},
-		{"MariaDB", "loopback", "mariadb", "", si.SvcMariaDB},
+		{"MariaDB", ":3306 · Docker+local", "mariadb", "", si.SvcMariaDB},
 		{"SSH / f2b", boolLabel(si.SvcFail2ban, fmt.Sprintf("%d banned", si.F2BBanned), "f2b off"), "sshd", "ssh", si.SvcSSHD},
 	}
 
@@ -820,26 +826,26 @@ func (a *App) drawServicesPage() {
 		col := i % 2
 		row := i / 2
 		rx := 36 + col*(cw+16)
-		ry := 184 + row*140
+		ry := 196 + row*156
 		fill, bc := ogCardFill, ogCardBorder
 		dot, st := bootEmerald, "ACTIVE"
 		if !sv.ok {
 			fill, bc = ogErrFill, ogErrBd
 			dot, st = ColRose, "DOWN"
 		}
-		r := Rect{rx, ry, cw, 122}
+		r := Rect{rx, ry, cw, 136}
 		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 24, fill, bc)
-		drawDotAA(c, float64(r.X+28), float64(r.Y+30), 7.5, dot)
-		DrawText(c, r.X+r.W-26-MeasureText(st, 14, true), r.Y+36, st, 14, true, dot)
-		DrawText(c, r.X+24, r.Y+74, sv.title, 22, true, ColText)
-		DrawText(c, r.X+24, r.Y+104, sv.sub, 16, false, ColDim)
-		DrawText(c, r.X+r.W-34, r.Y+104, "›", 24, false, ColDim)
+		drawDotAA(c, float64(r.X+28), float64(r.Y+32), 7.5, dot)
+		DrawText(c, r.X+r.W-26-MeasureText(st, 14, true), r.Y+38, st, 14, true, dot)
+		DrawText(c, r.X+24, r.Y+80, sv.title, 22, true, ColText)
+		DrawText(c, r.X+24, r.Y+112, sv.sub, 16, false, ColDim)
+		DrawText(c, r.X+r.W-34, r.Y+112, "›", 24, false, ColDim)
 
 		t, s, lk, ok := sv.title, sv.svc, sv.logKey, sv.ok
 		a.addHit(r, func() { a.openServiceModal(t, s, lk, ok) })
 	}
 
-	stackBtn := Rect{X: 36, Y: 766, W: a.fb.Width - 72, H: 78}
+	stackBtn := Rect{X: 36, Y: 846, W: a.fb.Width - 72, H: 82}
 	FillRoundRect(c, stackBtn.X, stackBtn.Y, stackBtn.W, stackBtn.H, 22, bootCyan)
 	DrawTextCenter(c, stackBtn.X+stackBtn.W/2, stackBtn.Y+48, "Install / Repair Server Stack  →", 21, true, color.RGBA{5, 7, 12, 255})
 	a.addHit(stackBtn, func() {
@@ -862,7 +868,7 @@ func (a *App) drawServicesPage() {
 		}()
 	})
 
-	f2bBtn := Rect{X: 36, Y: 862, W: a.fb.Width - 72, H: 68}
+	f2bBtn := Rect{X: 36, Y: 950, W: a.fb.Width - 72, H: 74}
 	DrawGlassCard(c, f2bBtn.X, f2bBtn.Y, f2bBtn.W, f2bBtn.H, 20, ogCardFill, ogCardBorder)
 	DrawTextCenter(c, f2bBtn.X+f2bBtn.W/2, f2bBtn.Y+42, "fail2ban Firewall  ·  "+boolLabel(si.SvcFail2ban, fmt.Sprintf("Active (%d banned)", si.F2BBanned), "Stopped"), 19, false, ColText)
 	a.addHit(f2bBtn, func() { a.openServiceModal("fail2ban", "fail2ban", "ssh", si.SvcFail2ban) })
@@ -885,13 +891,13 @@ func (a *App) drawLogsPage() {
 	})
 
 	sources := []struct{ key, label string }{
-		{"portix", "Panel"}, {"apps", "Apps Tun"}, {"panel", "Panel Tun"},
-		{"nginx", "Nginx"}, {"ssh", "SSH"}, {"thermal", "Thermal"},
+		{"portix", "Panel"}, {"apps", "Apps"}, {"panel", "Panel Tun"}, {"nginx", "Nginx"},
+		{"ssh", "SSH"}, {"thermal", "Power"}, {"ui", "UI"}, {"ota", "OTA"},
 	}
 	sx, sy := 32, 148
-	w := (a.fb.Width - 88) / 3
+	w := (a.fb.Width - 100) / 4
 	for i, s := range sources {
-		if i == 3 {
+		if i == 4 {
 			sx = 32
 			sy += 56
 		}
@@ -902,7 +908,7 @@ func (a *App) drawLogsPage() {
 		}
 		r := Rect{sx, sy, w, 46}
 		DrawGlassCard(c, r.X, r.Y, r.W, r.H, 15, fill, bd)
-		DrawTextCenter(c, r.X+r.W/2, r.Y+30, s.label, 17, act, fg)
+		DrawTextCenter(c, r.X+r.W/2, r.Y+30, s.label, 16, act, fg)
 		key := s.key
 		a.addHit(r, func() {
 			a.loadLogsAsync(key, key != a.logSource)
@@ -911,7 +917,7 @@ func (a *App) drawLogsPage() {
 	}
 
 	ly := 274
-	lh := a.fb.Height - ly - 148
+	lh := a.fb.Height - ly - 172
 	DrawGlassCard(c, 28, ly, a.fb.Width-56, lh, 24, color.RGBA{3, 5, 10, 255}, ogCardBorder)
 	ty := ly + 34
 	maxY := ly + lh - 22
@@ -926,6 +932,7 @@ func (a *App) drawLogsPage() {
 			ty += 8
 		}
 	}
+	DrawTextCenter(c, a.fb.Width/2, ly+lh+22, fmt.Sprintf("Showing last %d line(s) · %s", len(a.logWrapped), strings.ToUpper(firstNonEmpty(a.logSource, "portix"))), 13, false, ColDim)
 }
 
 func (a *App) drawSystemPage() {
@@ -1012,7 +1019,7 @@ func (a *App) drawSystemPage() {
 				a.mu.Unlock()
 			})
 		}},
-		{"Root Password", boolLabel(a.info.PassChanged, "Custom (set)", "ED25519 active"), bootEmerald, func() {
+		{"Root Password", boolLabel(a.info.PassChanged, "Custom (set)", "Default · Tap to rotate"), boolLabelCol(a.info.PassChanged, bootEmerald, ColMuted), func() {
 			a.showConfirm("Rotate Root Password?", "Generates a random 12-char password and updates /etc/shadow immediately.", "Generate New", true, func() {
 				pw := GenerateStrongPassword(12)
 				if err := SetRootPassword(pw); err == nil {
@@ -1382,7 +1389,7 @@ func (a *App) drawNetworkPage() {
 	for i, ln := range wrap {
 		DrawText(c, 58, 300+i*22, ln, 14, false, errCol)
 	}
-	DrawText(c, 58, 366, "Per-site toggle & Origin CA cert: Web Panel → Tunnels", 14, false, ColDim)
+	DrawText(c, 58, 366, "Per-site toggle & Origin CA cert: Web Panel → Sites & Tunnels", 14, false, ColDim)
 
 	hasSecond := v6.State == "ready_unblocked" || v6.Enabled
 	if hasSecond {
@@ -1677,7 +1684,7 @@ func (a *App) drawBatteryCarePage() {
 		a.kickRender()
 	})
 
-	DrawTextCenter(c, a.fb.Width/2, 1026, "Uses reversible Samsung batt_slate_mode · USB stays online", 15, false, ColDim)
+	DrawTextCenter(c, a.fb.Width/2, 1026, "Hardware charge hold · USB stays online", 15, false, ColDim)
 	DrawTextCenter(c, a.fb.Width/2, 1054, "2-min unplug grace avoids resetting timers on cable swaps", 15, false, ColDim)
 }
 
@@ -2215,7 +2222,7 @@ func (a *App) drawUpdatesPage() {
 
 	refBtn := Rect{X: a.fb.Width - 154, Y: 78, W: 122, H: 46}
 	DrawGlassCard(c, refBtn.X, refBtn.Y, refBtn.W, refBtn.H, 16, ogAccentFill, ogAccentBd)
-	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, boolLabel(busy, "Busy...", "Check"), 17, true, boolLabelCol(busy, ColDim, bootCyan))
+	DrawTextCenter(c, refBtn.X+refBtn.W/2, refBtn.Y+30, "Check", 17, true, boolLabelCol(busy, ColDim, bootCyan))
 	if !busy {
 		a.addHit(refBtn, func() {
 			if !si.InternetOK && si.NetChecked {
@@ -2269,7 +2276,18 @@ func (a *App) drawUpdatesPage() {
 	// 1. Version Hero card
 	badgeTxt, badgeCol, badgeBg := "UP TO DATE", bootEmerald, color.RGBA{16, 185, 129, 32}
 	if busy {
-		badgeTxt, badgeCol, badgeBg = "WORKING", bootCyan, color.RGBA{34, 211, 238, 36}
+		badgeTxt = "UPDATING"
+		switch prog.Phase {
+		case "checking":
+			badgeTxt = "CHECKING"
+		case "downloading":
+			badgeTxt = "DOWNLOADING"
+		case "verifying", "verifying_sha":
+			badgeTxt = "VERIFYING"
+		case "extracting", "installing", "restarting":
+			badgeTxt = "INSTALLING"
+		}
+		badgeCol, badgeBg = bootCyan, color.RGBA{34, 211, 238, 36}
 	} else if offline {
 		badgeTxt, badgeCol, badgeBg = "OFFLINE", ColAmber, color.RGBA{245, 158, 11, 34}
 	} else if avail {
@@ -2406,8 +2424,13 @@ func (a *App) drawUpdatesPage() {
 	DrawText(c, 56, logY+28, "UPDATE LOG", 12, true, ColMuted)
 	logs := a.otaLogs
 	if len(logs) == 0 {
-		DrawText(c, 56, logY+64, "No OTA activity logged yet.", 13, false, ColDim)
-		DrawText(c, 56, logY+86, "Live download, Ed25519, SHA-256 & install logs appear here.", 13, false, ColDim)
+		if busy {
+			DrawText(c, 56, logY+64, "Live operation in progress...", 13, false, bootCyan)
+			DrawText(c, 56, logY+86, "Detailed steps appear here as portixos-ota reports them.", 13, false, ColDim)
+		} else {
+			DrawText(c, 56, logY+64, "No OTA activity logged yet.", 13, false, ColDim)
+			DrawText(c, 56, logY+86, "Live download, Ed25519, SHA-256 & install logs appear here.", 13, false, ColDim)
+		}
 	} else {
 		maxRows := max(1, (logH-46)/18)
 		startIdx := 0
@@ -2436,7 +2459,7 @@ func (a *App) drawUpdatesPage() {
 		})
 	} else {
 		DrawGlassCard(c, chkBtn.X, chkBtn.Y, chkBtn.W, chkBtn.H, 18, ogCardFill, ogCardBorder)
-		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+40, "Working...", 18, true, ColDim)
+		DrawTextCenter(c, chkBtn.X+chkBtn.W/2, chkBtn.Y+40, "Check Updates", 18, true, ColDim)
 	}
 
 	rbBtn := Rect{X: 48 + halfW, Y: 898, W: halfW, H: 66}

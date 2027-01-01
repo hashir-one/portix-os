@@ -69,7 +69,7 @@ func (fs *FontStore) Face(size int, bold bool) font.Face {
 	face, err := opentype.NewFace(src, &opentype.FaceOptions{
 		Size:    float64(size),
 		DPI:     72,
-		Hinting: font.HintingFull,
+		Hinting: font.HintingNone,
 	})
 	if err != nil {
 		return nil
@@ -354,9 +354,10 @@ func DrawText(dst *image.RGBA, x, y int, text string, size int, bold bool, c col
 	if face == nil {
 		return
 	}
+	// Convert to NRGBA so non-premultiplied alpha (e.g. pulsing colon) never overflows channels in draw.Over.
 	d := &font.Drawer{
 		Dst:  dst,
-		Src:  image.NewUniform(c),
+		Src:  image.NewUniform(color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}),
 		Face: face,
 		Dot:  fixed.P(x, y),
 	}
@@ -387,7 +388,8 @@ func DrawProgressBar(dst *image.RGBA, x, y, w, h int, pct float64, fill color.RG
 	FillRoundRect(dst, x, y, w, h, h/2, color.RGBA{30, 41, 59, 220})
 	fw := int(float64(w) * pct)
 	if fw > 0 {
-		FillRoundRect(dst, x, y, max(fw, h), h, h/2, fill)
+		// Use a slim 4px sliver for tiny non-zero percentages instead of a floating rounded dot.
+		FillRoundRect(dst, x, y, max(fw, min(4, h)), h, h/2, fill)
 	}
 }
 
