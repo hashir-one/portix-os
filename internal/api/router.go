@@ -247,6 +247,12 @@ func SetupRouter(cfg *config.Config, tunnelMgr *tunnel.Manager) (*gin.Engine, *h
 		protectedAPI.GET("/settings", settingsHandler.Get)
 		protectedAPI.PUT("/settings", settingsHandler.Update)
 
+		// Email Alerts (Gmail SMTP)
+		alertsHandler := handlers.NewAlertsHandler()
+		protectedAPI.GET("/alerts/config", alertsHandler.GetConfig)
+		protectedAPI.PUT("/alerts/config", alertsHandler.UpdateConfig)
+		protectedAPI.POST("/alerts/test", alertsHandler.SendTest)
+
 		// Tunnels
 		protectedAPI.GET("/tunnels/status", tunnelHandler.GetStatus)
 		protectedAPI.GET("/tunnels/logs/:which", tunnelHandler.GetTunnelLogs)

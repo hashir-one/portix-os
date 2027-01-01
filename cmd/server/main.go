@@ -11,6 +11,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"github.com/Muhammedhashirm009/portix/internal/alerts"
 	"github.com/Muhammedhashirm009/portix/internal/api"
 	"github.com/Muhammedhashirm009/portix/internal/config"
 	"github.com/Muhammedhashirm009/portix/internal/database"
@@ -123,8 +124,18 @@ func main() {
 		sites.StartAllStaticSitesFromDB()
 	}
 
+	// Start Gmail SMTP alert manager & wire watchdog transitions
+	alertsMgr := alerts.Init(cfg)
+	if alertsMgr != nil {
+		alertsMgr.Start()
+		defer alertsMgr.Stop()
+	}
+
 	// Start watchdog
 	watchdog := tunnel.NewWatchdog(tunnelMgr)
+	if alertsMgr != nil {
+		watchdog.SetStateCallback(alertsMgr.OnTunnelState)
+	}
 	watchdog.Start()
 	tunnelHandler.SetWatchdog(watchdog)
 

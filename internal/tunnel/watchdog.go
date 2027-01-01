@@ -24,11 +24,12 @@ type Watchdog struct {
 	stopCh        chan struct{}
 	wg            sync.WaitGroup
 
-	mu         sync.Mutex
-	panelState tunnelWatchState
-	appsState  tunnelWatchState
+	mu          sync.Mutex
+	panelState  tunnelWatchState
+	appsState   tunnelWatchState
 	recoveryLog []RecoveryEvent
 	lastChrony  time.Time
+	stateCB     func(tunnelType, state, detail string)
 }
 
 type tunnelWatchState struct {
@@ -124,6 +125,22 @@ func (w *Watchdog) Start() {
 func (w *Watchdog) Stop() {
 	close(w.stopCh)
 	w.wg.Wait()
+}
+
+// SetStateCallback registers a listener invoked (outside w.mu) on tunnel health evaluations.
+func (w *Watchdog) SetStateCallback(cb func(tunnelType, state, detail string)) {
+	w.mu.Lock()
+	w.stateCB = cb
+	w.mu.Unlock()
+}
+
+func (w *Watchdog) notifyState(tunnelType, state, detail string) {
+	w.mu.Lock()
+	cb := w.stateCB
+	w.mu.Unlock()
+	if cb != nil {
+		cb(tunnelType, state, detail)
+	}
 }
 
 // GetStatus returns a race-free snapshot of watchdog state.
@@ -226,6 +243,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		sp.needsRepair = false
 		sp.paused = false
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "unconfigured", "")
 		return
 	}
 
@@ -242,6 +260,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		sp.backoffStep = 0
 		sp.nextRetryAt = time.Time{}
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "paused", "paused by user")
 		return
 	}
 
@@ -270,6 +289,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		sp.lastAlertError = ""
 		sp.lastState = "connected"
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "connected", "")
 		return
 	}
 
@@ -291,6 +311,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		if shouldNudge {
 			chronyNudgeFunc()
 		}
+		w.notifyState(tunnelType, "clock_unsynced", fmt.Sprintf("year=%d", now.Year()))
 		return
 	}
 
@@ -305,6 +326,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		if shouldLog {
 			log.Printf("[watchdog] %s tunnel offline (no internet reachability) — waiting without restarting", tunnelType)
 		}
+		w.notifyState(tunnelType, "offline", "no internet reachability")
 		return
 	}
 
@@ -323,6 +345,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 			log.Printf("[watchdog] %s tunnel needs manual repair (auto-delete disabled): %s", tunnelType, healthErr)
 			w.recordEvent(tunnelType, 3, "needs manual repair: "+healthErr, false)
 		}
+		w.notifyState(tunnelType, "needs_repair", healthErr)
 		return
 	}
 
@@ -346,10 +369,12 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 	}
 	if level == 0 {
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "recovering", reason)
 		return
 	}
 	if !sp.nextRetryAt.IsZero() && now.Before(sp.nextRetryAt) {
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "recovering", reason)
 		return
 	}
 	backoffStep := sp.backoffStep
@@ -392,6 +417,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		sp.lastState = "connected"
 		sp.needsRepair = false
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "connected", "")
 	} else {
 		delay := backoffDuration(backoffStep)
 		w.mu.Lock()
@@ -400,6 +426,7 @@ func (w *Watchdog) checkTunnel(tunnelType, serviceName string) {
 		sp.backoffStep = backoffStep + 1
 		sp.nextRetryAt = sp.lastRepair.Add(delay)
 		w.mu.Unlock()
+		w.notifyState(tunnelType, "recovering", reason)
 		log.Printf("[watchdog] %s tunnel: next recovery backoff %s", tunnelType, delay)
 	}
 

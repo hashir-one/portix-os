@@ -94,6 +94,82 @@
                     </div>
                 </div>
 
+                <!-- Email Alerts (Gmail SMTP) -->
+                <div class="card" style="margin-bottom:20px; max-width:860px;">
+                    <div class="card-header" style="flex-wrap:wrap; gap:10px;">
+                        <div>
+                            <h3 style="margin:0;"><i data-lucide="mail" style="width:16px;height:16px;color:var(--accent-primary);vertical-align:middle;margin-right:6px;" aria-hidden="true"></i>Email Alerts (Gmail SMTP)</h3>
+                            <p style="font-size:0.78rem; color:var(--text-muted); margin-top:2px;">Get notified when battery is low, a tunnel goes down, temperature spikes, or services recover.</p>
+                        </div>
+                        <span class="badge" id="alertsStatusBadge">Disabled</span>
+                    </div>
+                    <div class="card-body" style="display:grid; gap:14px;">
+                        <label style="display:flex; align-items:center; gap:10px; cursor:pointer; font-weight:600; font-size:0.9rem;">
+                            <input type="checkbox" id="alertEnabled">
+                            <span>Enable Gmail Alerts</span>
+                        </label>
+                        <div class="grid-2" style="gap:14px;">
+                            <div class="form-group">
+                                <label for="alertGmail">Sender Gmail Address</label>
+                                <input type="email" class="form-control" id="alertGmail" placeholder="you@gmail.com" autocomplete="off">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertRecipient">Recipient Email (blank = sender)</label>
+                                <input type="email" class="form-control" id="alertRecipient" placeholder="you@gmail.com" autocomplete="off">
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label for="alertAppPass">Google App Password <span id="alertPassHint" style="font-weight:400; color:var(--text-muted); font-size:0.76rem;"></span></label>
+                            <input type="password" class="form-control mono" id="alertAppPass" placeholder="16-char Google App Password (spaces auto-stripped)" autocomplete="new-password">
+                            <div style="font-size:0.75rem; color:var(--text-muted); margin-top:4px;">Requires 2-Step Verification on your Google account. Create an App Password at <code>myaccount.google.com/apppasswords</code>. Encrypted at rest (AES-256-GCM, mode <code>0600</code>).</div>
+                        </div>
+                        <div class="grid-3" style="gap:14px;">
+                            <div class="form-group">
+                                <label for="alertLowBat">Low Battery (%)</label>
+                                <input type="number" class="form-control mono" id="alertLowBat" min="5" max="50" value="20">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertCritBat">Critical Battery (%)</label>
+                                <input type="number" class="form-control mono" id="alertCritBat" min="3" max="30" value="10">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertHighTemp">High Temp (°C)</label>
+                                <input type="number" class="form-control mono" id="alertHighTemp" min="38" max="55" value="45">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertGrace">Tunnel Grace (sec)</label>
+                                <input type="number" class="form-control mono" id="alertGrace" min="60" max="600" value="120">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertCooldown">Cooldown (min)</label>
+                                <input type="number" class="form-control mono" id="alertCooldown" min="5" max="180" value="30">
+                            </div>
+                            <div class="form-group">
+                                <label for="alertPort">SMTP Port</label>
+                                <select class="form-control mono" id="alertPort">
+                                    <option value="465">465 (TLS)</option>
+                                    <option value="587">587 (STARTTLS)</option>
+                                </select>
+                            </div>
+                        </div>
+                        <div style="display:flex; flex-wrap:wrap; gap:14px; font-size:0.84rem; color:var(--text-secondary);">
+                            <label style="display:flex; gap:6px; align-items:center; cursor:pointer;"><input type="checkbox" id="alertNotifyLowBat" checked> Low / Critical Battery</label>
+                            <label style="display:flex; gap:6px; align-items:center; cursor:pointer;"><input type="checkbox" id="alertNotifyTunnel" checked> Tunnel Down</label>
+                            <label style="display:flex; gap:6px; align-items:center; cursor:pointer;"><input type="checkbox" id="alertNotifyRecovery" checked> Tunnel Recovered</label>
+                            <label style="display:flex; gap:6px; align-items:center; cursor:pointer;"><input type="checkbox" id="alertNotifyThermal" checked> High Temp Warning</label>
+                        </div>
+                        <div id="alertsStatusText" style="font-size:0.8rem; color:var(--text-muted);"></div>
+                        <div style="display:flex; flex-wrap:wrap; gap:10px;">
+                            <button type="button" class="btn btn-primary" id="saveAlertsBtn" onclick="saveAlerts()">Save Alerts</button>
+                            <button type="button" class="btn btn-ghost" id="testAlertsBtn" onclick="sendTestAlert()"><i data-lucide="send" style="width:14px;height:14px;"></i> Send Test Email</button>
+                        </div>
+                        <details id="alertsHistoryWrap" style="display:none; font-size:0.78rem; color:var(--text-muted);">
+                            <summary style="cursor:pointer;">Recent Alert Log</summary>
+                            <div id="alertsHistory" class="mono" style="margin-top:6px; display:grid; gap:4px;"></div>
+                        </details>
+                    </div>
+                </div>
+
                 <!-- Storage & Junk Cleaner -->
                 <div class="card" style="margin-bottom:20px; max-width:860px;">
                     <div class="card-header" style="flex-wrap:wrap; gap:10px;">
@@ -273,7 +349,124 @@
             await scanCleanup();
         }
 
+        async function loadAlerts() {
+            const res = await API.get('/alerts/config');
+            if (!res.success || !res.data) return;
+            const c = res.data.config || {};
+            const st = res.data.status || {};
+            document.getElementById('alertEnabled').checked = !!c.enabled;
+            document.getElementById('alertGmail').value = c.gmail_address || '';
+            document.getElementById('alertRecipient').value = c.recipient_email || '';
+            document.getElementById('alertAppPass').value = '';
+            document.getElementById('alertPassHint').textContent = c.has_app_password ? '(saved — leave blank to keep)' : '(not set yet)';
+            document.getElementById('alertLowBat').value = c.low_bat_pct || 20;
+            document.getElementById('alertCritBat').value = c.crit_bat_pct || 10;
+            document.getElementById('alertHighTemp').value = c.high_temp_c || 45;
+            document.getElementById('alertGrace').value = c.tunnel_grace_sec || 120;
+            document.getElementById('alertCooldown').value = c.cooldown_min || 30;
+            document.getElementById('alertPort').value = String(c.smtp_port || 465);
+            document.getElementById('alertNotifyLowBat').checked = c.notify_low_bat !== false;
+            document.getElementById('alertNotifyTunnel').checked = c.notify_tunnel !== false;
+            document.getElementById('alertNotifyRecovery').checked = c.notify_recovery !== false;
+            document.getElementById('alertNotifyThermal').checked = c.notify_thermal !== false;
+            renderAlertStatus(st);
+        }
+
+        function renderAlertStatus(st) {
+            const badge = document.getElementById('alertsStatusBadge');
+            const info = document.getElementById('alertsStatusText');
+            if (!st) return;
+            if (st.last_error) {
+                badge.className = 'badge badge-danger';
+                badge.textContent = st.queued_count > 0 ? `Error · ${st.queued_count} queued` : 'Error';
+                info.style.color = 'var(--accent-red-text)';
+                info.textContent = 'Last error: ' + st.last_error;
+            } else if (st.enabled && st.configured) {
+                badge.className = 'badge badge-success';
+                badge.textContent = st.queued_count > 0 ? `Active · ${st.queued_count} queued` : 'Active';
+                info.style.color = 'var(--text-muted)';
+                info.textContent = st.last_sent_at
+                    ? `Last sent: ${new Date(st.last_sent_at).toLocaleString()} (${st.last_event || 'alert'})`
+                    : 'Ready — monitoring battery, temperature & tunnels.';
+            } else if (st.configured) {
+                badge.className = 'badge badge-warning';
+                badge.textContent = 'Paused';
+                info.style.color = 'var(--text-muted)';
+                info.textContent = 'Credentials saved. Toggle Enable Gmail Alerts to activate monitoring.';
+            } else {
+                badge.className = 'badge';
+                badge.textContent = 'Disabled';
+                info.style.color = 'var(--text-muted)';
+                info.textContent = 'Enter your Gmail address & 16-char App Password to enable alerts.';
+            }
+            const wrap = document.getElementById('alertsHistoryWrap');
+            const list = document.getElementById('alertsHistory');
+            const recent = st.recent || [];
+            if (recent.length > 0) {
+                wrap.style.display = 'block';
+                list.innerHTML = recent.map(r => {
+                    const ts = r.timestamp ? new Date(r.timestamp).toLocaleString() : '';
+                    const mark = r.ok ? '✓' : '✗';
+                    const col = r.ok ? 'var(--accent-green-text)' : 'var(--accent-red-text)';
+                    return `<div style="color:${col};">${mark} ${escHtml(ts)} — ${escHtml(r.event)}: ${escHtml(r.subject || '')}${r.error ? ' (' + escHtml(r.error) + ')' : ''}</div>`;
+                }).join('');
+            } else {
+                wrap.style.display = 'none';
+            }
+        }
+
+        async function saveAlerts() {
+            const btn = document.getElementById('saveAlertsBtn');
+            btn.disabled = true;
+            const payload = {
+                enabled: document.getElementById('alertEnabled').checked,
+                gmail_address: document.getElementById('alertGmail').value.trim(),
+                recipient_email: document.getElementById('alertRecipient').value.trim(),
+                smtp_port: parseInt(document.getElementById('alertPort').value, 10) || 465,
+                low_bat_pct: parseInt(document.getElementById('alertLowBat').value, 10) || 20,
+                crit_bat_pct: parseInt(document.getElementById('alertCritBat').value, 10) || 10,
+                high_temp_c: parseInt(document.getElementById('alertHighTemp').value, 10) || 45,
+                tunnel_grace_sec: parseInt(document.getElementById('alertGrace').value, 10) || 120,
+                cooldown_min: parseInt(document.getElementById('alertCooldown').value, 10) || 30,
+                notify_low_bat: document.getElementById('alertNotifyLowBat').checked,
+                notify_tunnel: document.getElementById('alertNotifyTunnel').checked,
+                notify_recovery: document.getElementById('alertNotifyRecovery').checked,
+                notify_thermal: document.getElementById('alertNotifyThermal').checked
+            };
+            const pw = document.getElementById('alertAppPass').value;
+            if (pw.trim() !== '') payload.app_password = pw;
+            const res = await API.put('/alerts/config', payload);
+            btn.disabled = false;
+            if (res.success && res.data) {
+                showToast('Email alert settings saved', 'success');
+                document.getElementById('alertAppPass').value = '';
+                document.getElementById('alertPassHint').textContent = res.data.config.has_app_password ? '(saved — leave blank to keep)' : '(not set yet)';
+                renderAlertStatus(res.data.status);
+            } else {
+                showToast(res.error || 'Failed to save alert settings', 'error');
+            }
+        }
+
+        async function sendTestAlert() {
+            const btn = document.getElementById('testAlertsBtn');
+            btn.disabled = true;
+            const orig = btn.innerHTML;
+            btn.textContent = 'Sending…';
+            const res = await API.post('/alerts/test', {});
+            btn.disabled = false;
+            btn.innerHTML = orig;
+            lucide.createIcons();
+            if (res.success && res.data) {
+                showToast(res.data.message || 'Test email sent!', 'success');
+                renderAlertStatus(res.data.status);
+            } else {
+                showToast(res.error || 'Test email failed', 'error');
+                await loadAlerts();
+            }
+        }
+
         loadSettings();
+        loadAlerts();
         lucide.createIcons();
     </script>
 </body>
