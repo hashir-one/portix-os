@@ -99,16 +99,157 @@ json_escape() {
 acquire_lock() {
     mkdir -p "$(dirname "$LOCK_DIR")" 2>/dev/null || true
     if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-        die "Another OTA operation is already running ($LOCK_DIR)."
+        _old_pid="$(cat "${LOCK_DIR}/pid" 2>/dev/null || true)"
+        if is_uint "${_old_pid:-}" && ! kill -0 "$_old_pid" 2>/dev/null; then
+            log_msg "WARN: Recovering stale OTA lock from dead PID $_old_pid"
+            rm -rf "$LOCK_DIR" 2>/dev/null || true
+            if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+                die "Another OTA operation is already running ($LOCK_DIR)."
+            fi
+        else
+            die "Another OTA operation is already running ($LOCK_DIR)."
+        fi
     fi
+    printf '%s\n' "$$" > "${LOCK_DIR}/pid" 2>/dev/null || true
     OWNS_LOCK=1
-    trap 'rmdir "$LOCK_DIR" 2>/dev/null || true; OWNS_LOCK=0' EXIT INT TERM
+    trap 'rm -f "${LOCK_DIR}/pid" 2>/dev/null || true; rmdir "$LOCK_DIR" 2>/dev/null || true; OWNS_LOCK=0' EXIT INT TERM
 }
 
 release_lock() {
     OWNS_LOCK=0
+    rm -f "${LOCK_DIR}/pid" 2>/dev/null || true
     rmdir "$LOCK_DIR" 2>/dev/null || true
     trap - EXIT INT TERM
+}
+
+prune_old_bundles() {
+    _keep_ver="${1:-}"
+    [ -d "$CACHE_DIR" ] || return 0
+    for _f in "$CACHE_DIR"/bundle-*.tar.gz; do
+        [ -f "$_f" ] || continue
+        _bn="$(basename "$_f")"
+        if [ -n "$_keep_ver" ] && [ "$_bn" = "bundle-${_keep_ver}.tar.gz" ]; then
+            continue
+        fi
+        rm -f "$_f" 2>/dev/null || true
+    done
+    rm -rf "$CACHE_DIR"/stage.* "$CACHE_DIR"/list.* "$CACHE_DIR"/curl-err.* 2>/dev/null || true
+}
+
+# Fetch small metadata files (GitHub API JSON, manifest, signature) with connect timeout & IPv4/IPv6 fallback
+curl_fetch_meta() {
+    _out="$1"
+    _url="$2"
+    _maxt="${3:-20}"
+    _connt="${PORTIX_OTA_CONNECT_TIMEOUT:-10}"
+    _attempt=0
+    for _fam in "" "-4" "-6"; do
+        _attempt=$((_attempt + 1))
+        rm -f "$_out"
+        if [ -n "$_fam" ]; then
+            curl "$_fam" -fsSL -H "User-Agent: portixos-ota" --connect-timeout "$_connt" --max-time "$_maxt" -o "$_out" "$_url" 2>/dev/null && return 0
+        else
+            curl -fsSL -H "User-Agent: portixos-ota" --connect-timeout "$_connt" --max-time "$_maxt" -o "$_out" "$_url" 2>/dev/null && return 0
+        fi
+        rm -f "$_out"
+        [ "$_attempt" -lt 3 ] && sleep 1
+    done
+    return 1
+}
+
+# Download OTA bundle with strict connect/stall timeouts, live progress, and automatic IPv4/IPv6 retry
+curl_download_bundle() {
+    _out="$1"
+    _url="$2"
+    _ver="$3"
+    _tot="$4"
+    _connt="${PORTIX_OTA_CONNECT_TIMEOUT:-10}"
+    _spd_lim="${PORTIX_OTA_SPEED_LIMIT:-4096}"
+    _spd_time="${PORTIX_OTA_SPEED_TIME:-15}"
+    _maxt="${PORTIX_OTA_MAX_TIME:-180}"
+    _cerr="${CACHE_DIR}/curl-err.$$"
+    _size_lbl=""
+    [ "$_tot" -gt 0 ] && _size_lbl=" ($(fmt_mb "$_tot"))"
+
+    _attempt=0
+    for _fam in "" "-4" "-6"; do
+        _attempt=$((_attempt + 1))
+        _fam_lbl="auto"
+        [ "$_fam" = "-4" ] && _fam_lbl="IPv4"
+        [ "$_fam" = "-6" ] && _fam_lbl="IPv6"
+        rm -f "$_out" "$_cerr"
+        if [ "$_attempt" -eq 1 ]; then
+            write_progress "downloading" 15 0 "$_tot" "Connecting to release server (${_ver}${_size_lbl})..."
+        else
+            write_progress "downloading" 15 0 "$_tot" "Retrying ${_ver} via ${_fam_lbl} (${_attempt}/3)..."
+        fi
+        if [ -n "$_fam" ]; then
+            curl "$_fam" -fsSL -H "User-Agent: portixos-ota" \
+                --connect-timeout "$_connt" \
+                --speed-limit "$_spd_lim" --speed-time "$_spd_time" \
+                --max-time "$_maxt" \
+                -o "$_out" "$_url" 2>"$_cerr" &
+        else
+            curl -fsSL -H "User-Agent: portixos-ota" \
+                --connect-timeout "$_connt" \
+                --speed-limit "$_spd_lim" --speed-time "$_spd_time" \
+                --max-time "$_maxt" \
+                -o "$_out" "$_url" 2>"$_cerr" &
+        fi
+        _curl_pid=$!
+        _last_milestone=0
+        _t_start="$(date +%s 2>/dev/null || echo 0)"
+        while kill -0 "$_curl_pid" 2>/dev/null; do
+            if [ -f "$_out" ]; then
+                _dl="$(wc -c < "$_out" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
+            else
+                _dl=0
+            fi
+            is_uint "$_dl" || _dl=0
+            LAST_DL="$_dl"
+            _t_now="$(date +%s 2>/dev/null || echo 0)"
+            _elap=$((_t_now - _t_start))
+            [ "$_elap" -lt 0 ] && _elap=0
+            if [ "$_dl" -eq 0 ]; then
+                if [ "$_attempt" -eq 1 ]; then
+                    write_progress "downloading" 15 0 "$_tot" "Connecting for ${_ver} (${_elap}s)..."
+                else
+                    write_progress "downloading" 15 0 "$_tot" "Retrying ${_ver} via ${_fam_lbl} (${_attempt}/3 · ${_elap}s)..."
+                fi
+            elif [ "$_tot" -gt 0 ]; then
+                _dp=$((_dl * 100 / _tot))
+                [ "$_dp" -gt 100 ] && _dp=100
+                _pct=$((15 + _dp * 50 / 100))
+                LAST_PCT="$_pct"
+                if [ "$_attempt" -eq 1 ]; then
+                    write_progress "downloading" "$_pct" "$_dl" "$_tot" "Downloading ${_ver}: $(fmt_mb "$_dl") / $(fmt_mb "$_tot") (${_dp}%)"
+                else
+                    write_progress "downloading" "$_pct" "$_dl" "$_tot" "Downloading ${_ver} (${_fam_lbl}): $(fmt_mb "$_dl") / $(fmt_mb "$_tot") (${_dp}%)"
+                fi
+                _m=$((_dp / 25 * 25))
+                if [ "$_m" -ge 25 ] && [ "$_m" -gt "$_last_milestone" ] && [ "$_m" -lt 100 ]; then
+                    _last_milestone="$_m"
+                    log_msg "Download ${_ver}: ${_m}% ($(fmt_mb "$_dl") / $(fmt_mb "$_tot")) [${_fam_lbl}]"
+                fi
+            else
+                write_progress "downloading" 35 "$_dl" 0 "Downloading ${_ver}: $(fmt_mb "$_dl")..."
+            fi
+            sleep 0.5 2>/dev/null || sleep 1
+        done
+        set +e
+        wait "$_curl_pid"
+        _rc=$?
+        set -e
+        if [ "$_rc" -eq 0 ] && [ -s "$_out" ]; then
+            rm -f "$_cerr"
+            return 0
+        fi
+        _emsg="$(tr '\r\n' '  ' < "$_cerr" 2>/dev/null | cut -c1-160 || true)"
+        rm -f "$_cerr" "$_out"
+        log_msg "WARN: Download attempt ${_attempt}/3 (${_fam_lbl}) failed (rc=${_rc}${_emsg:+: $_emsg})"
+        [ "$_attempt" -lt 3 ] && sleep 1
+    done
+    return 1
 }
 
 load_conf() {
@@ -328,7 +469,7 @@ fetch_manifest_remote() {
         if [ "$OTA_CHANNEL" = "beta" ]; then
             _api="https://api.github.com/repos/${OTA_REPO}/releases?per_page=10"
             _rel_json="${CACHE_DIR}/releases.json"
-            curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_rel_json" "$_api" || return 1
+            curl_fetch_meta "$_rel_json" "$_api" 20 || return 1
             if command -v python3 >/dev/null 2>&1; then
                 _murl="$(python3 -c '
 import json, sys
@@ -352,7 +493,7 @@ for r in json.load(open(sys.argv[1])):
         else
             _api="https://api.github.com/repos/${OTA_REPO}/releases/latest"
             _rel_json="${CACHE_DIR}/release-latest.json"
-            curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_rel_json" "$_api" || return 1
+            curl_fetch_meta "$_rel_json" "$_api" 20 || return 1
             if command -v python3 >/dev/null 2>&1; then
                 _murl="$(python3 -c '
 import json, sys
@@ -379,9 +520,9 @@ for a in r.get("assets", []):
     fi
 
     [ -n "$_murl" ] || return 2
-    curl -fsSL -H "User-Agent: portixos-ota" --max-time 20 -o "$_out_manifest" "$_murl" || return 1
+    curl_fetch_meta "$_out_manifest" "$_murl" 20 || return 1
     if [ -n "$_surl" ]; then
-        curl -fsSL -H "User-Agent: portixos-ota" --max-time 15 -o "$_out_sig" "$_surl" 2>/dev/null || rm -f "$_out_sig"
+        curl_fetch_meta "$_out_sig" "$_surl" 15 || rm -f "$_out_sig"
     fi
     return 0
 }
@@ -609,32 +750,9 @@ cmd_apply() {
         say "Downloading ${LAT_VER}${_size_lbl}..."
         LAST_PCT=15
         write_progress "downloading" 15 0 "$BUNDLE_SIZE" "Downloading ${LAT_VER}${_size_lbl}..."
-        curl -fsSL -H "User-Agent: portixos-ota" --max-time 300 -o "$_bundle" "$BUNDLE_URL" &
-        _curl_pid=$!
-        _last_milestone=0
-        while kill -0 "$_curl_pid" 2>/dev/null; do
-            _dl="$(wc -c < "$_bundle" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
-            is_uint "$_dl" || _dl=0
-            LAST_DL="$_dl"
-            if [ "$BUNDLE_SIZE" -gt 0 ]; then
-                _dp=$((_dl * 100 / BUNDLE_SIZE))
-                [ "$_dp" -gt 100 ] && _dp=100
-                _pct=$((15 + _dp * 50 / 100))
-                LAST_PCT="$_pct"
-                write_progress "downloading" "$_pct" "$_dl" "$BUNDLE_SIZE" "Downloading ${LAT_VER}: $(fmt_mb "$_dl") / $(fmt_mb "$BUNDLE_SIZE") (${_dp}%)"
-                _m=$((_dp / 25 * 25))
-                if [ "$_m" -ge 25 ] && [ "$_m" -gt "$_last_milestone" ] && [ "$_m" -lt 100 ]; then
-                    _last_milestone="$_m"
-                    log_msg "Download ${LAT_VER}: ${_m}% ($(fmt_mb "$_dl") / $(fmt_mb "$BUNDLE_SIZE"))"
-                fi
-            else
-                write_progress "downloading" 35 "$_dl" 0 "Downloading ${LAT_VER}: $(fmt_mb "$_dl")..."
-            fi
-            sleep 0.5 2>/dev/null || sleep 1
-        done
-        if ! wait "$_curl_pid"; then
+        if ! curl_download_bundle "$_bundle" "$BUNDLE_URL" "$LAT_VER" "$BUNDLE_SIZE"; then
             rm -f "$_bundle"
-            die "Bundle download failed."
+            die "Bundle download failed after 3 attempts (auto/IPv4/IPv6)."
         fi
         _final_dl="$(wc -c < "$_bundle" 2>/dev/null | tr -d ' \t\r\n' || echo 0)"
         is_uint "$_final_dl" || _final_dl=0
@@ -806,6 +924,7 @@ cmd_apply() {
         die "Post-update service health check failed — rolled back to $CUR_VER."
     fi
 
+    prune_old_bundles "$LAT_VER"
     write_progress "done" 100 "$LAST_DL" "$BUNDLE_SIZE" "Updated cleanly to ${CUR_VER}"
     release_lock
     say "OK: Updated cleanly to $CUR_VER (rollback kept at ${ROLLBACK_BASE}/latest)."

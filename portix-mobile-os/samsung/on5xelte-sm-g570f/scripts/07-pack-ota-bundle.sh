@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.9}"
+VERSION="${VERSION:-v1.1.10}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.9: Keeps Cloudflare Tunnel always active while adding an auto-probe opt-in Direct IPv6 (Cloudflare Proxied AAAA DDNS + CF-only PORTIX_INPUT6 + Nginx front-door + Origin CA TLS), future Cellular/SIM WAN scaffolding, truthful 4-state WAN-CF-J5 HUD animation, and 10 audited portixos-ui fixes.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.10: Hardens OTA downloads against stalled NAT64/TCP connections with 10s connect timeouts, stall detection, automatic auto/IPv4/IPv6 retry, live elapsed status, stale lock recovery, and automatic cleanup of old cached OTA bundles.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -260,6 +260,18 @@ JSON
             echo "[OTA] INFO: Existing Docker images/containers kept on vfs; switch to fuse-overlayfs when ready."
         fi
     fi
+fi
+
+# Prune older cached OTA bundles (keep only current release to free internal eMMC space)
+if [ -d /var/cache/portixos-ota ]; then
+    for _old_b in /var/cache/portixos-ota/bundle-*.tar.gz; do
+        [ -f "$_old_b" ] || continue
+        case "$_old_b" in
+            */bundle-v1.1.10.tar.gz) continue ;;
+        esac
+        rm -f "$_old_b" 2>/dev/null || true
+    done
+    rm -rf /var/cache/portixos-ota/stage.* /var/cache/portixos-ota/list.* /var/cache/portixos-ota/curl-err.* 2>/dev/null || true
 fi
 
 # Ensure default OTA config exists without overwriting user's channel choice
