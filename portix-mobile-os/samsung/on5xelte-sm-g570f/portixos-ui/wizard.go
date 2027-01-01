@@ -816,14 +816,21 @@ func (a *App) drawStatusBarRight() {
 	tw := MeasureText(tStr, 16, false)
 	DrawText(c, batX-16-tw, 37, tStr, 16, false, tCol)
 
-	if a.info.WifiIP != "" {
+	wx := batX - 16 - tw - 48
+	if a.info.WifiIP != "" || a.info.IPv6Global != "" {
 		wCol := bootEmerald
-		if a.info.WifiSignal < -72 {
+		if a.info.NetChecked && !a.info.InternetOK {
+			wCol = ColAmber
+		} else if a.info.WifiSignal < -72 {
 			wCol = ColAmber
 		} else if a.info.WifiSignal < -60 {
 			wCol = ColCyan
 		}
-		DrawWifiBars(c, batX-16-tw-48, 17, a.info.WifiSignal, wCol)
+		DrawWifiBars(c, wx, 17, a.info.WifiSignal, wCol)
+	} else {
+		// Dimmed offline bar indicator with diagonal slash so no-Wi-Fi state is unmistakable.
+		DrawWifiBars(c, wx, 17, -100, color.RGBA{244, 63, 94, 170})
+		drawDotAA(c, float64(wx+29), 22, 4.0, ColRose)
 	}
 }
 
@@ -851,8 +858,10 @@ func (a *App) drawWelcome() {
 	for i, sp := range specs {
 		ry := 552 + i*54
 		DrawText(c, 72, ry, sp[0], 19, false, ColMuted)
-		vw := MeasureText(sp[1], 19, true)
-		DrawText(c, a.fb.Width-72-vw, ry, sp[1], 19, true, ColText)
+		lblW := MeasureText(sp[0], 19, false)
+		valDisp := truncateText(sp[1], max(80, a.fb.Width-144-lblW-16), 19, true)
+		vw := MeasureText(valDisp, 19, true)
+		DrawText(c, a.fb.Width-72-vw, ry, valDisp, 19, true, ColText)
 		if i < len(specs)-1 {
 			FillRoundRect(c, 72, ry+18, a.fb.Width-144, 1, 0, color.RGBA{255, 255, 255, 16})
 		}

@@ -9,12 +9,12 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MODEL_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-VERSION="${VERSION:-v1.1.8}"
+VERSION="${VERSION:-v1.1.9}"
 EDITION="${EDITION:-Mobile}"
 SERIES="${SERIES:-1.1}"
 CODENAME="${OTA_CODENAME:-Nova}"
 REPO="${OTA_REPO:-hashir-one/portix-os}"
-NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.8: Adds manual Docker image deletion, In use/Unused/Dangling badges, Prune Dangling, Prune Unused, and Clean Stopped buttons to the Web UI Images card so you can reclaim disk space directly.}"
+NOTES="${OTA_NOTES:-PortixOS Mobile 1.1 (Nova) v1.1.9: Keeps Cloudflare Tunnel always active while adding an auto-probe opt-in Direct IPv6 (Cloudflare Proxied AAAA DDNS + CF-only PORTIX_INPUT6 + Nginx front-door + Origin CA TLS), future Cellular/SIM WAN scaffolding, truthful 4-state WAN-CF-J5 HUD animation, and 10 audited portixos-ui fixes.}"
 OUT="$MODEL_ROOT/out"
 REL_DIR="$OUT/release"
 STAGE="/tmp/portix-ota-stage.$$"
@@ -278,6 +278,8 @@ chmod 0755 "$STAGE/post-install.sh"
 echo "[2/4] Running strict leak audit..."
 for forbidden in \
   "etc/portix/panel.db" "etc/portix/storage.conf" "etc/portix/wpa_supplicant.conf" \
+  "etc/portix/ipv6-origin.crt" "etc/portix/ipv6-origin.key" "etc/portix/cf-ips-v6.conf" \
+  "etc/portix/ipv6-direct.enabled" \
   "efs/wifi/.mac.info" "root/.ssh/authorized_keys" "var/www" "var/lib/mysql"; do
   if [ -e "$STAGE/$forbidden" ]; then
     echo "LEAK AUDIT FAILED: $forbidden present in OTA stage!" >&2

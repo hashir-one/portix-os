@@ -105,3 +105,51 @@ func TestSDStripWidthBudget(t *testing.T) {
 		}
 	}
 }
+
+func TestHUDTopologyRailNoOverlap(t *testing.T) {
+	const fbW = 720
+	labels := []string{"● CF TUNNEL", "● NO INTERNET", "● NO WI-FI", "● TUNNEL OFF", "● CF + IPv6"}
+	wanEnd := 58 + MeasureText("WAN", 15, true)
+	j5Start := fbW - 86
+	for _, lbl := range labels {
+		pillW := MeasureText(lbl, 14, true) + 24
+		pillX := fbW/2 - pillW/2
+		r1x0, r1x1 := 112, pillX-14
+		r2x0, r2x1 := pillX+pillW+14, fbW-102
+		if r1x0 <= wanEnd || r1x1 <= r1x0+20 || r2x1 <= r2x0+20 || r2x1 >= j5Start {
+			t.Fatalf("topology overlap for %q: wanEnd=%d r1=[%d,%d] pill=[%d,%d] r2=[%d,%d] j5Start=%d",
+				lbl, wanEnd, r1x0, r1x1, pillX, pillX+pillW, r2x0, r2x1, j5Start)
+		}
+	}
+}
+
+func TestHUDAlertModeVerticalFit(t *testing.T) {
+	const fbH = 1280
+	const navTop = fbH - 104 - 20
+	yOff := 278 + 74 // alertMode != 0
+	sy := yOff + 196 + 16
+	sdy := sy + 118
+	gy := sdy + 100
+	fy := gy + 236 + 16
+	if fy+88 >= navTop {
+		t.Fatalf("HUD footer overlaps nav bar when alertMode!=0: fy+88=%d navTop=%d", fy+88, navTop)
+	}
+}
+
+func TestCPUAndRAMHeaderClockNoOverlap(t *testing.T) {
+	const fbW = 720
+	pairW := (fbW - 82) / 2
+	for _, tc := range []struct {
+		lbl, clk string
+	}{
+		{"CPU", "· 1.69 GHz"},
+		{"RAM", "· 936 MHz"},
+	} {
+		x := 58 + MeasureText(tc.lbl, 16, true) + 8
+		budget := (32 + pairW - 96) - x
+		drawn := truncateText(tc.clk, max(24, budget), 15, true)
+		if x+MeasureText(drawn, 15, true) > 32+pairW-96 {
+			t.Fatalf("%s clock %q overflowed ring clearance", tc.lbl, drawn)
+		}
+	}
+}

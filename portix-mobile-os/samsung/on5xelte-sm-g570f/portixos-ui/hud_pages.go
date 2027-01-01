@@ -320,13 +320,16 @@ func (a *App) drawHUD() {
 	elapsed := time.Since(a.startEpoch).Seconds()
 	now := time.Now()
 
+	offline := (si.WifiIP == "" && si.IPv6Global == "") || (si.NetChecked && !si.InternetOK)
 	alertMode := 0
 	if si.SDDegraded {
 		alertMode = 3
-	} else if !si.SvcAppsTunnel || !si.SvcPanelTunnel {
-		alertMode = 1
 	} else if si.TempC >= 46 {
 		alertMode = 2
+	} else if offline {
+		alertMode = 4
+	} else if !si.SvcAppsTunnel || !si.SvcPanelTunnel {
+		alertMode = 1
 	}
 	a.ensureHUDStaticBg(alertMode)
 	copy(c.Pix, a.hudStaticBg.Pix)
@@ -397,6 +400,10 @@ func (a *App) drawHUD() {
 	ringTag := "HEALTHY"
 	if si.TempC >= 46 {
 		ringCol, glowSp, ringTag = ColRose, a.glowRose, "PAUSED"
+	} else if si.SDDegraded {
+		ringCol, glowSp, ringTag = ColRose, a.glowRose, "SD MISS"
+	} else if offline {
+		ringCol, glowSp, ringTag = ColRose, a.glowRose, "OFFLINE"
 	} else if !allOk {
 		ringCol, glowSp, ringTag = ColAmber, a.glowAmber, "ALERT"
 	}
@@ -420,13 +427,15 @@ func (a *App) drawHUD() {
 	yOff := 278
 	if alertMode == 1 {
 		msg := "Apps Tunnel offline — tap to fix"
-		if !si.SvcPanelTunnel {
+		if !si.SvcPanelTunnel && !si.SvcAppsTunnel {
+			msg = "Both Tunnels offline — tap to fix"
+		} else if !si.SvcPanelTunnel {
 			msg = "Panel Tunnel offline — tap to fix"
 		}
 		ar := Rect{32, yOff, a.fb.Width - 64, 58}
 		blinkA := uint8(110 + 145*(0.5+0.5*math.Sin(elapsed*4.5)))
 		drawDotAA(c, float64(ar.X+26), float64(ar.Y+29), 7, color.RGBA{244, 63, 94, blinkA})
-		DrawText(c, ar.X+46, ar.Y+36, msg, 18, true, color.RGBA{254, 205, 211, 255})
+		DrawText(c, ar.X+46, ar.Y+36, truncateText(msg, ar.W-134, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
 		DrawText(c, ar.X+ar.W-76, ar.Y+36, "FIX ›", 18, true, ColRose)
 		a.addHit(ar, func() {
 			a.mu.Lock()
@@ -438,7 +447,13 @@ func (a *App) drawHUD() {
 		yOff += 74
 	} else if alertMode == 2 {
 		ar := Rect{32, yOff, a.fb.Width - 64, 58}
-		DrawText(c, ar.X+26, ar.Y+36, fmt.Sprintf("Thermal Guard paused Docker (%.1f°C)", si.TempC), 18, true, color.RGBA{254, 205, 211, 255})
+		blinkA := uint8(110 + 145*(0.5+0.5*math.Sin(elapsed*4.5)))
+		drawDotAA(c, float64(ar.X+26), float64(ar.Y+29), 7, color.RGBA{244, 63, 94, blinkA})
+		DrawText(c, ar.X+46, ar.Y+36, truncateText(fmt.Sprintf("Thermal Guard paused Docker (%.1f°C)", si.TempC), ar.W-72, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
+		infoSnap := si
+		a.addHit(ar, func() {
+			a.showModal("Thermal Guard Active", fmt.Sprintf("Battery: %.1f°C (%d%%)\nSoC: %.1f°C\nDocker pauses at 46°C and resumes when cool.", infoSnap.TempC, infoSnap.BatPct, infoSnap.SoCTempC), []modalAction{{label: "Close", primary: true, fn: func() {}}})
+		})
 		yOff += 74
 	} else if alertMode == 3 {
 		ar := Rect{32, yOff, a.fb.Width - 64, 58}
@@ -448,6 +463,26 @@ func (a *App) drawHUD() {
 		DrawText(c, ar.X+ar.W-76, ar.Y+36, "FIX ›", 18, true, ColRose)
 		a.addHit(ar, func() {
 			a.openStoragePage()
+		})
+		yOff += 74
+	} else if alertMode == 4 {
+		msg := "No internet — check Wi-Fi router"
+		if si.WifiIP == "" && si.IPv6Global == "" {
+			msg = "Wi-Fi disconnected — tap to connect"
+		}
+		ar := Rect{32, yOff, a.fb.Width - 64, 58}
+		blinkA := uint8(110 + 145*(0.5+0.5*math.Sin(elapsed*4.5)))
+		drawDotAA(c, float64(ar.X+26), float64(ar.Y+29), 7, color.RGBA{244, 63, 94, blinkA})
+		DrawText(c, ar.X+46, ar.Y+36, truncateText(msg, ar.W-142, 18, true), 18, true, color.RGBA{254, 205, 211, 255})
+		DrawText(c, ar.X+ar.W-84, ar.Y+36, "WIFI ›", 18, true, ColRose)
+		a.addHit(ar, func() {
+			a.mu.Lock()
+			a.prevPage = PageHUD
+			a.wizardMode = false
+			a.page = PageWifiList
+			a.dirty = true
+			a.mu.Unlock()
+			a.triggerWifiScan()
 		})
 		yOff += 74
 	}
@@ -471,7 +506,9 @@ func (a *App) drawHUD() {
 	if si.PowerFreqMHz >= 1430 {
 		cpuClkCol = ColAmber
 	}
-	DrawText(c, 58+44, yOff+40, "· "+cpuClkTxt, 15, true, cpuClkCol)
+	cpuClkX := 58 + MeasureText("CPU", 16, true) + 8
+	cpuClkBudget := max(24, (32+pairW-96)-cpuClkX)
+	DrawText(c, cpuClkX, yOff+40, truncateText("· "+cpuClkTxt, cpuClkBudget, 15, true), 15, true, cpuClkCol)
 	DrawText(c, 58, yOff+70, "Load "+firstNonEmpty(si.LoadAvg, "—"), 17, false, ColDim)
 	DrawRingGauge(c, float64(32+pairW-58), float64(yOff+54), 34, 7.5, a.dispCPU/100.0, ogTrack, cpuCol)
 	DrawTextCenter(c, 32+pairW-58, yOff+60, fmt.Sprintf("%.0f%%", a.dispCPU), 18, true, ColText)
@@ -492,7 +529,9 @@ func (a *App) drawHUD() {
 	if si.PowerMifMHz >= 666 {
 		ramClkCol = bootEmerald
 	}
-	DrawText(c, rx+26+46, yOff+40, "· "+ramClkTxt, 15, true, ramClkCol)
+	ramClkX := rx + 26 + MeasureText("RAM", 16, true) + 8
+	ramClkBudget := max(24, (rx+pairW-96)-ramClkX)
+	DrawText(c, ramClkX, yOff+40, truncateText("· "+ramClkTxt, ramClkBudget, 15, true), 15, true, ramClkCol)
 	DrawText(c, rx+26, yOff+70, fmt.Sprintf("%d/%dM", si.MemUsedMB, si.MemTotalMB), 17, false, ColDim)
 	DrawRingGauge(c, float64(rx+pairW-58), float64(yOff+54), 34, 7.5, a.dispRAM/100.0, ogTrack, ramCol)
 	DrawTextCenter(c, rx+pairW-58, yOff+60, fmt.Sprintf("%.0f%%", a.dispRAM), 18, true, ColText)
@@ -505,7 +544,11 @@ func (a *App) drawHUD() {
 	zStr := fmt.Sprintf("%.0f%%", a.dispZRAM)
 	DrawText(c, 58+halfInner-MeasureText(zStr, 16, true)-14, sy+34, zStr, 16, true, bootEmerald)
 	DrawProgressBar(c, 58, sy+48, halfInner-14, 9, a.dispZRAM/100.0, bootEmerald)
-	DrawText(c, 58, sy+82, fmt.Sprintf("%d MB · LZO active", si.SwapUsedMB), 15, false, ColDim)
+	zFoot := fmt.Sprintf("%d/%dM · %s", si.SwapUsedMB, si.SwapTotMB, firstNonEmpty(si.SwapAlgo, "zram"))
+	if si.SwapHasFile {
+		zFoot += "+file"
+	}
+	DrawText(c, 58, sy+82, truncateText(zFoot, halfInner-14, 15, false), 15, false, ColDim)
 
 	// INTERNAL / dynamic values (tappable -> Safe Disk Clean confirmation)
 	dkCol := bootEmerald
@@ -571,39 +614,85 @@ func (a *App) drawHUD() {
 		a.openStoragePage()
 	})
 
-	// === GATEWAY TOPOLOGY CARD (animated WAN -> CF TUNNEL -> J5 flow!) ===
+	// === GATEWAY TOPOLOGY CARD (truthful 4-state WAN -> CF TUNNEL -> J5 animation) ===
 	gy := sdy + 100
 	gh := 236
 
 	tunnelOk := si.SvcPanelTunnel && si.SvcAppsTunnel
-	flowCol := bootCyan
+	pillTxt := "● CF TUNNEL"
+	flowLeft, flowRight := true, true
+	leftCol, rightCol := bootCyan, bootCyan
 	pillFg, pillBg, pillBd := bootEmerald, color.RGBA{16, 185, 129, 32}, color.RGBA{52, 211, 153, 88}
-	if !tunnelOk {
-		flowCol = ColRose
+	flowGlow := a.glowCyan
+	if offline {
+		pillTxt = "● NO INTERNET"
+		if si.WifiIP == "" && si.IPv6Global == "" {
+			pillTxt = "● NO WI-FI"
+		}
+		flowLeft, flowRight = false, false
+		leftCol, rightCol = ColRose, ColRose
 		pillFg, pillBg, pillBd = color.RGBA{253, 164, 175, 255}, color.RGBA{244, 63, 94, 42}, color.RGBA{244, 63, 94, 120}
+		flowGlow = a.glowRose
+	} else if !tunnelOk {
+		pillTxt = "● TUNNEL OFF"
+		flowLeft, flowRight = true, false
+		leftCol, rightCol = ColAmber, ColRose
+		pillFg, pillBg, pillBd = color.RGBA{253, 224, 71, 255}, color.RGBA{245, 158, 11, 36}, color.RGBA{245, 158, 11, 120}
+		flowGlow = a.glowAmber
+	} else if si.DirectIPv6Active && si.IPv6Global != "" {
+		pillTxt = "● CF + IPv6"
+		flowGlow = a.glowEmerald
 	}
 
-	pillW := DrawPill(c, a.fb.Width/2-74, gy+17, "● CF TUNNEL", 14, pillFg, pillBg, pillBd)
+	pillW := MeasureText(pillTxt, 14, true) + 24
+	pillX := a.fb.Width/2 - pillW/2
+	DrawPill(c, pillX, gy+17, pillTxt, 14, pillFg, pillBg, pillBd)
 
-	// Rails + traveling data pulse dots
+	// Rails + traveling data pulse dots (broken dashed rail & zero motion when link is down)
 	railY := gy + 34
-	r1x0, r1x1 := 112, a.fb.Width/2-88
-	r2x0, r2x1 := a.fb.Width/2-74+pillW+14, a.fb.Width-102
-	FillRoundRect(c, r1x0, railY, max(10, r1x1-r1x0), 2, 1, color.RGBA{255, 255, 255, 32})
-	FillRoundRect(c, r2x0, railY, max(10, r2x1-r2x0), 2, 1, color.RGBA{255, 255, 255, 32})
+	r1x0, r1x1 := 112, pillX-14
+	r2x0, r2x1 := pillX+pillW+14, a.fb.Width-102
+	drawRail := func(x0, x1 int, active bool, col color.RGBA) {
+		if x1 <= x0 {
+			return
+		}
+		if active {
+			FillRoundRect(c, x0, railY, x1-x0, 2, 1, color.RGBA{255, 255, 255, 36})
+		} else {
+			for dx := x0; dx < x1; dx += 12 {
+				seg := min(6, x1-dx)
+				FillRoundRect(c, dx, railY, seg, 2, 1, color.RGBA{col.R, col.G, col.B, 92})
+			}
+		}
+	}
+	drawRail(r1x0, r1x1, flowLeft, leftCol)
+	drawRail(r2x0, r2x1, flowRight, rightCol)
+
 	p1 := math.Mod(elapsed*0.52, 1.0)
 	p2 := math.Mod(elapsed*0.52+0.5, 1.0)
-	dotX1 := float64(r1x0) + float64(r1x1-r1x0)*p1
-	dotX2 := float64(r1x0) + float64(r1x1-r1x0)*p2
-	dotX3 := float64(r2x0) + float64(r2x1-r2x0)*p1
-	a.glowCyan.blitAdd(c, int(dotX1), railY+1, 0.25)
-	drawDotAA(c, dotX1, float64(railY+1), 5.0, flowCol)
-	drawDotAA(c, dotX2, float64(railY+1), 3.6, color.RGBA{flowCol.R, flowCol.G, flowCol.B, 175})
-	drawDotAA(c, dotX3, float64(railY+1), 5.0, flowCol)
+	if flowLeft && r1x1 > r1x0 {
+		dx1 := float64(r1x0) + float64(r1x1-r1x0)*p1
+		dx2 := float64(r1x0) + float64(r1x1-r1x0)*p2
+		flowGlow.blitAdd(c, int(dx1), railY+1, 0.25)
+		drawDotAA(c, dx1, float64(railY+1), 5.0, leftCol)
+		drawDotAA(c, dx2, float64(railY+1), 3.6, color.RGBA{leftCol.R, leftCol.G, leftCol.B, 175})
+	} else if offline {
+		blinkA := uint8(95 + 160*(0.5+0.5*math.Sin(elapsed*4.2)))
+		a.glowRose.blitAdd(c, r1x0+4, railY+1, 0.22)
+		drawDotAA(c, float64(r1x0+4), float64(railY+1), 5.0, color.RGBA{244, 63, 94, blinkA})
+	}
+	if flowRight && r2x1 > r2x0 {
+		dx3 := float64(r2x0) + float64(r2x1-r2x0)*p1
+		drawDotAA(c, dx3, float64(railY+1), 5.0, rightCol)
+	}
 
 	// Endpoint dynamic values (measure AFTER truncation so right-alignment never clips)
 	panelVal := firstNonEmpty(si.PanelDomain, "local :8443")
-	sshVal := firstNonEmpty(si.SSHDomain, si.WifiIP, "172.16.42.1") + fmt.Sprintf("  · f2b %d", si.F2BBanned)
+	f2bTag := "f2b off"
+	if si.SvcFail2ban {
+		f2bTag = fmt.Sprintf("f2b %d", si.F2BBanned)
+	}
+	sshVal := firstNonEmpty(si.SSHDomain, si.WifiIP, "172.16.42.1") + "  · " + f2bTag
 	lanVal := fmt.Sprintf("%s  |  %s", firstNonEmpty(si.WifiIP, "no Wi-Fi"), firstNonEmpty(si.USBIP, "no USB"))
 	rows := []struct {
 		val string
@@ -624,7 +713,12 @@ func (a *App) drawHUD() {
 	fy := gy + gh + 16
 	if fy+88 < a.fb.Height-124 {
 		cw := (a.fb.Width - 88) / 3
-		DrawTextCenter(c, 32+cw/2, fy+38, fmt.Sprintf("%d Site%s", si.SitesCount, boolLabel(si.SitesCount == 1, "", "s")), 22, true, ColCyan)
+		sLbl := fmt.Sprintf("%d Site%s", si.SitesCount, boolLabel(si.SitesCount == 1, "", "s"))
+		sCol := ColCyan
+		if !si.SvcNginx || !si.SvcPHP {
+			sLbl, sCol = "Paused", ColRose
+		}
+		DrawTextCenter(c, 32+cw/2, fy+38, sLbl, 22, true, sCol)
 		dLbl := fmt.Sprintf("%d Live", si.ContainersCount)
 		dCol := bootEmerald
 		if !si.SvcDocker {
@@ -715,10 +809,10 @@ func (a *App) drawServicesPage() {
 		{"Docker", fmt.Sprintf("%d live", si.ContainersCount), "docker", "", si.SvcDocker},
 		{"Panel Tunnel", ":20241", "portix-panel-tunnel", "panel", si.SvcPanelTunnel},
 		{"Apps Tunnel", ":20242", "portix-apps-tunnel", "apps", si.SvcAppsTunnel},
-		{"Nginx", fmt.Sprintf("%d site", si.SitesCount), "nginx", "nginx", si.SvcNginx},
+		{"Nginx", fmt.Sprintf("%d site%s", si.SitesCount, boolLabel(si.SitesCount == 1, "", "s")), "nginx", "nginx", si.SvcNginx},
 		{firstNonEmpty(si.PHPLabel, "PHP FPM"), firstNonEmpty(si.PHPUnit, "php-fpm83"), firstNonEmpty(si.PHPUnit, "php-fpm83"), "", si.SvcPHP},
 		{"MariaDB", "loopback", "mariadb", "", si.SvcMariaDB},
-		{"SSH / f2b", fmt.Sprintf("%d banned", si.F2BBanned), "sshd", "ssh", si.SvcSSHD},
+		{"SSH / f2b", boolLabel(si.SvcFail2ban, fmt.Sprintf("%d banned", si.F2BBanned), "f2b off"), "sshd", "ssh", si.SvcSSHD},
 	}
 
 	cw := (a.fb.Width - 88) / 2
@@ -1935,10 +2029,14 @@ func (a *App) drawUpdatesPage() {
 		pct = 100
 	}
 	pctStr := fmt.Sprintf("%d%%", pct)
-	if !busy && prog.Phase == "" && avail {
-		pctStr = pkgSize
-	} else if !busy && prog.Phase == "idle" && st.SizeBytes > 0 {
-		pctStr = pkgSize
+	if !busy && (prog.Phase == "" || prog.Phase == "idle") {
+		if avail && st.SizeBytes > 0 {
+			pctStr = pkgSize
+		} else {
+			pctStr = "—"
+		}
+	} else if !busy && prog.Phase == "done" {
+		pctStr = "100%"
 	}
 	maxTitleW := a.fb.Width - 112 - MeasureText(pctStr, 18, true) - 20
 	DrawText(c, 56, 604, truncateText(pTitle, max(120, maxTitleW), 18, true), 18, true, pCol)

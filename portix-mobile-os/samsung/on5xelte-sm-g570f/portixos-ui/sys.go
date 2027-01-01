@@ -159,11 +159,17 @@ type SysInfo struct {
 	Uptime          string
 	LoadAvg         string
 	CPUPct          float64
-	WifiSSID        string
-	WifiSignal      int
-	WifiIP          string
-	USBIP           string
-	PanelDomain     string
+	WifiSSID         string
+	WifiSignal       int
+	WifiIP           string
+	USBIP            string
+	IPv6Global       string
+	DirectIPv6Active bool
+	InternetOK       bool
+	NetChecked       bool
+	SwapAlgo         string
+	SwapHasFile      bool
+	PanelDomain      string
 	SSHDomain       string
 	PanelConfigured bool
 	PassChanged     bool
@@ -429,6 +435,19 @@ func ReadFastSysInfo(prev SysInfo) SysInfo {
 	if si.USBIP == "" {
 		si.USBIP = ifaceIPv4("usb0")
 	}
+	si.IPv6Global = ifaceGlobalIPv6("wlan0")
+	if _, err := os.Stat("/etc/portix/ipv6-direct.enabled"); err == nil {
+		si.DirectIPv6Active = true
+	} else {
+		si.DirectIPv6Active = false
+	}
+	// If Wi-Fi drops, immediately mark offline without waiting for slow probe tick.
+	if si.WifiIP == "" && si.IPv6Global == "" {
+		si.InternetOK = false
+		si.NetChecked = true
+	}
+	si.SwapAlgo = detectZramAlgo()
+	si.SwapHasFile = hasSwapFile()
 
 	// Read public domains directly from tunnel YAMLs (zero secrets).
 	si.PanelDomain = ""
@@ -506,6 +525,13 @@ func RefreshSlowSysInfo(si SysInfo) SysInfo {
 	si.PHPUnit, si.PHPLabel, si.SvcPHP = detectActivePHP()
 	si.SvcMariaDB = isSvcActive("mariadb")
 	si.SvcFail2ban = isSvcActive("fail2ban")
+	if si.WifiIP != "" || si.IPv6Global != "" {
+		si.InternetOK = checkInternetReachable()
+		si.NetChecked = true
+	} else {
+		si.InternetOK = false
+		si.NetChecked = true
+	}
 
 	si.F2BBanned = 0
 	if si.SvcFail2ban {
@@ -656,11 +682,23 @@ func RunNetDiagnostics() []DiagRow {
 	}
 	rows = append(rows, DiagRow{"USB RNDIS", firstNonEmpty(uip, "Unplugged"), uip != ""})
 
-	// Internet ping
+	// Internet ping (IPv4)
 	if err := exec.Command("ping", "-c", "1", "-W", "2", "1.1.1.1").Run(); err == nil {
-		rows = append(rows, DiagRow{"Internet (1.1.1.1)", "Reachable", true})
+		rows = append(rows, DiagRow{"Internet (IPv4)", "Reachable", true})
 	} else {
-		rows = append(rows, DiagRow{"Internet (1.1.1.1)", "Unreachable", false})
+		rows = append(rows, DiagRow{"Internet (IPv4)", "Unreachable", false})
+	}
+
+	// Global IPv6 check
+	v6 := ifaceGlobalIPv6("wlan0")
+	if v6 != "" {
+		if tcpProbeBool6("[2606:4700:4700::1111]:443") {
+			rows = append(rows, DiagRow{"Internet (IPv6)", "Reachable", true})
+		} else {
+			rows = append(rows, DiagRow{"Internet (IPv6)", "Addr only (no egress)", false})
+		}
+	} else {
+		rows = append(rows, DiagRow{"Internet (IPv6)", "No global prefix", false})
 	}
 
 	// DNS check
@@ -683,6 +721,81 @@ func tcpProbeBool(addr string) bool {
 	}
 	_ = c.Close()
 	return true
+}
+
+func tcpProbeBool6(addr string) bool {
+	c, err := net.DialTimeout("tcp6", addr, 1200*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
+
+func checkInternetReachable() bool {
+	for _, addr := range []string{"1.1.1.1:443", "8.8.8.8:53"} {
+		c, err := net.DialTimeout("tcp4", addr, 1200*time.Millisecond)
+		if err == nil {
+			_ = c.Close()
+			return true
+		}
+	}
+	return tcpProbeBool6("[2606:4700:4700::1111]:443")
+}
+
+func ifaceGlobalIPv6(name string) string {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return ""
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipn, ok := a.(*net.IPNet)
+		if !ok || ipn.IP.To4() != nil {
+			continue
+		}
+		ip16 := ipn.IP.To16()
+		if ip16 == nil || !ipn.IP.IsGlobalUnicast() {
+			continue
+		}
+		if ip16[0]&0xfe == 0xfc || (ip16[0] == 0xfe && ip16[1]&0xc0 == 0x80) {
+			continue
+		}
+		if ip16[0]&0xe0 == 0x20 {
+			return ipn.IP.String()
+		}
+	}
+	return ""
+}
+
+func detectZramAlgo() string {
+	b, err := os.ReadFile("/sys/block/zram0/comp_algorithm")
+	if err != nil {
+		return "zram"
+	}
+	for _, tok := range strings.Fields(string(b)) {
+		if strings.HasPrefix(tok, "[") && strings.HasSuffix(tok, "]") {
+			return strings.ToUpper(strings.Trim(tok, "[]"))
+		}
+	}
+	return "zram"
+}
+
+func hasSwapFile() bool {
+	b, err := os.ReadFile("/proc/swaps")
+	if err != nil {
+		return false
+	}
+	for _, ln := range strings.Split(string(b), "\n")[1:] {
+		f := strings.Fields(ln)
+		if len(f) >= 2 && f[1] == "file" {
+			return true
+		}
+	}
+	return false
 }
 
 func tcpProbe(addr string) string {
@@ -783,8 +896,6 @@ func detectActivePHP() (unit, label string, active bool) {
 }
 
 func isSvcActive(name string) bool {
-
-
 	return exec.Command("rc-service", name, "status").Run() == nil
 }
 

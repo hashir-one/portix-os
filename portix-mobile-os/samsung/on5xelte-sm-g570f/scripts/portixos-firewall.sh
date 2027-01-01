@@ -61,6 +61,16 @@ if $IP6T -L INPUT -n >/dev/null 2>&1; then
   $IP6T -A PORTIX_INPUT6 -i rndis0 -j ACCEPT
   $IP6T -A PORTIX_INPUT6 -i usb0 -j ACCEPT
   $IP6T -A PORTIX_INPUT6 -s fe80::/10 -p tcp --dport 22 -j ACCEPT
+  # Optional Cloudflare-only IPv6 allowlist for opt-in Direct IPv6 hosting or active probe
+  if [ -f /etc/portix/ipv6-direct.enabled ] || [ -f /run/portix-ipv6-probe.active ]; then
+    if [ -r /etc/portix/cf-ips-v6.conf ]; then
+      while read -r cidr _rest; do
+        case "$cidr" in ""|\#*) continue ;; esac
+        $IP6T -A PORTIX_INPUT6 -i wlan0 -s "$cidr" -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+        $IP6T -A PORTIX_INPUT6 -i wlan0 -s "$cidr" -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+      done < /etc/portix/cf-ips-v6.conf
+    fi
+  fi
   $IP6T -A PORTIX_INPUT6 -j DROP
   $IP6T -C INPUT -j PORTIX_INPUT6 2>/dev/null || $IP6T -I INPUT 1 -j PORTIX_INPUT6
 fi
